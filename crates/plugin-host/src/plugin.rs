@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -219,12 +219,18 @@ impl Default for Limits {
     }
 }
 
+struct Failed {
+    inputs: u64,
+    error: PluginError,
+}
+
 pub struct Plugin {
     manifest: Manifest,
     engine: Arc<Engine>,
     limits: Limits,
     contributions: Contributions,
     warned_gradients: Mutex<HashMap<String, u64>>,
+    failures: Mutex<HashMap<(String, u64), Failed>>,
 }
 
 struct NoHost;
@@ -266,13 +272,20 @@ impl Plugin {
     }
 
     fn described(manifest: Manifest, dir: &Path, engine: Arc<Engine>, limits: Limits) -> Result<Plugin, PluginError> {
-        let mut plugin = Plugin { manifest, engine, limits, contributions: Contributions::default(), warned_gradients: Mutex::default() };
+        let mut plugin = Plugin {
+            manifest,
+            engine,
+            limits,
+            contributions: Contributions::default(),
+            warned_gradients: Mutex::default(),
+            failures: Mutex::default(),
+        };
         let kept = plugin.engine.described().and_then(|reply| parse::<Contributions>(&reply).ok().filter(|found| found.check().is_ok()));
         plugin.contributions = match kept {
             Some(contributions) => contributions,
             None => {
                 let seen = plugin.engine.journal().latest();
-                let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, &mut NoHost, None);
+                let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, &mut NoHost, None, None);
                 let contributions: Contributions =
                     plugin.logged(&Call::Core(CoreCall::Describe), seen, reply.as_deref().map_err(Clone::clone).and_then(parse))?;
                 contributions.check().map_err(PluginError::Load)?;
@@ -372,7 +385,7 @@ impl Plugin {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
         let io = pixels.map_or(Io::None, Io::InPlace);
-        self.exchange(call, io, host, None)
+        self.exchange(call, io, host, None, None)
     }
 
     /// [`Plugin::call`] whose cache writes and removals go to `memo` instead of the plugin's
@@ -382,7 +395,7 @@ impl Plugin {
         if matches!(call, Call::Raster(RasterCall::Render { .. })) {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
-        self.exchange(call, Io::None, host, Some(&memo.0))
+        self.exchange(call, Io::None, host, Some(&memo.0), None)
     }
 
     pub fn cached_in(&self, memo: &Memo, key: &str) -> Option<std::sync::Arc<[u8]>> {
@@ -396,7 +409,56 @@ impl Plugin {
     /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. On that or any other error
     /// `pixels` is exactly as it was and no cache write of the call is kept; the journal's errors are untouched by a
     /// cancelled call.
+    ///
+    /// A failure is remembered for the effect instance (`cx.instance`): the same render is answered with that error
+    /// without running the plugin, until `cx`, `layout`, `area`, `pixels` or the plugin's cache change.
     pub fn render<H: Host>(
+        &self,
+        effect: &str,
+        cx: &RasterCx,
+        layout: &Layout,
+        area: Option<Rect>,
+        pixels: &mut Vec<Pixel>,
+        make_host: impl Fn() -> H + Sync,
+    ) -> Result<Rect, PluginError> {
+        let key = (effect.to_string(), cx.instance);
+        let inputs = |pixels: &[Pixel]| {
+            let mut hasher = DefaultHasher::new();
+            serde_json::to_vec(&(cx, layout, area)).unwrap_or_default().hash(&mut hasher);
+            self.cache_generation().hash(&mut hasher);
+            bytemuck::cast_slice::<Pixel, u8>(pixels).hash(&mut hasher);
+            hasher.finish()
+        };
+        let failures = || self.failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remembered = failures().get(&key).map(|failed| (failed.inputs, failed.error.clone()));
+        let before = remembered.map(|(failed, error)| (failed, error, inputs(pixels)));
+        if let Some((failed, error, now)) = &before
+            && failed == now
+        {
+            return Err(error.clone());
+        }
+        let rendered = self.render_once(effect, cx, layout, area, pixels, make_host);
+        match &rendered {
+            Ok(_) => {
+                failures().remove(&key);
+            }
+            Err(PluginError::Cancelled) => {}
+            Err(PluginError::Trap(why)) if why.contains("time limit") => {}
+            Err(error) => {
+                let inputs = before.map_or_else(|| inputs(pixels), |(_, _, now)| now);
+                failures().insert(key, Failed { inputs, error: error.clone() });
+            }
+        }
+        rendered
+    }
+
+    /// Why the last render of this effect instance failed, until a render of it succeeds.
+    pub fn render_error(&self, effect: &str, instance: u64) -> Option<String> {
+        let failures = self.failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        failures.get(&(effect.to_string(), instance)).map(|failed| failed.error.to_string())
+    }
+
+    fn render_once<H: Host>(
         &self,
         effect: &str,
         cx: &RasterCx,
@@ -434,6 +496,7 @@ impl Plugin {
         let bands = (rows / MIN_BAND_ROWS).clamp(1, rayon::current_num_threads());
         let even_rows = rows.div_ceil(bands);
         let memo = Staged::default();
+        let ends = Instant::now().checked_add(self.limits.work);
         if pointwise && out_width == width && !ignores {
             let (top, bottom) = (area.top as usize, area.bottom as usize);
             let call = |band: usize, rows: &[Pixel]| {
@@ -445,14 +508,14 @@ impl Plugin {
                 };
                 Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame })
             };
-            let (mut output, _) = frames::take((bottom - top) * width);
-            output.copy_from_slice(&pixels[top * width..bottom * width]);
-            let drawn = output
+            let (mut kept, _) = frames::take((bottom - top) * width);
+            kept.copy_from_slice(&pixels[top * width..bottom * width]);
+            let drawn = pixels[top * width..bottom * width]
                 .par_chunks_mut(even_rows * width)
                 .enumerate()
                 .map(|(band, rows)| {
                     let mut host = make_host();
-                    let reply = self.exchange(&call(band, rows), Io::InPlace(rows), &mut host, Some(&memo))?;
+                    let reply = self.exchange(&call(band, rows), Io::InPlace(rows), &mut host, Some(&memo), ends)?;
                     host.finish(rows);
                     let first = (top + band * even_rows) as i32;
                     Ok(drawn_in(reply, Rect { top: first, bottom: first + (rows.len() / width) as i32, ..area }))
@@ -462,11 +525,14 @@ impl Plugin {
             let drawn = match drawn {
                 Ok(drawn) => drawn,
                 Err(error) => {
-                    frames::give_used(output);
+                    pixels[top * width..bottom * width].copy_from_slice(&kept);
+                    frames::give_used(kept);
                     return Err(error);
                 }
             };
-            frames::give_used(std::mem::replace(pixels, output));
+            frames::give_used(kept);
+            pixels.truncate(bottom * width);
+            pixels.drain(..top * width);
             let unknown = 0..pixels.len();
             return Ok(cropped(pixels, area, &drawn, unknown));
         }
@@ -504,6 +570,7 @@ impl Plugin {
                         Io::None,
                         &mut make_host(),
                         Some(&memo),
+                        ends,
                     )?,
                     (false, Some(reach)) => out.grown(reach),
                     (false, None) => full,
@@ -517,7 +584,7 @@ impl Plugin {
                 let frame = FrameDesc { width: cx.size[0], height: (last - first) as u32, origin: [0, first as u32], ..Default::default() };
                 let call = Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame });
                 let io = Io::Region { input: held, output: written, skip: (top as usize - first) * width };
-                self.exchange(&call, io, &mut host, Some(&memo))?
+                self.exchange(&call, io, &mut host, Some(&memo), ends)?
             } else {
                 let window = Window { size: cx.size, first_row: first as u32, rows: (last - first) as u32 };
                 let origin = [area.left as u32, top as u32];
@@ -525,9 +592,9 @@ impl Plugin {
                     FrameDesc { width: out_width as u32, height: (written.len() / out_width) as u32, origin, input: Some(window), spread: false };
                 let call = Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame });
                 if ignores {
-                    self.exchange(&call, Io::Draw { out: written, at: out }, &mut host, Some(&memo))?
+                    self.exchange(&call, Io::Draw { out: written, at: out }, &mut host, Some(&memo), ends)?
                 } else {
-                    self.exchange(&call, Io::Render { input: held, out: written, at: out, blank: !pointwise }, &mut host, Some(&memo))?
+                    self.exchange(&call, Io::Render { input: held, out: written, at: out, blank: !pointwise }, &mut host, Some(&memo), ends)?
                 }
             };
             let drawn = drawn_in(reply, out);
@@ -626,6 +693,7 @@ impl Plugin {
         };
         let mut spare: Vec<Vec<Pixel>> = Vec::new();
         let memo = Staged::default();
+        let ends = Instant::now().checked_add(self.limits.work);
         for step in kernels::steps(plan, cx.size) {
             if called_off(&make_host()) {
                 return Err(PluginError::Cancelled);
@@ -679,7 +747,7 @@ impl Plugin {
                             true => Ok(()),
                             false => Err(PluginError::Cancelled),
                         },
-                        None => self.run_pass(effect, cx, pass, read(pass.src), pass.aux.map(read), sizes[target], &mut out, &make_host, &memo),
+                        None => self.run_pass(effect, cx, pass, read(pass.src), pass.aux.map(read), sizes[target], &mut out, &make_host, &memo, ends),
                     }
                 }
             };
@@ -711,6 +779,7 @@ impl Plugin {
         out: &mut [Pixel],
         make_host: &(impl Fn() -> H + Sync),
         memo: &Staged,
+        ends: Option<Instant>,
     ) -> Result<(), PluginError> {
         let (width, height) = (size[0] as usize, size[1] as usize);
         let bands = if pass.reach.is_some() { (height / MIN_BAND_ROWS).clamp(1, rayon::current_num_threads()) } else { 1 };
@@ -731,7 +800,7 @@ impl Plugin {
                 out: band,
                 spread: false,
             });
-            self.exchange::<()>(&call, Io::Pass { src: src_held, aux: aux_held, out: rows }, &mut make_host(), Some(memo))
+            self.exchange::<()>(&call, Io::Pass { src: src_held, aux: aux_held, out: rows }, &mut make_host(), Some(memo), ends)
         })
     }
 
@@ -775,13 +844,20 @@ impl Plugin {
         Ok(())
     }
 
-    fn exchange<R: DeserializeOwned + 'static>(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<R, PluginError> {
+    fn exchange<R: DeserializeOwned + 'static>(
+        &self,
+        call: &Call,
+        io: Io,
+        host: &mut dyn Host,
+        memo: Option<&Staged>,
+        ends: Option<Instant>,
+    ) -> Result<R, PluginError> {
         let renders = matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. }));
         if renders && called_off(host) {
             return Err(PluginError::Cancelled);
         }
         let seen = self.engine.journal().latest();
-        let answered = self.answer(call, io, host, memo).and_then(|reply| parse(&reply)).map(|mut reply| {
+        let answered = self.answer(call, io, host, memo, ends).and_then(|reply| parse(&reply)).map(|mut reply| {
             self.localise(&mut reply);
             reply
         });
@@ -823,11 +899,18 @@ impl Plugin {
         answered
     }
 
-    fn answer(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<Vec<u8>, PluginError> {
+    fn answer(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>, ends: Option<Instant>) -> Result<Vec<u8>, PluginError> {
         let request = serde_json::to_vec(call).map_err(|e| PluginError::Protocol(e.to_string()))?;
         let cancel =
             if matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. })) { host.cancel() } else { None };
-        self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), self.budget(call), Scope { cancel, memo })
+        let mut budget = self.budget(call);
+        if let Some(ends) = ends {
+            budget = budget.min(ends.saturating_duration_since(Instant::now()));
+            if budget.is_zero() {
+                return Err(PluginError::Trap("the plugin passed its time limit".into()));
+            }
+        }
+        self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), budget, Scope { cancel, memo })
     }
 }
 

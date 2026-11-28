@@ -74,7 +74,8 @@ fn access(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -
         | HostCall::Core(CoreHostCall::UploadImage { .. }) => Access::Free,
         HostCall::TimeReads(TimeReadsHostCall::ParamsAt { .. })
         | HostCall::Core(CoreHostCall::RemoveImage { .. })
-        | HostCall::Core(CoreHostCall::Locale) => Access::Free,
+        | HostCall::Core(CoreHostCall::Locale)
+        | HostCall::Core(CoreHostCall::Cancelled) => Access::Free,
         HostCall::Core(CoreHostCall::ClipboardRead) | HostCall::Core(CoreHostCall::ClipboardWrite { .. }) => {
             Access::Needs(vec![Permission::Clipboard])
         }

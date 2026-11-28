@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use craft_plugin_host::testing::{Picture, difference};
+use craft_plugin::{EffectSpec, ParamKind};
+use craft_plugin_host::testing::{Picture, Render, difference};
 use serde::Deserialize;
 
 use crate::{Result, file_in};
@@ -15,6 +17,33 @@ pub(crate) struct Fixture {
     #[serde(default)]
     pub tolerance: u8,
     pub size: Option<[u32; 2]>,
+    #[serde(default)]
+    time: f64,
+    #[serde(default = "full_scale")]
+    scale: f64,
+    #[serde(default)]
+    float: bool,
+    #[serde(default)]
+    masks: Vec<Mask>,
+    /// Layer parameter to picture file in the fixture folder; the others get the input picture.
+    #[serde(default)]
+    layers: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mask {
+    points: Vec<[f64; 2]>,
+    #[serde(default = "closed")]
+    closed: bool,
+}
+
+fn full_scale() -> f64 {
+    1.0
+}
+
+fn closed() -> bool {
+    true
 }
 
 fn empty_params() -> serde_json::Value {
@@ -22,6 +51,23 @@ fn empty_params() -> serde_json::Value {
 }
 
 impl Fixture {
+    /// Everything but the pictures: parameters, time, scale, depth and masks.
+    pub fn apply<'a>(&self, render: Render<'a>) -> Render<'a> {
+        let render = render.with(self.params.clone()).time(self.time).scale(self.scale);
+        let render = if self.float { render.float() } else { render };
+        self.masks.iter().fold(render, |render, mask| render.mask(&mask.points, mask.closed))
+    }
+
+    pub fn layers(&self, dir: &Path, effect: &EffectSpec) -> Result<Vec<(String, Picture)>> {
+        let open = |(id, file): (&String, &String)| {
+            if !effect.params.iter().any(|param| param.id == *id && param.kind == ParamKind::Layer) {
+                return Err(format!("effect `{}` has no layer parameter `{id}`", effect.id).into());
+            }
+            Ok((id.clone(), Picture::open(&file_in(dir, file)?)?))
+        };
+        self.layers.iter().map(open).collect()
+    }
+
     pub fn source(&self, dir: &Path) -> Result<Picture> {
         if let Some([width, height]) = self.size {
             if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16_777_216 {

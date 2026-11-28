@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use craft_plugin::{ABI, Pixel};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, Extern, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, UpdateDeadline,
+    AsContextMut, Caller, Config, Engine, Extern, Linker, Memory, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+    UpdateDeadline,
 };
 
 use craft_plugin_helper::wasm_cache;
@@ -21,6 +22,7 @@ pub(crate) use wasm_cache::{described, keep_described};
 
 const TICK: Duration = Duration::from_millis(50);
 const MEMORY_LIMIT: usize = 3 << 30;
+const SHARED_MEMORY_LIMIT: usize = 4 << 30;
 const REPLY_LIMIT: usize = 64 << 20;
 const TABLE_LIMIT: usize = 4;
 const TABLE_ELEMENT_LIMIT: usize = 65_536;
@@ -29,16 +31,104 @@ type CallFn = TypedFunc<(u32, u32, u32, u32, u32, u32), ()>;
 type AllocFn = TypedFunc<u32, u32>;
 type FreeFn = TypedFunc<(u32, u32), ()>;
 
+/// Bytes of linear memory held by every live guest, all plugins together.
+struct MemoryTotal {
+    held: AtomicUsize,
+    limit: usize,
+}
+
+impl MemoryTotal {
+    fn new(limit: usize) -> Arc<MemoryTotal> {
+        Arc::new(MemoryTotal { held: AtomicUsize::new(0), limit })
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let within = |held: usize| held.checked_add(bytes).filter(|total| *total <= self.limit);
+        self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, within).is_ok()
+    }
+}
+
+/// One guest's own limits, and its share of the total until its store is dropped.
+struct Limiter {
+    own: StoreLimits,
+    total: Arc<MemoryTotal>,
+    held: usize,
+}
+
+impl Limiter {
+    fn new(total: Arc<MemoryTotal>) -> Limiter {
+        let own = StoreLimitsBuilder::new()
+            .memory_size(MEMORY_LIMIT)
+            .memories(1)
+            .instances(1)
+            .tables(TABLE_LIMIT)
+            .table_elements(TABLE_ELEMENT_LIMIT)
+            .build();
+        Limiter { own, total, held: 0 }
+    }
+
+    /// Idle guests may keep memory only while half of the total stays free for running ones.
+    fn may_stay_idle(&self) -> bool {
+        self.total.held.load(Ordering::Relaxed) <= self.total.limit / 2
+    }
+}
+
+impl ResourceLimiter for Limiter {
+    fn memory_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        let more = desired.saturating_sub(current);
+        let granted = self.own.memory_growing(current, desired, maximum)? && self.total.reserve(more);
+        if granted {
+            self.held += more;
+        }
+        Ok(granted)
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.own.memory_grow_failed(error)
+    }
+
+    fn table_growing(&mut self, current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        self.own.table_growing(current, desired, maximum)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.own.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.own.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.own.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.own.memories()
+    }
+}
+
+impl Drop for Limiter {
+    fn drop(&mut self) {
+        self.total.held.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
 struct State {
-    limits: StoreLimits,
+    limits: Limiter,
     alloc: Option<AllocFn>,
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
-fn engine() -> Result<&'static Engine, PluginError> {
-    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-    ENGINE
+struct Sandbox {
+    engine: Engine,
+    memory: Arc<MemoryTotal>,
+}
+
+fn sandbox() -> Result<&'static Sandbox, PluginError> {
+    static SANDBOX: OnceLock<Result<Sandbox, String>> = OnceLock::new();
+    SANDBOX
         .get_or_init(|| {
             let mut config = Config::new();
             config.epoch_interruption(true);
@@ -54,7 +144,7 @@ fn engine() -> Result<&'static Engine, PluginError> {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(engine)
+            Ok(Sandbox { engine, memory: MemoryTotal::new(SHARED_MEMORY_LIMIT) })
         })
         .as_ref()
         .map_err(|e| PluginError::Load(e.clone()))
@@ -63,11 +153,12 @@ fn engine() -> Result<&'static Engine, PluginError> {
 pub(crate) struct WasmModule {
     module: Module,
     linker: Linker<State>,
+    memory: Arc<MemoryTotal>,
 }
 
 impl WasmModule {
     pub fn load(name: &str, cache: &Path, read: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<WasmModule, PluginError> {
-        let engine = engine()?;
+        let Sandbox { engine, memory } = sandbox()?;
         crate::measure::add(|live| &live.module_loads, 1);
         let compile = || {
             crate::measure::add(|live| &live.module_compiles, 1);
@@ -76,20 +167,12 @@ impl WasmModule {
         let module = wasm_cache::load(engine, name, cache, compile).map_err(PluginError::Load)?;
         let mut linker = Linker::new(engine);
         linker.func_wrap("craft", "host_call", host_call).map_err(load_error)?;
-        Ok(WasmModule { module, linker })
+        Ok(WasmModule { module, linker, memory: memory.clone() })
     }
 
     pub fn instantiate(&self) -> Result<WasmGuest, PluginError> {
         crate::measure::add(|live| &live.instantiations, 1);
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(MEMORY_LIMIT)
-            .memories(1)
-            .instances(1)
-            .tables(TABLE_LIMIT)
-            .table_elements(TABLE_ELEMENT_LIMIT)
-            .build();
-        let mut store = Store::new(self.module.engine(), State { limits, alloc: None, deadline: None, cancel: None });
-        store.limiter(|state| &mut state.limits);
+        let mut store = store(self.module.engine(), self.memory.clone());
         store.set_epoch_deadline(ticks(Duration::from_secs(5)));
         let instance = self.linker.instantiate(&mut store, &self.module).map_err(load_error)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| missing("memory"))?;
@@ -107,6 +190,12 @@ impl WasmModule {
     }
 }
 
+fn store(engine: &Engine, total: Arc<MemoryTotal>) -> Store<State> {
+    let mut store = Store::new(engine, State { limits: Limiter::new(total), alloc: None, deadline: None, cancel: None });
+    store.limiter(|state| &mut state.limits);
+    store
+}
+
 pub(crate) struct WasmGuest {
     store: Store<State>,
     memory: Memory,
@@ -118,6 +207,10 @@ pub(crate) struct WasmGuest {
 }
 
 impl WasmGuest {
+    pub fn may_stay_idle(&self) -> bool {
+        self.store.data().limits.may_stay_idle()
+    }
+
     pub fn call(
         &mut self,
         request: &[u8],
@@ -273,7 +366,7 @@ fn host_call(mut caller: Caller<'_, State>, _ctx: u32, request: u32, request_len
 }
 
 pub(crate) fn name_of(bytes: &[u8]) -> Result<String, PluginError> {
-    Ok(wasm_cache::name(engine()?, bytes))
+    Ok(wasm_cache::name(&sandbox()?.engine, bytes))
 }
 
 fn reply_bytes(memory: &[u8], [at, len]: [u32; 2]) -> wasmtime::Result<&[u8]> {
@@ -314,7 +407,11 @@ fn missing(export: &str) -> PluginError {
 
 #[cfg(test)]
 mod tests {
-    use super::{WasmModule, reply_bytes};
+    use std::sync::atomic::Ordering;
+
+    use wasmtime::{Memory, MemoryType};
+
+    use super::{MemoryTotal, WasmModule, reply_bytes, sandbox, store};
 
     fn tables_module(tables: &[u32]) -> Vec<u8> {
         let mut body = vec![tables.len() as u8];
@@ -364,5 +461,29 @@ mod tests {
             "the plugin's reply is 4294967295 bytes; replies over 67108864 bytes are refused, so return less (a smaller overlay or fewer items)"
         );
         assert_eq!(reply_bytes(&memory, [0, 3]).unwrap_err().to_string(), "the plugin returned no reply");
+    }
+
+    #[test]
+    fn pooled_instances_share_one_memory_total() {
+        const PAGE: usize = 64 << 10;
+        let total = MemoryTotal::new(4 * PAGE);
+        let held = || total.held.load(Ordering::Relaxed);
+        let guest = || {
+            let mut store = store(&sandbox().unwrap().engine, total.clone());
+            let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+            (store, memory)
+        };
+        let (mut first, first_memory) = guest();
+        assert!(first.data().limits.may_stay_idle());
+        first_memory.grow(&mut first, 2).unwrap();
+        assert!(!first.data().limits.may_stay_idle());
+        let (mut second, second_memory) = guest();
+        assert!(second_memory.grow(&mut second, 1).is_err());
+        assert_eq!(held(), 4 * PAGE);
+        drop(first);
+        second_memory.grow(&mut second, 1).unwrap();
+        assert_eq!(held(), 2 * PAGE);
+        drop(second);
+        assert_eq!(held(), 0);
     }
 }

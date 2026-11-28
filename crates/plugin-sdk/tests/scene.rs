@@ -10,7 +10,8 @@ fn cx(size: [u32; 2], scale: f64, offset: [f64; 2]) -> RasterCx {
         instance: 0,
         float: true,
         space: true.into(),
-        time: Some(TimeCx { time: 0.0, comp_time: 0.0, frame_rate: 24.0 }),
+        time: Some(TimeCx { time: 0.0, comp_time: 0.0, frame_rate: 24.0, ..Default::default() }),
+        ..Default::default()
     }
 }
 

@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use craft_plugin::{MAX_DATA_KEY, MAX_DATA_KEYS, MAX_DATA_PER_PLUGIN, MAX_DATA_VALUE};
 
-pub type Data = BTreeMap<String, Vec<u8>>;
+pub type Data = BTreeMap<String, Arc<[u8]>>;
 
 pub fn size(data: &Data) -> usize {
     data.iter().map(|(key, value)| key.len() + value.len()).sum()
 }
 
-pub fn write(place: &mut Data, elsewhere: usize, key: &str, value: Option<Vec<u8>>) -> Result<(), String> {
+pub fn write(place: &mut Data, elsewhere: usize, key: &str, value: Option<Arc<[u8]>>) -> Result<(), String> {
     let Some(value) = value else {
         place.remove(key);
         return Ok(());
@@ -18,9 +19,9 @@ pub fn write(place: &mut Data, elsewhere: usize, key: &str, value: Option<Vec<u8
     }
     if value.len() > MAX_DATA_VALUE {
         return Err(format!(
-            "`{key}` would hold {} bytes, and one data value holds at most {} KiB; split it over several keys or keep it in a file under Root::Data",
+            "`{key}` would hold {} bytes, and one data value holds at most {} MiB; split it over several keys or keep it in a file under Root::Data",
             value.len(),
-            MAX_DATA_VALUE >> 10
+            MAX_DATA_VALUE >> 20
         ));
     }
     let old = place.get(key).map(|old| key.len() + old.len());
@@ -47,21 +48,21 @@ mod tests {
     #[test]
     fn writes_within_the_limits_and_refuses_past_them() {
         let mut place = Data::new();
-        write(&mut place, 0, "track", Some(vec![1, 2, 3])).unwrap();
-        assert_eq!(place.get("track"), Some(&vec![1, 2, 3]));
+        write(&mut place, 0, "track", Some([1, 2, 3].into())).unwrap();
+        assert_eq!(place.get("track").map(|value| &value[..]), Some(&[1, 2, 3][..]));
         assert_eq!(size(&place), 8);
-        let big = write(&mut place, 0, "big", Some(vec![0; MAX_DATA_VALUE + 1])).unwrap_err();
-        assert!(big.contains("at most 256 KiB"), "{big}");
-        let full = write(&mut place, MAX_DATA_PER_PLUGIN - 8, "more", Some(vec![0])).unwrap_err();
-        assert!(full.contains("at most 4 MiB"), "{full}");
-        write(&mut place, MAX_DATA_PER_PLUGIN - 8, "track", Some(vec![9, 9, 9])).unwrap();
+        let big = write(&mut place, 0, "big", Some(vec![0; MAX_DATA_VALUE + 1].into())).unwrap_err();
+        assert!(big.contains("at most 16 MiB"), "{big}");
+        let full = write(&mut place, MAX_DATA_PER_PLUGIN - 8, "more", Some([0].into())).unwrap_err();
+        assert!(full.contains("at most 256 MiB"), "{full}");
+        write(&mut place, MAX_DATA_PER_PLUGIN - 8, "track", Some([9, 9, 9].into())).unwrap();
         for n in 1..MAX_DATA_KEYS {
-            write(&mut place, 0, &format!("k{n}"), Some(Vec::new())).unwrap();
+            write(&mut place, 0, &format!("k{n}"), Some([].into())).unwrap();
         }
-        let crowded = write(&mut place, 0, "one-more", Some(Vec::new())).unwrap_err();
-        assert!(crowded.contains("64 keys"), "{crowded}");
+        let crowded = write(&mut place, 0, "one-more", Some([].into())).unwrap_err();
+        assert!(crowded.contains("1024 keys"), "{crowded}");
         write(&mut place, 0, "track", None).unwrap();
         assert_eq!(place.len(), MAX_DATA_KEYS - 1);
-        assert!(write(&mut place, 0, "", Some(Vec::new())).unwrap_err().contains("1 to 256 bytes"));
+        assert!(write(&mut place, 0, "", Some([].into())).unwrap_err().contains("1 to 256 bytes"));
     }
 }

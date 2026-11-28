@@ -2,10 +2,11 @@
 //!
 //! The model owns tabs, search, selection and the consent sheet. It never touches a store itself: `Model::apply`
 //! returns `Effect`s, and `Effect::Work` carries a `Job` that any thread can run against a `Backend` and feed back as
-//! `Action::Finished`. `Model::apply_sync` does that in one call for hosts without a worker thread.
+//! `Action::Finished`. [`Runner`] does that on a job thread, and `Model::apply_sync` in one call for hosts without one.
 
 mod backend;
 mod model;
+mod runner;
 mod words;
 
 #[cfg(any(test, feature = "testing"))]
@@ -19,6 +20,7 @@ pub use backend::*;
 #[cfg(feature = "store")]
 pub use craft_ext_store::{App, Incompatible};
 pub use model::*;
+pub use runner::Runner;
 #[cfg(feature = "store")]
 pub use store::StoreBackend;
 pub use words::Word;

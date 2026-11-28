@@ -206,7 +206,10 @@ fn serve(cx: &mut HostCx, request: &[u8], bulk: &[u8]) -> (Vec<u8>, Bulk) {
     if let Some(refused) = oversized(&call, bulk.len()) {
         return reply(Err(refused));
     }
-    if cx.origin == Origin::Render && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+    if cx.origin == Origin::Render
+        && !matches!(call, HostCall::Core(CoreHostCall::Cancelled))
+        && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return reply(Err("the render was called off".into()));
     }
     if cx.on_task_thread
@@ -442,6 +445,9 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             cx.plugin.images.put(key, width, height, bulk).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Core(CoreHostCall::RemoveImage { key }) => plain(json!(cx.plugin.images.remove(&key))),
+        HostCall::Core(CoreHostCall::Cancelled) => {
+            plain(json!(cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))))
+        }
         HostCall::TimeReads(TimeReadsHostCall::ParamsAt { time }) => {
             cx.host.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into())
         }
@@ -670,7 +676,7 @@ mod tests {
         assert_eq!(refused(set, 256 << 10), None);
         assert_eq!(
             refused(set, usize::MAX).unwrap(),
-            r#"{"err":"`track` would hold 18446744073709551615 bytes, and one data value holds at most 256 KiB; split it over several keys or keep it in a file under Root::Data"}"#
+            r#"{"err":"`track` would hold 18446744073709551615 bytes, and one data value holds at most 16384 KiB; split it over several keys or keep it in a file under Root::Data"}"#
         );
         assert_eq!(refused(r#"{"profile":"core","call":"upload_image","key":"k","width":2,"height":3}"#, 24), None);
         assert_eq!(

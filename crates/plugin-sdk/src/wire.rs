@@ -8,6 +8,9 @@ use crate::kernels::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Me
 pub use crate::mask::MaskPath;
 use crate::viewer::{ToolEvent, ToolSpec};
 
+mod context;
+pub use context::{PixelAspect, Primaries, Shutter, Transfer, WorkingSpace};
+
 pub const ABI: u32 = 1;
 pub const PIXEL_BYTES: usize = 16;
 
@@ -96,7 +99,7 @@ pub enum HookKind {
     BeforeExport,
 }
 
-/// A plugin's answer to [`Call::Hook`]. A veto stops an export; a save always goes ahead and shows the reason.
+/// A plugin's answer to [`CoreCall::Hook`]. A veto stops an export; a save always goes ahead and shows the reason.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum HookReply {
@@ -599,6 +602,8 @@ pub enum ParamKind {
         log: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         percent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        integer: bool,
     },
     Percent {
         default: f64,
@@ -704,7 +709,11 @@ impl Param {
     }
 
     pub fn slider(id: &str, name: &str, default: f64, range: RangeInclusive<f64>) -> Self {
-        Param::new(id, name, ParamKind::Slider { default, min: *range.start(), max: *range.end(), soft: None, log: false, percent: false })
+        Param::new(
+            id,
+            name,
+            ParamKind::Slider { default, min: *range.start(), max: *range.end(), soft: None, log: false, percent: false, integer: false },
+        )
     }
 
     pub fn percent(id: &str, name: &str, default: f64) -> Self {
@@ -714,8 +723,8 @@ impl Param {
     pub fn range(mut self, range: RangeInclusive<f64>) -> Self {
         let (min, max) = (*range.start(), *range.end());
         self.kind = match self.kind {
-            ParamKind::Percent { default, soft, log } => ParamKind::Slider { default, min, max, soft, log, percent: true },
-            ParamKind::Slider { default, soft, log, percent, .. } => ParamKind::Slider { default, min, max, soft, log, percent },
+            ParamKind::Percent { default, soft, log } => ParamKind::Slider { default, min, max, soft, log, percent: true, integer: false },
+            ParamKind::Slider { default, soft, log, percent, integer, .. } => ParamKind::Slider { default, min, max, soft, log, percent, integer },
             other => other,
         };
         self
@@ -733,6 +742,22 @@ impl Param {
             *log = true;
         }
         self
+    }
+
+    /// Makes a slider show whole numbers.
+    pub fn integer(mut self) -> Self {
+        if let ParamKind::Slider { integer, .. } = &mut self.kind {
+            *integer = true;
+        }
+        self
+    }
+
+    /// The text a number control shows for `value`: a whole number on an integer slider, two decimals otherwise.
+    pub fn number_text(&self, value: f64) -> String {
+        match self.kind {
+            ParamKind::Slider { integer: true, .. } => format!("{}", value.round() + 0.0),
+            _ => format!("{value:.2}"),
+        }
     }
 
     pub fn angle(id: &str, name: &str, default: f64) -> Self {
@@ -824,55 +849,28 @@ pub struct RasterCx {
     /// Present only when the app has the time-reads profile.
     #[serde(default)]
     pub time: Option<TimeCx>,
+    #[serde(default)]
+    pub seed: u32,
+    #[serde(default)]
+    pub pixel_aspect: PixelAspect,
+    #[serde(default)]
+    pub adjustment: bool,
 }
 
-/// Where in time an effect renders: layer time, composition time and the frame rate.
+/// Where in time an effect renders: layer time, composition time and the frame rate, and the comp's motion blur and
+/// length and the layer's span.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct TimeCx {
     pub time: f64,
     pub comp_time: f64,
     pub frame_rate: f64,
-}
-
-/// The colour space pixels are rendered in.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-pub struct WorkingSpace {
-    pub primaries: Primaries,
-    pub transfer: Transfer,
-    /// With [`Transfer::Pq`] or [`Transfer::Hlg`], the brightness in nits that 1.0 stands for.
     #[serde(default)]
-    pub hdr_white_nits: Option<f32>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Primaries {
-    Rec709,
-    P3,
-    Rec2020,
-    AcesCg,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Transfer {
-    Linear,
-    Srgb,
-    Pq,
-    Hlg,
-}
-
-impl Default for WorkingSpace {
-    fn default() -> Self {
-        WorkingSpace::from(false)
-    }
-}
-
-impl From<bool> for WorkingSpace {
-    /// `true` is linear Rec.709 and `false` is sRGB-encoded Rec.709.
-    fn from(linear: bool) -> Self {
-        WorkingSpace { primaries: Primaries::Rec709, transfer: if linear { Transfer::Linear } else { Transfer::Srgb }, hdr_white_nits: None }
-    }
+    pub shutter: Option<Shutter>,
+    /// Where the layer starts and ends, in comp seconds.
+    #[serde(default)]
+    pub span: Option<[f64; 2]>,
+    #[serde(default)]
+    pub comp_duration: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -1747,10 +1745,10 @@ impl Form {
     }
 }
 
-pub const MAX_DATA_KEYS: usize = 64;
+pub const MAX_DATA_KEYS: usize = 1024;
 pub const MAX_DATA_KEY: usize = 256;
-pub const MAX_DATA_VALUE: usize = 256 << 10;
-pub const MAX_DATA_PER_PLUGIN: usize = 4 << 20;
+pub const MAX_DATA_VALUE: usize = 16 << 20;
+pub const MAX_DATA_PER_PLUGIN: usize = 256 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1800,6 +1798,7 @@ pub enum CoreHostCall {
     ClosePanel { panel: String, instance: Option<String> },
     CommandState { command: String, enabled: bool, checked: Option<bool> },
     Locale,
+    Cancelled,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1841,6 +1840,8 @@ pub struct ParamsAt {
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub history: Option<u64>,
+    #[serde(default)]
+    pub comp_time: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -3034,16 +3035,36 @@ mod tests {
     #[test]
     fn a_slider_takes_a_soft_range_and_a_log_scale_and_a_percent_takes_a_range() {
         let gain = Param::slider("g", "Gain", 1.0, 0.0..=1000.0).soft(0.01..=10.0).log();
-        assert_eq!(gain.kind, ParamKind::Slider { default: 1.0, min: 0.0, max: 1000.0, soft: Some([0.01, 10.0]), log: true, percent: false });
+        assert_eq!(
+            gain.kind,
+            ParamKind::Slider { default: 1.0, min: 0.0, max: 1000.0, soft: Some([0.01, 10.0]), log: true, percent: false, integer: false }
+        );
         let mix = Param::percent("m", "Mix", 50.0).range(-100.0..=300.0);
-        assert_eq!(mix.kind, ParamKind::Slider { default: 50.0, min: -100.0, max: 300.0, soft: None, log: false, percent: true });
+        assert_eq!(mix.kind, ParamKind::Slider { default: 50.0, min: -100.0, max: 300.0, soft: None, log: false, percent: true, integer: false });
         let sent: Param = serde_json::from_str(&serde_json::to_string(&gain).unwrap()).unwrap();
         assert_eq!(sent, gain);
     }
 
     #[test]
+    fn an_integer_slider_shows_whole_numbers() {
+        let plain = Param::slider("c", "Count", 3.0, 0.0..=10.0);
+        let whole = plain.clone().integer();
+        for value in [0.0, 2.4, 2.6, -0.2, 10.0] {
+            let shown = whole.number_text(value);
+            assert_eq!(shown.parse::<f64>().unwrap(), value.round(), "{shown}");
+            assert!(!shown.contains(['.', '-']) || value.round() < 0.0, "{shown}");
+        }
+        assert_ne!(plain.number_text(2.4), whole.number_text(2.4));
+        assert_eq!(whole.clone().range(0.0..=20.0).number_text(2.6), whole.number_text(2.6), "a new range keeps it");
+        let sent: Param = serde_json::from_str(&serde_json::to_string(&whole).unwrap()).unwrap();
+        assert_eq!(sent, whole);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("integer"), "an older host reads a plain slider as before");
+    }
+
+    #[test]
     fn a_percent_keeps_its_soft_range_and_log_scale_whichever_order_the_modifiers_come_in() {
-        let expected = ParamKind::Slider { default: 50.0, min: -100.0, max: 300.0, soft: Some([1.0, 200.0]), log: true, percent: true };
+        let expected =
+            ParamKind::Slider { default: 50.0, min: -100.0, max: 300.0, soft: Some([1.0, 200.0]), log: true, percent: true, integer: false };
         assert_eq!(Param::percent("m", "Mix", 50.0).soft(1.0..=200.0).log().range(-100.0..=300.0).kind, expected);
         assert_eq!(Param::percent("m", "Mix", 50.0).range(-100.0..=300.0).log().soft(1.0..=200.0).kind, expected);
         assert_eq!(serde_json::to_string(&Param::percent("b", "B", 50.0)).unwrap(), r#"{"id":"b","name":"B","kind":"percent","default":50.0}"#);

@@ -1,9 +1,13 @@
+mod args;
 mod build;
+mod bundle;
 mod check;
+mod dev;
 mod fixture;
 mod new;
 mod pack;
 mod pin;
+mod render;
 mod store;
 
 use std::ffi::OsString;
@@ -12,7 +16,11 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: craft-ext new <name> | build [directory] | pack [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]";
+const USAGE: &str = "Usage: craft-ext new <name> | build [directory] | pack [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]
+  render [directory] [--effect ID] [--set ID=VALUE]... [--in IN.png | --pattern NAME] [--size WxH] [--time S] [--scale F] [--rounds N] [--compare STORED.png] [--native] [--out OUT.png]
+  bench [directory] [--rounds N] [--size WxH]...
+  dev [directory] [--bridge PORT]
+A native build runs in craft-plugin-helper, found beside craft-ext or named by CRAFT_PLUGIN_HELPER.";
 
 enum Command {
     Help,
@@ -20,6 +28,9 @@ enum Command {
     Build(PathBuf),
     Pack(PathBuf),
     Check { directory: PathBuf, bless: bool },
+    Render(Vec<OsString>),
+    Bench(Vec<OsString>),
+    Dev(Vec<OsString>),
     Store(Vec<OsString>),
     PinCheck(Vec<PathBuf>),
     PinBump { rev: String, directory: PathBuf },
@@ -52,6 +63,9 @@ impl Command {
                 Ok(Self::Check { directory: directory(args)?, bless })
             }
             (Some("store"), _) => Ok(Self::Store(rest.to_vec())),
+            (Some("render"), _) => Ok(Self::Render(rest.to_vec())),
+            (Some("bench"), _) => Ok(Self::Bench(rest.to_vec())),
+            (Some("dev"), _) => Ok(Self::Dev(rest.to_vec())),
             (Some("pin"), [flag, roots @ ..]) if flag == "--check" => match roots {
                 [] => Ok(Self::PinCheck(vec![PathBuf::from(".")])),
                 _ if roots.iter().all(|root| !root.is_empty() && !root.to_string_lossy().starts_with('-')) => {
@@ -77,6 +91,9 @@ impl Command {
             Self::Pack(directory) => pack::run(&directory),
             Self::Check { directory, bless } => check::run(&directory, bless),
             Self::Store(args) => store::run(&args),
+            Self::Render(args) => render::run(&args),
+            Self::Bench(args) => render::bench(&args),
+            Self::Dev(args) => dev::run(&args),
             Self::PinCheck(roots) => pin::run_check(&roots),
             Self::PinBump { rev, directory } => pin::run_bump(&directory, &rev),
         }
