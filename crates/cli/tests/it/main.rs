@@ -498,6 +498,8 @@ fn dev_loads_the_plugin_into_the_app_and_again_when_a_file_changes() {
 
     let dir = tempfile::tempdir().unwrap();
     fixture(dir.path(), SHARED_MANIFEST);
+    fs::create_dir_all(dir.path().join("assets/models")).unwrap();
+    fs::write(dir.path().join("assets/models/gem.obj"), "v 0 0 0").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let mut command = Command::new(env!("CARGO_BIN_EXE_craft-ext"));
@@ -517,6 +519,7 @@ fn dev_loads_the_plugin_into_the_app_and_again_when_a_file_changes() {
             let bundle = Path::new(params["path"].as_str().unwrap());
             assert!(bundle.ends_with("target/craft-dev/test.shared"), "{}", bundle.display());
             let manifest: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("plugin.json")).unwrap()).unwrap();
+            assert_eq!(fs::read_to_string(bundle.join("assets/models/gem.obj")).unwrap(), "v 0 0 0");
             loaded.push(manifest["version"].as_str().unwrap().to_string());
             serde_json::json!({})
         } else {

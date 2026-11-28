@@ -9,11 +9,31 @@ use tempfile::TempDir;
 use crate::build::{self, Target};
 use crate::{Result, file_in, pack, read_manifest};
 
-/// Copies the manifest and the files it names from `dir` into `staged`.
+/// Copies the manifest, the files it names and the `assets` folder from `dir` into `staged`.
 pub(crate) fn copy(dir: &Path, staged: &Path, manifest: &Manifest, text: &str) -> Result<()> {
     fs::write(staged.join(MANIFEST_FILE), text)?;
     for name in pack::referenced_files(manifest).into_iter().filter(|name| *name != MANIFEST_FILE) {
         place(&file_in(dir, name)?, staged, name)?;
+    }
+    let assets = dir.join("assets");
+    if assets.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        copy_folder(&assets, &staged.join("assets"))?;
+    }
+    Ok(())
+}
+
+fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        } else {
+            return Err(format!("{} is not a plain file or folder", entry.path().display()).into());
+        }
     }
     Ok(())
 }
