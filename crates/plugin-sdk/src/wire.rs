@@ -8,6 +8,9 @@ use crate::kernels::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Me
 pub use crate::mask::MaskPath;
 use crate::viewer::{ToolEvent, ToolSpec};
 
+mod context;
+pub use context::{PixelAspect, Shutter, WorkingSpace};
+
 pub const ABI: u32 = 1;
 pub const PIXEL_BYTES: usize = 16;
 
@@ -737,6 +740,21 @@ pub struct RenderCx {
     pub float: bool,
     #[serde(default)]
     pub linear: bool,
+    #[serde(default)]
+    pub seed: u32,
+    #[serde(default)]
+    pub pixel_aspect: PixelAspect,
+    #[serde(default, deserialize_with = "context::known_space")]
+    pub working_space: Option<WorkingSpace>,
+    #[serde(default)]
+    pub shutter: Option<Shutter>,
+    /// Where the layer starts and ends, in comp seconds.
+    #[serde(default)]
+    pub span: Option<[f64; 2]>,
+    #[serde(default)]
+    pub comp_duration: f64,
+    #[serde(default)]
+    pub adjustment: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -1666,6 +1684,7 @@ pub enum HostCall {
     DocRead { reads: Vec<crate::doc::DocRead> },
     DocEdit { edit: crate::doc::DocEdit },
     Locale,
+    Cancelled,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -1673,6 +1692,8 @@ pub struct ParamsAt {
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub history: Option<u64>,
+    #[serde(default)]
+    pub comp_time: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
