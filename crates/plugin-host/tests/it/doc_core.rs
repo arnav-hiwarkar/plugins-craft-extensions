@@ -259,3 +259,158 @@ fn two_plugins_whose_ids_share_a_prefix_never_share_a_data_key() {
     let (plugin, kept) = key("acme.glow", "presets/warm").split_once('/').map(|(plugin, kept)| (plugin.to_string(), kept.to_string())).unwrap();
     assert_eq!((plugin.as_str(), kept.as_str()), ("acme.glow", "presets/warm"), "the plugin's id is what comes before the first `/`");
 }
+
+mod lowering {
+    use craft_plugin::doc::{self, CompId, LayerId, LayerKind, Marker, PropRef, PropSeg};
+    use craft_plugin::doc_core::motion::{self, Lowered, Makes};
+    use craft_plugin::doc_core::{DocMade, DocOp, DocValue, NodeRef, Ref};
+    use craft_plugin_host::doc_check::check_edit;
+
+    const COMP: NodeRef = NodeRef(100);
+    const LAYER: NodeRef = NodeRef(205);
+    const EFFECT: NodeRef = NodeRef(377);
+    const MASK: NodeRef = NodeRef(400);
+    const EXPRESSION: NodeRef = NodeRef(500);
+
+    struct Open;
+
+    impl motion::Nodes for Open {
+        fn comp(&self, comp: Option<CompId>) -> Option<NodeRef> {
+            comp.is_none_or(|comp| comp == CompId(1)).then_some(COMP)
+        }
+
+        fn layer(&self, layer: LayerId) -> Option<NodeRef> {
+            (layer == LayerId(5)).then_some(LAYER)
+        }
+
+        fn effect(&self, layer: LayerId, uid: u64) -> Option<NodeRef> {
+            (layer == LayerId(5) && uid == 77).then_some(EFFECT)
+        }
+
+        fn mask(&self, layer: LayerId, index: u32) -> Option<NodeRef> {
+            (layer == LayerId(5) && index == 0).then_some(MASK)
+        }
+
+        fn expression(&self, layer: LayerId, path: &doc::PropPath) -> Option<NodeRef> {
+            (layer == LayerId(5) && *path == doc::PropPath::from("transform/opacity")).then_some(EXPRESSION)
+        }
+    }
+
+    fn kind_of(node: NodeRef) -> Option<String> {
+        let kind = match node {
+            COMP => motion::COMP,
+            LAYER => motion::LAYER,
+            EFFECT => motion::EFFECT,
+            MASK => motion::MASK,
+            EXPRESSION => motion::EXPRESSION,
+            _ => return None,
+        };
+        Some(kind.into())
+    }
+
+    fn lower(ops: Vec<doc::DocOp>) -> Result<Lowered, String> {
+        motion::lower(&doc::DocEdit { label: "Test".into(), ops }, &Open)
+    }
+
+    fn lowered(ops: Vec<doc::DocOp>) -> Lowered {
+        let lowered = lower(ops).unwrap();
+        let checked = check_edit(&motion::schema("testcraft"), "acme.glow", &lowered.edit, kind_of);
+        assert_eq!(checked.as_ref(), Ok(&lowered.edit), "the lowered edit is one the app's schema allows");
+        lowered
+    }
+
+    fn on(path: &str) -> PropRef {
+        PropRef { layer: doc::Ref::Id(LayerId(5)), path: path.into() }
+    }
+
+    #[test]
+    fn an_effect_named_by_its_number_lowers_to_that_effects_own_node() {
+        let inside = |uid: u64| {
+            let path = doc::PropPath(vec![PropSeg::Id("effects".into()), PropSeg::Uid(uid), PropSeg::Id("effect".into())]);
+            doc::DocOp::SetValue { prop: PropRef { layer: doc::Ref::Id(LayerId(5)), path }, value: "acme.glow.bloom".into() }
+        };
+        let set = lowered(vec![inside(77)]);
+        assert_eq!(set.edit.ops, [DocOp::Set { node: EFFECT.into(), prop: "effect".into(), value: DocValue::Text("acme.glow.bloom".into()) }]);
+
+        let applied = lowered(vec![
+            doc::DocOp::ApplyEffect { layer: doc::Ref::Id(LayerId(5)), effect: "acme.glow.bloom".into() },
+            doc::DocOp::SetValue { prop: PropRef { layer: doc::Ref::Made { made: 0 }, path: "effect".into() }, value: "acme.glow.halo".into() },
+        ]);
+        assert!(matches!(&applied.edit.ops[1], DocOp::Set { node: Ref::Made { made: 0 }, .. }), "an effect of this edit is reached by its step");
+
+        assert!(lower(vec![inside(78)]).unwrap_err().starts_with("step 0:"));
+        let twice = doc::PropPath(vec![PropSeg::Uid(77), PropSeg::Uid(77)]);
+        assert!(lower(vec![doc::DocOp::SetValue { prop: PropRef { layer: doc::Ref::Id(LayerId(5)), path: twice }, value: 1.0.into() }]).is_err());
+    }
+
+    #[test]
+    fn an_expression_lowers_to_an_expression_node_made_changed_or_deleted() {
+        let expression = |path: &str, text: Option<&str>| doc::DocOp::SetExpression { prop: on(path), text: text.map(str::to_string) };
+        let made = lowered(vec![expression("transform/points/2", Some("wiggle(2, 10)"))]);
+        let [DocOp::Create { kind, parent, props, .. }] = made.edit.ops.as_slice() else { panic!("{:?}", made.edit.ops) };
+        assert_eq!((kind.as_str(), *parent), (motion::EXPRESSION, Ref::Node(LAYER)));
+        let driven = props.iter().find_map(|(name, value)| (*name == "prop".into()).then_some(value));
+        let Some(DocValue::Text(driven)) = driven else { panic!("{props:?}") };
+        assert_eq!(motion::prop_text(&motion::prop_from_text(driven)).as_ref(), Ok(driven), "the property it drives reads back");
+
+        let changed = lowered(vec![expression("transform/opacity", Some("time * 10"))]);
+        assert_eq!(changed.edit.ops, [DocOp::Set { node: EXPRESSION.into(), prop: "text".into(), value: DocValue::Text("time * 10".into()) }]);
+        assert_eq!(lowered(vec![expression("transform/opacity", None)]).edit.ops, [DocOp::Delete { node: EXPRESSION.into() }]);
+
+        let nothing = lowered(vec![
+            expression("name", None),
+            doc::DocOp::NewLayer { comp: None, kind: LayerKind::Null, name: "Control".into() },
+            doc::DocOp::Rename { layer: doc::Ref::Made { made: 1 }, name: "Rig".into() },
+        ]);
+        assert_eq!((nothing.edit.ops.len(), nothing.from.as_slice()), (2, &[1, 2][..]), "an expression that is not there takes no step to clear");
+        assert_eq!(nothing.makes, [Makes::Nothing, Makes::Layer(0), Makes::Nothing]);
+        assert!(matches!(&nothing.edit.ops[1], DocOp::Set { node: Ref::Made { made: 0 }, .. }), "a later step still finds what an earlier one made");
+    }
+
+    #[test]
+    fn replacing_a_mask_by_its_place_lowers_to_sets_on_that_masks_node() {
+        let mask = craft_plugin::MaskPath {
+            name: "Matte".into(),
+            points: vec![[0.0, 0.0], [8.0, 0.0], [8.0, 8.0]],
+            closed: true,
+            feather: [2.0, 2.0],
+            ..Default::default()
+        };
+        let set = |index| doc::DocOp::SetMask { layer: doc::Ref::Id(LayerId(5)), index, mask: mask.clone() };
+        let replaced = lowered(vec![set(Some(0))]);
+        assert!(replaced.edit.ops.len() > 1);
+        assert!(replaced.edit.ops.iter().all(|op| matches!(op, DocOp::Set { node: Ref::Node(MASK), .. })), "{:?}", replaced.edit.ops);
+        let mut written = craft_plugin::MaskPath::default();
+        for op in &replaced.edit.ops {
+            let DocOp::Set { prop, value, .. } = op else { continue };
+            motion::write_mask(&mut written, &motion::prop_text(prop).unwrap(), value).unwrap();
+        }
+        assert_eq!(written, mask, "the sets carry the whole mask");
+
+        assert!(matches!(lowered(vec![set(None)]).edit.ops.as_slice(), [DocOp::Create { parent: Ref::Node(LAYER), .. }]));
+        assert_eq!(lower(vec![set(Some(3))]).unwrap_err(), "step 0: no mask 3");
+    }
+
+    #[test]
+    fn a_step_that_names_no_comp_lowers_into_the_active_comp() {
+        let layer =
+            |comp| doc::DocOp::NewLayer { comp, kind: LayerKind::Solid { colour: [0.0, 0.0, 0.0, 1.0], size: [64, 64] }, name: "Back".into() };
+        let marker = |comp| doc::DocOp::SetMarker { comp, layer: None, marker: Marker { time: 1.0, duration: 0.5, comment: "Hit".into() } };
+        let active = lowered(vec![layer(None), marker(None), layer(Some(CompId(1)))]);
+        for op in &active.edit.ops {
+            assert!(matches!(op, DocOp::Create { parent: Ref::Node(COMP), .. }), "{op:?}");
+        }
+        assert!(lower(vec![layer(Some(CompId(9)))]).is_err());
+        assert!(lower(vec![marker(Some(CompId(9)))]).is_err());
+
+        let made = [DocMade::Node(LAYER), DocMade::Node(NodeRef(900)), DocMade::Node(NodeRef(901))];
+        let layer_of = |node: NodeRef| (node == LAYER).then_some(LayerId(5));
+        let raised = active.raise(&made[..1], layer_of, |_| None);
+        assert!(raised.is_err(), "the app answered fewer steps than the edit has");
+        let layer_of = |node: NodeRef| Some(LayerId(node.0));
+        assert_eq!(
+            active.raise(&made, layer_of, |_| None),
+            Ok(vec![doc::DocMade::Layer(LayerId(205)), doc::DocMade::Nothing, doc::DocMade::Layer(LayerId(901))])
+        );
+    }
+}

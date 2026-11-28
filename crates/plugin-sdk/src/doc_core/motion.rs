@@ -9,12 +9,17 @@ use super::{
 use crate::doc::{self, CompId, CompInfo, Ease, Interp, LayerId, LayerInfo, LayerKind, Marker};
 use crate::mask::{MaskMode, MaskPath};
 
+mod lower;
+
+pub use lower::{Lowered, Makes, Nodes, lower, prop_from_text, prop_text};
+
 pub const FAMILY: &str = "motion";
 pub const COMP: &str = "comp";
 pub const LAYER: &str = "layer";
 pub const EFFECT: &str = "effect";
 pub const MASK: &str = "mask";
 pub const MARKER: &str = "marker";
+pub const EXPRESSION: &str = "expression";
 
 const COMP_PROPS: [&str; 6] = ["name", "size", "pixel_aspect", "frame_rate", "duration", "work_area"];
 const LAYER_PROPS: [&str; 7] = ["name", "index", "kind", "span", "parent", "selected", "three_d"];
@@ -60,11 +65,15 @@ pub fn family() -> Vec<KindSpec> {
     ];
     let mask = vec![
         PropSpec::new("name", PropType::Text).writable(),
+        PropSpec::new("points", PropType::List(Box::new(PropType::Point(2)))).writable(),
         PropSpec::new("path", PropType::Path).writable(),
         PropSpec::new("inverted", PropType::Bool).writable(),
         PropSpec::new("mode", PropType::Enum(MASK_MODES.iter().map(|mode| mode_name(*mode)).collect())).writable(),
         PropSpec::new("feather", PropType::Point(2)).writable(),
+        PropSpec::new("expansion", number(Unit::Pixels)).writable(),
+        PropSpec::new("opacity", number(Unit::Plain)).writable(),
     ];
+    let expression = vec![PropSpec::new("prop", PropType::Text).writable(), PropSpec::new("text", PropType::Text).writable()];
     let marker = vec![
         PropSpec::new("time", number(Unit::Seconds)).writable(),
         PropSpec::new("duration", number(Unit::Seconds)).writable(),
@@ -72,28 +81,17 @@ pub fn family() -> Vec<KindSpec> {
     ];
     vec![
         spec(COMP, comp, &[LAYER, MARKER], &[]),
-        spec(LAYER, layer, &[EFFECT, MASK, MARKER], &[Create, Delete, Set, SetKeys]),
-        spec(EFFECT, vec![PropSpec::new("effect", PropType::Text).writable()], &[], &[Create, Set, SetKeys]),
+        spec(LAYER, layer, &[EFFECT, MASK, MARKER, EXPRESSION], &[Create, Delete, Set, SetKeys]),
+        spec(EFFECT, vec![PropSpec::new("effect", PropType::Text).writable()], &[EXPRESSION], &[Create, Set, SetKeys]),
         spec(MASK, mask, &[], &[Create, Set]),
         spec(MARKER, marker, &[], &[Create]),
+        spec(EXPRESSION, expression, &[], &[Create, Delete, Set]),
     ]
 }
 
 /// The smallest schema that answers this family, for an app to start from and for tests.
 pub fn schema(app: &str) -> Schema {
     Schema { app: app.into(), version: 1, kinds: family(), time: Some(TimeBase::Seconds), families: vec![FAMILY.into()], reserved_data: Vec::new() }
-}
-
-impl From<CompId> for NodeRef {
-    fn from(comp: CompId) -> Self {
-        NodeRef(comp.0)
-    }
-}
-
-impl From<LayerId> for NodeRef {
-    fn from(layer: LayerId) -> Self {
-        NodeRef(layer.0)
-    }
 }
 
 fn get(node: NodeRef, props: &[&str]) -> DocRead {
@@ -326,22 +324,47 @@ pub fn apply_effect(layer: Ref, effect: &str) -> DocOp {
     create(EFFECT, layer, vec![("effect", text(effect))])
 }
 
-/// A new mask on `layer`.
-pub fn add_mask(layer: Ref, mask: &MaskPath) -> DocOp {
-    let path = doc::BezierPath {
-        vertices: if mask.vertices.is_empty() { mask.points.clone() } else { mask.vertices.clone() },
-        ins: mask.ins.clone(),
-        outs: mask.outs.clone(),
-        closed: mask.closed,
-    };
-    let props = vec![
+fn mask_props(mask: &MaskPath) -> Vec<(&'static str, DocValue)> {
+    let points = |points: &[[f64; 2]]| DocValue::List(points.iter().map(|point| DocValue::Point(point.to_vec())).collect());
+    let path = doc::BezierPath { vertices: mask.vertices.clone(), ins: mask.ins.clone(), outs: mask.outs.clone(), closed: mask.closed };
+    vec![
         ("name", text(&mask.name)),
+        ("points", points(&mask.points)),
         ("path", DocValue::Path(path)),
         ("inverted", DocValue::Bool(mask.inverted)),
         ("mode", DocValue::Enum(mode_name(mask.mode))),
         ("feather", DocValue::Point(mask.feather.to_vec())),
-    ];
-    create(MASK, layer, props)
+        ("expansion", DocValue::Number(mask.expansion)),
+        ("opacity", DocValue::Number(mask.opacity)),
+    ]
+}
+
+/// Writes one property of a mask node into `mask`, for an app that keeps its masks as [`MaskPath`]s.
+pub fn write_mask(mask: &mut MaskPath, prop: &str, value: &DocValue) -> Result<(), String> {
+    let pair = |point: &DocValue| match point {
+        DocValue::Point(point) => <[f64; 2]>::try_from(point.as_slice()).ok(),
+        _ => None,
+    };
+    let wrong = || format!("`{prop}` of a mask cannot hold that value");
+    match (prop, value) {
+        ("name", DocValue::Text(name)) => mask.name = name.clone(),
+        ("points", DocValue::List(points)) => mask.points = points.iter().map(pair).collect::<Option<_>>().ok_or_else(wrong)?,
+        ("path", DocValue::Path(path)) => {
+            (mask.vertices, mask.ins, mask.outs, mask.closed) = (path.vertices.clone(), path.ins.clone(), path.outs.clone(), path.closed);
+        }
+        ("inverted", DocValue::Bool(inverted)) => mask.inverted = *inverted,
+        ("mode", DocValue::Enum(mode)) => mask.mode = MASK_MODES.into_iter().find(|known| mode_name(*known) == *mode).ok_or_else(wrong)?,
+        ("feather", feather) => mask.feather = pair(feather).ok_or_else(wrong)?,
+        ("expansion", DocValue::Number(expansion)) => mask.expansion = *expansion,
+        ("opacity", DocValue::Number(opacity)) => mask.opacity = *opacity,
+        _ => return Err(wrong()),
+    }
+    Ok(())
+}
+
+/// A new mask on `layer`.
+pub fn add_mask(layer: Ref, mask: &MaskPath) -> DocOp {
+    create(MASK, layer, mask_props(mask))
 }
 
 /// A marker on a comp or a layer.
