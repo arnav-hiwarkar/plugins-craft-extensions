@@ -10,6 +10,7 @@ use crate::{Host, Theme, Triangulate};
 #[derive(Default)]
 pub struct Bare<'a> {
     pub unanswered: &'a [u64],
+    pub opened: Vec<String>,
 }
 
 impl Host for Bare<'_> {
@@ -20,6 +21,9 @@ impl Host for Bare<'_> {
     }
     fn unanswered(&self, id: u64) -> bool {
         self.unanswered.contains(&id)
+    }
+    fn open_url(&mut self, url: &str) {
+        self.opened.push(url.to_string());
     }
     fn register(&mut self, _: &str, _: &egui::Response, _: &str) {}
     fn texture(&mut self, _: &egui::Context, _: &str) -> Option<egui::TextureId> {
@@ -384,6 +388,55 @@ fn each_value_above_the_last(events: &[UiEvent]) -> bool {
 
 pub fn cases() -> Vec<Case> {
     vec![
+        Case {
+            name: "a primary button in an end-aligned row sends one Click",
+            size: [300.0, 60.0],
+            tree: vec![Widget::Row {
+                children: vec![Widget::Button { id: 21, text: "Export".into(), enabled: true, style: craft_plugin::ButtonStyle::Primary }],
+                align: craft_plugin::Align::End,
+            }],
+            steps: vec![Step::Click("Export")],
+            expect: Expect::Events(vec![event(21, UiEventKind::Click)]),
+        },
+        Case {
+            name: "clicks on a button and a canvas inside a disabled scope send nothing",
+            size: [300.0, 120.0],
+            tree: vec![Widget::Enabled {
+                enabled: false,
+                children: vec![
+                    Widget::Button { id: 22, text: "Export".into(), enabled: true, style: craft_plugin::ButtonStyle::Danger },
+                    Widget::Canvas { id: 23, size: [80.0, 40.0], shapes: vec![], hover: true, name: Some("Pad".into()) },
+                ],
+            }],
+            steps: vec![Step::Click("Export"), Step::Click("Pad")],
+            expect: Expect::Events(vec![]),
+        },
+        Case {
+            name: "a click on a canvas that did not ask for hover sends its down and up only",
+            size: [200.0, 80.0],
+            tree: vec![Widget::Canvas { id: 24, size: [100.0, 50.0], shapes: vec![], hover: false, name: Some("Graph".into()) }],
+            steps: vec![Step::Click("Graph")],
+            expect: Expect::Holds("only Down then Up for the canvas", |events| {
+                let phases: Vec<PointerPhase> = events
+                    .iter()
+                    .filter_map(|event| match event.kind {
+                        UiEventKind::Pointer(pointer) if event.id == 24 => Some(pointer.phase),
+                        _ => None,
+                    })
+                    .collect();
+                phases == [PointerPhase::Down, PointerPhase::Up]
+            }),
+        },
+        Case {
+            name: "a link and a notice send the plugin nothing",
+            size: [300.0, 140.0],
+            tree: vec![
+                Widget::Link { id: 25, text: "Help".into(), url: "https://example.org/help".into() },
+                Widget::Notice { tone: craft_plugin::Tone::Warn, text: "Name needed".into() },
+            ],
+            steps: vec![Step::Click("Help"), Step::Click("Warning: Name needed")],
+            expect: Expect::Events(vec![]),
+        },
         Case {
             name: "an icon button is clicked by its tooltip text and sends one Click",
             size: [200.0, 80.0],

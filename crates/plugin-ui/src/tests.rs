@@ -325,7 +325,7 @@ fn a_parameter_button_reports_a_press_by_pointer_and_keyboard_only_while_enabled
 #[test]
 fn every_conformance_case_passes_on_the_egui_painter() {
     let failures = crate::conformance::run_all(|| {
-        Box::new(|ui, widgets, unanswered| draw(ui, widgets, &theme(), "plugin.test.panel", &mut Bare { unanswered }))
+        Box::new(|ui, widgets, unanswered| draw(ui, widgets, &theme(), "plugin.test.panel", &mut Bare { unanswered, ..Bare::default() }))
     });
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -661,4 +661,112 @@ fn a_short_list_that_may_fill_the_panel_claims_only_its_rows_so_the_button_after
     harness.run();
     let (list, after) = (harness.get_by_label("List").rect(), harness.get_by_label("After").rect());
     assert!(list.max.y <= after.min.y, "the list area {list:?} reaches over the button {after:?}");
+}
+
+fn moves_over(hover: bool) -> usize {
+    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![], hover, name: Some("Graph".into()) }]);
+    harness.run();
+    let origin = harness.get_by_label("Graph").rect().min;
+    harness.state_mut().clear();
+    for step in 0..50 {
+        harness.event(egui::Event::PointerMoved(origin + vec2(5.0 + step as f32, 40.0)));
+        harness.run();
+    }
+    harness.state().iter().filter(|event| matches!(event.kind, UiEventKind::Pointer(Pointer { phase: PointerPhase::Hover, .. }))).count()
+}
+
+#[test]
+fn a_canvas_without_hover_reports_no_hover_moves() {
+    assert_eq!(moves_over(false), 0);
+    assert!(moves_over(true) >= 1);
+}
+
+#[test]
+fn a_canvas_is_announced_by_its_description_and_still_gets_presses_without_hover() {
+    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![], hover: false, name: Some("Node graph".into()) }]);
+    harness.run();
+    assert_eq!(harness.get_by_label("Node graph").accesskit_node().role(), egui::accesskit::Role::Canvas);
+    harness.get_by_label("Node graph").click();
+    harness.run();
+    let phases: Vec<PointerPhase> = harness
+        .state()
+        .iter()
+        .filter_map(|event| match event.kind {
+            UiEventKind::Pointer(pointer) => Some(pointer.phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(phases, [PointerPhase::Down, PointerPhase::Up]);
+}
+
+#[test]
+fn a_notice_says_its_tone_in_words_and_a_glyph_not_only_in_colour() {
+    use craft_plugin::Tone;
+    let tones = [
+        (Tone::Warn, "Warning", "\u{26a0}"),
+        (Tone::Bad, "Error", "\u{2716}"),
+        (Tone::Good, "Done", "\u{2714}"),
+        (Tone::Neutral, "Note", "\u{2139}"),
+    ];
+    let mut harness = harness(tones.iter().map(|(tone, _, _)| Widget::Notice { tone: *tone, text: "Name needed".into() }).collect());
+    harness.run();
+    for (_, word, glyph) in tones {
+        let name = format!("{word}: Name needed");
+        assert_eq!(harness.get_by_label(&name).accesskit_node().role(), egui::accesskit::Role::Status);
+        assert!(harness.query_by_label(glyph).is_some(), "{word} has its glyph");
+    }
+}
+
+#[test]
+fn a_link_asks_the_host_to_open_it_and_a_spinner_is_a_named_progress_indicator() {
+    let widgets =
+        vec![Widget::Link { id: 5, text: "Help".into(), url: "https://example.org/help".into() }, Widget::Spinner { text: "Working".into() }];
+    let mut harness = Harness::new_ui_state(
+        move |ui, (events, opened): &mut (Vec<UiEvent>, Vec<String>)| {
+            let mut host = Bare::default();
+            events.extend(draw(ui, &widgets, &theme(), "plugin.test.panel", &mut host));
+            opened.extend(host.opened);
+        },
+        (Vec::new(), Vec::new()),
+    );
+    harness.run_steps(2);
+    assert_eq!(harness.get_by_label("Help").accesskit_node().role(), egui::accesskit::Role::Link);
+    assert!(harness.query_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Working").is_some());
+    harness.get_by_label("Help").click();
+    harness.step();
+    assert_eq!(harness.state().1, ["https://example.org/help"]);
+    assert!(harness.state().0.is_empty());
+}
+
+#[test]
+fn a_disabled_scope_greys_its_widgets_and_sends_nothing_and_an_end_row_packs_against_the_right() {
+    let end_row = Widget::Row {
+        children: vec![Widget::Button { id: 4, text: "OK".into(), enabled: true, style: craft_plugin::ButtonStyle::Primary }],
+        align: craft_plugin::Align::End,
+    };
+    let disabled = Widget::Enabled {
+        enabled: false,
+        children: vec![
+            Widget::Button { id: 2, text: "Export".into(), enabled: true, style: Default::default() },
+            Widget::Canvas { id: 3, size: [60.0, 40.0], shapes: vec![], hover: true, name: Some("Pad".into()) },
+        ],
+    };
+    let mut harness = Harness::builder().with_size(vec2(300.0, 200.0)).build_ui_state(
+        move |ui, events: &mut Vec<UiEvent>| {
+            events.extend(draw(ui, &[disabled.clone(), end_row.clone()], &theme(), "plugin.test.panel", &mut Bare::default()))
+        },
+        Vec::new(),
+    );
+    harness.run();
+    assert!(harness.get_by_label("Export").accesskit_node().is_disabled());
+    harness.get_by_label("Export").click();
+    harness.run();
+    harness.get_by_label("Pad").click();
+    harness.run();
+    assert!(harness.state().is_empty(), "{:?}", harness.state());
+    let ok = harness.get_by_label("OK").rect();
+    assert!(ok.center().x > 150.0, "the end row's button sits in the right half: {ok:?}");
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(harness.state(), &vec![UiEvent { id: 4, kind: UiEventKind::Click }]);
 }
