@@ -247,7 +247,7 @@ fn a_command_opens_a_form_and_gets_the_answer_fitted_with_defaults_or_nothing_on
         command(&loaded, "ask", &mut host).unwrap();
         assert_eq!(host.commands, ["Settings"]);
         let answered: Value = serde_json::from_str(&form()).unwrap();
-        assert_eq!(answered, json!({"radius": 100.0, "soft": true, "mode": 0.0, "label": "none"}), "{kind:?}");
+        assert_eq!(answered, json!({"radius": 100.0, "soft": true, "mode": "fast", "label": "none"}), "{kind:?}");
 
         command(&loaded, "ask", &mut Recorder::default()).unwrap();
         assert_eq!(form(), "cancelled", "{kind:?}");
@@ -277,6 +277,33 @@ fn a_gradient_parameter_reaches_the_effect_and_samples_the_same_sandboxed_and_na
         let mut pixels: Vec<Pixel> = vec![[1.0; 4]];
         loaded.plugin.render("ramp", &cx, &Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
         assert_eq!(pixels, [[0.25, 0.0, 0.25, 0.75]], "{kind:?}");
+    });
+}
+
+#[test]
+fn probe_reads_a_choice_and_an_int_through_the_wasm_boundary() {
+    each_kind(|kind| {
+        let loaded = load(kind, &[]);
+        let spec = loaded.plugin.contributions().effects.iter().find(|effect| effect.id == "pick").cloned().unwrap();
+        let note = spec.params.iter().find(|param| param.id == "note").unwrap();
+        assert!(note.hidden, "{kind:?}");
+        let render = |values: &[(&str, craft_plugin::Value)]| {
+            let mut cx = cx(1, 1);
+            cx.params = spec.defaults([1.0, 1.0]);
+            for (id, value) in values {
+                let param = spec.params.iter().find(|param| param.id == *id).unwrap();
+                cx.params.insert(id.to_string(), param.fit(value.clone()).unwrap());
+            }
+            let mut pixels: Vec<Pixel> = vec![[0.5; 4]];
+            loaded.plugin.render("pick", &cx, &Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
+            pixels[0]
+        };
+        let [red, _, blue_of_red, _] = render(&[]);
+        assert!(red < 0.5 && blue_of_red == 0.5, "{kind:?}");
+        let [red_of_blue, _, blue, _] = render(&[("target", craft_plugin::Value::Text("blue".into())), ("level", craft_plugin::Value::Number(7.6))]);
+        assert!(red_of_blue == 0.5 && blue > 0.5 && blue < 1.0, "{kind:?} {blue}");
+        let [_, _, higher, _] = render(&[("target", craft_plugin::Value::Text("blue".into())), ("level", craft_plugin::Value::Number(99.0))]);
+        assert!(higher > blue, "{kind:?}");
     });
 }
 

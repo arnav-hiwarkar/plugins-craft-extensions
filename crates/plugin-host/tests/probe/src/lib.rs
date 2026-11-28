@@ -494,8 +494,8 @@ impl Effect for HostKernels {
         ];
         let modes = ["over", "add", "subtract", "multiply", "screen", "overlay", "darken", "lighten", "difference", "screen hdr"];
         EffectSpec::new("host-kernels", "Host Kernels", "Probe")
-            .param(Param::popup("kernel", "Kernel", &kernels, 0))
-            .param(Param::popup("mode", "Mode", &modes, 0))
+            .param(Param::int("kernel", "Kernel", 0, 0..=kernels.len() as i64 - 1))
+            .param(Param::int("mode", "Mode", 0, 0..=modes.len() as i64 - 1))
     }
 
     fn layout(&self, cx: &Cx) -> Layout {
@@ -756,6 +756,40 @@ impl Effect for Sprite {
     }
 }
 
+options! {
+    enum Target { Red = ("red", "Red"), Blue = ("blue", "Blue") }
+}
+
+params! {
+    struct PickSettings {
+        target: Target = choice("Target", Target::Red),
+        level: i64 = int("Level", 2, 0..=10),
+        note: String = custom("Note", "").hidden(),
+    }
+}
+
+struct Pick;
+
+impl Effect for Pick {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("pick", "Pick", "Probe").params(PickSettings::params())
+    }
+
+    fn layout(&self, _cx: &Cx) -> Layout {
+        Layout::pointwise()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        let settings = PickSettings::read(cx);
+        let level = settings.level as f32 / 10.0 + settings.note.len() as f32;
+        frame.map(|[r, g, b, a]| match settings.target {
+            Target::Red => [level, g, b, a],
+            Target::Blue => [r, g, level, a],
+        });
+        Ok(())
+    }
+}
+
 struct Plain;
 
 impl Effect for Plain {
@@ -770,12 +804,12 @@ impl Effect for Switches {
     fn spec(&self) -> EffectSpec {
         EffectSpec::new("switches", "Switches", "Probe")
             .params([
-                Param::popup("mode", "Mode", &["Plain", "Soft"], 0),
-                Param::slider("softness", "Softness", 4.0, 0.0..=10.0).visible_when("mode", Is::Equals(1.0)),
+                Param::choice("mode", "Mode", &[("plain", "Plain"), ("soft", "Soft")], "plain"),
+                Param::slider("softness", "Softness", 4.0, 0.0..=10.0).visible_when("mode", Is::Choice("soft".into())),
                 Param::checkbox("manual", "Manual", false),
                 Param::slider("amount", "Amount", 1.0, 0.0..=10.0).enabled_when("manual", Is::On),
                 Param::button("reset", "Reset"),
-                Param::button("ask", "Ask Then Reset").visible_when("mode", Is::Equals(0.0)),
+                Param::button("ask", "Ask Then Reset").visible_when("mode", Is::Choice("plain".into())),
             ])
             .preset("Calm", [("softness", craft_plugin::Value::Number(2.0)), ("amount", craft_plugin::Value::Number(5.0))])
     }
@@ -1447,6 +1481,7 @@ fn make() -> Plugin {
         .effect(Halve)
         .effect(Streak)
         .effect(Plain)
+        .effect(Pick)
         .effect(Sprite)
         .effect(ReadInputs)
         .effect(SceneCamera)
@@ -1540,7 +1575,7 @@ fn make() -> Plugin {
             let form = Form::new("Settings")
                 .field(Param::slider("radius", "Radius", 10.0, 0.0..=100.0))
                 .field(Param::checkbox("soft", "Soft", false))
-                .field(Param::popup("mode", "Mode", &["Fast", "Best"], 0))
+                .field(Param::choice("mode", "Mode", &[("fast", "Fast"), ("best", "Best")], "fast"))
                 .field(Param::text("label", "Label", "none"));
             let answer = host::form(form)?.map_or("cancelled".to_string(), |values| json!(values).to_string());
             host::write_file(Root::Data, "form.json", answer.as_bytes())
