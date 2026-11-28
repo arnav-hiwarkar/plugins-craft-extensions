@@ -117,6 +117,9 @@ pub trait DocHost {
 pub trait RasterHost {
     fn effect(&self) -> &EffectSpec;
     fn layer(&mut self, param: &str) -> Option<Pixels>;
+    /// The bytes of the file the file param `param` names, found again by its digest when it moved. The kit has
+    /// checked the effect declared `Read::File` of `param`.
+    fn file(&mut self, param: &str) -> Result<Vec<u8>, String>;
     fn masks(&mut self) -> Vec<MaskPath>;
     fn mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String>;
     fn aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String>;
@@ -327,6 +330,10 @@ mod tests {
 
         fn layer(&mut self, _param: &str) -> Option<Pixels> {
             None
+        }
+
+        fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+            Err("no file here".into())
         }
 
         fn masks(&mut self) -> Vec<MaskPath> {

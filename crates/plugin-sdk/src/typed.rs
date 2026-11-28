@@ -126,6 +126,7 @@ impl Param {
             ParamKind::Button => Value::Bool(false),
             ParamKind::Choice { default, .. } => Value::Text(default.clone()),
             ParamKind::Int { default, .. } => Value::Number(*default as f64),
+            ParamKind::File { .. } => Value::File(crate::wire::FileRef::default()),
         }
     }
 
@@ -154,6 +155,7 @@ impl Param {
             (ParamKind::Int { min, max, .. }, Value::Number(n)) if !n.is_nan() => Some(Value::Number(n.round().clamp(*min as f64, *max as f64))),
             (ParamKind::Choice { options, .. }, Value::Text(id)) if options.iter().any(|option| &option.id == id) => Some(value.clone()),
             (ParamKind::Checkbox { .. } | ParamKind::Layer, Value::Bool(b)) => Some(Value::Bool(*b)),
+            (ParamKind::File { .. }, Value::File(_)) => Some(value.clone()),
             (ParamKind::Point { .. }, Value::List(items)) => list(items, 2),
             (ParamKind::Point3 { .. }, Value::List(items)) => list(items, 3),
             (ParamKind::Color { .. }, Value::List(items)) => list(items, 4),
@@ -183,6 +185,7 @@ impl Param {
                 ParamKind::Gradient { .. } => "a gradient",
                 ParamKind::Curve { .. } => "curve points as text, such as \"0,0 0.5,0.7 1,1\"",
                 ParamKind::Button => "no value, as it is a button",
+                ParamKind::File { .. } => "a file as its path, digest and size",
             };
             format!("parameter `{}` takes {wanted}, not {}", self.id, given(&value))
         })
@@ -196,6 +199,7 @@ fn given(value: &Value) -> String {
         Value::Text(text) => format!("the text {text:?}"),
         Value::List(items) => format!("a list of {} numbers", items.len()),
         Value::Gradient(_) => "a gradient".into(),
+        Value::File(file) => format!("the file {}", file.path),
     }
 }
 

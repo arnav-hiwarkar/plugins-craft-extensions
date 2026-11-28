@@ -582,6 +582,15 @@ impl crate::DocHost for TestHost<'_> {
 }
 
 impl crate::RasterHost for TestHost<'_> {
+    fn file(&mut self, param: &str) -> Result<Vec<u8>, String> {
+        let Some(Value::File(saved)) = self.params.and_then(|params| params.get(param)) else { return Err(format!("`{param}` names no file")) };
+        let now = crate::file_ref(Path::new(&saved.path)).map_err(|error| format!("{}: {error}", saved.path))?;
+        if now.digest != saved.digest {
+            return Err(format!("`{}` changed since it was saved; relink it", saved.path));
+        }
+        std::fs::read(&saved.path).map_err(|error| format!("{}: {error}", saved.path))
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         match self.host_effect() {
             Some(spec) => spec,

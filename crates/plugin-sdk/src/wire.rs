@@ -761,6 +761,13 @@ pub enum ParamKind {
         min: i64,
         max: i64,
     },
+    /// A file the user picks, saved with the project as a [`FileRef`]; an effect reads it with `cx.file` after
+    /// declaring `Read::File` of the param.
+    File {
+        extensions: Vec<String>,
+        #[serde(rename = "file_kind")]
+        kind: FileKind,
+    },
 }
 
 impl Param {
@@ -882,6 +889,11 @@ impl Param {
         Param::new(id, name, ParamKind::Choice { options, default: default.into() })
     }
 
+    /// A file of `kind` with one of `extensions` (no dots), such as `["cube"]` for a LUT.
+    pub fn file(id: &str, name: &str, kind: FileKind, extensions: &[&str]) -> Self {
+        Param::new(id, name, ParamKind::File { extensions: extensions.iter().map(|extension| extension.to_string()).collect(), kind })
+    }
+
     /// A whole number in `range`, saved as a number with no fraction.
     pub fn int(id: &str, name: &str, default: i64, range: RangeInclusive<i64>) -> Self {
         Param::new(id, name, ParamKind::Int { default, min: *range.start(), max: *range.end() })
@@ -938,7 +950,28 @@ pub enum Value {
     Number(f64),
     List(Vec<f64>),
     Text(String),
+    File(FileRef),
     Gradient(Gradient),
+}
+
+/// A file a file param names, saved with the project: where it was, its SHA-256 and its size, so the app can find it
+/// again when it moves and frames cached from it redraw when it changes.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FileRef {
+    pub path: String,
+    pub digest: [u8; 32],
+    pub size: u64,
+}
+
+/// What a file param holds, so the app offers the right files and reads them the right way.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Data,
+    Image,
+    Lut,
+    Model,
+    Font,
 }
 
 /// What an effect renders with: its params, the size and placement of its layer, and the working colour space.
@@ -1922,6 +1955,7 @@ pub enum DocHostCall {
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum RasterHostCall {
     Layer { param: String },
+    File { param: String },
     Masks,
     MaskCoverage { mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },
     Aux { channels: Vec<Channel>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },

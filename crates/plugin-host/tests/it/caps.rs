@@ -64,6 +64,10 @@ impl craft_plugin_host::CoreHost for Quiet {
 }
 
 impl craft_plugin_host::RasterHost for Quiet {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -380,6 +384,10 @@ impl craft_plugin_host::CoreHost for Forms {
 }
 
 impl craft_plugin_host::RasterHost for Forms {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }

@@ -302,6 +302,10 @@ impl craft_plugin_host::CoreHost for Recorder {
 }
 
 impl craft_plugin_host::RasterHost for Recorder {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -972,6 +976,10 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
     }
 
     impl craft_plugin_host::RasterHost for Slow {
+        fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+            Err("no file here".into())
+        }
+
         fn effect(&self) -> &craft_plugin::EffectSpec {
             any_effect()
         }
@@ -1160,6 +1168,10 @@ impl craft_plugin_host::CoreHost for CalledOff {
 }
 
 impl craft_plugin_host::RasterHost for CalledOff {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -1356,6 +1368,10 @@ fn a_render_called_off_stops_at_the_next_pass_and_keeps_its_input() {
     }
 
     impl craft_plugin_host::RasterHost for CallsOffWhenDone {
+        fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+            Err("no file here".into())
+        }
+
         fn effect(&self) -> &craft_plugin::EffectSpec {
             any_effect()
         }
@@ -1543,6 +1559,10 @@ impl craft_plugin_host::CoreHost for CallsOffAfterABand {
 }
 
 impl craft_plugin_host::RasterHost for CallsOffAfterABand {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -1748,6 +1768,10 @@ fn a_render_called_off_during_a_host_callback_gets_no_more_answers_from_the_app(
     }
 
     impl craft_plugin_host::RasterHost for CallsOffInMasks {
+        fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+            Err("no file here".into())
+        }
+
         fn effect(&self) -> &craft_plugin::EffectSpec {
             any_effect()
         }
@@ -2215,6 +2239,10 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     }
 
     impl craft_plugin_host::RasterHost for SlowPicker {
+        fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+            Err("no file here".into())
+        }
+
         fn effect(&self) -> &craft_plugin::EffectSpec {
             any_effect()
         }
@@ -3020,6 +3048,10 @@ impl craft_plugin_host::CoreHost for Scribbles {
 }
 
 impl craft_plugin_host::RasterHost for Scribbles {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -3264,6 +3296,10 @@ impl craft_plugin_host::CoreHost for AuxGrid {
 }
 
 impl craft_plugin_host::RasterHost for AuxGrid {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -3614,6 +3650,10 @@ impl craft_plugin_host::CoreHost for OtherFrames {
 }
 
 impl craft_plugin_host::RasterHost for OtherFrames {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         match self.host_effect() {
             Some(spec) => spec,
@@ -3844,6 +3884,10 @@ impl craft_plugin_host::CoreHost for CoverGrid {
 }
 
 impl craft_plugin_host::RasterHost for CoverGrid {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }

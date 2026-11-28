@@ -191,6 +191,10 @@ impl craft_plugin_host::DocHost for Document {
 }
 
 impl craft_plugin_host::RasterHost for Document {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }

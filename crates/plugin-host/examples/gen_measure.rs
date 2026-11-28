@@ -69,6 +69,10 @@ impl craft_plugin_host::CoreHost for NoHost {
 }
 
 impl craft_plugin_host::RasterHost for NoHost {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }

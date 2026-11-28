@@ -137,6 +137,9 @@ fn value(id: &str, text: &str, kind: &ParamKind) -> Result<Value> {
             .map(Value::Gradient)
             .map_err(|_| wrong(r#"a gradient as JSON, such as {"colors":[[0,[0,0,0,1]],[1,[1,1,1,1]]]}"#)),
         ParamKind::Layer | ParamKind::Mask => Err(wrong("no value: render fills it from the input picture")),
+        ParamKind::File { .. } => craft_plugin_host::file_ref(std::path::Path::new(text))
+            .map(Value::File)
+            .map_err(|error| wrong(&format!("a file that can be read ({error})"))),
         ParamKind::Button => Err(wrong("no value: it is a button")),
     }
 }

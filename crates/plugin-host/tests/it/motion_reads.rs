@@ -154,3 +154,58 @@ fn catalogue_lists_built_in_and_plugin_effects_once() {
     );
     assert_eq!(list(json!(["command", "preset"])).len(), 2, "a plugin with no permission reads what the app can run");
 }
+
+struct Lut;
+
+impl craft_plugin::Effect for Lut {
+    fn spec(&self) -> craft_plugin::EffectSpec {
+        use craft_plugin::{FileKind, Param, ParamRef, Read};
+        craft_plugin::EffectSpec::new("lut", "LUT", "Colour")
+            .param(Param::file("table", "Table", FileKind::Lut, &["cube"]))
+            .reads([Read::File(ParamRef("table".into()))])
+    }
+
+    fn layout(&self, _cx: &craft_plugin::Cx) -> craft_plugin::Layout {
+        craft_plugin::Layout::pointwise()
+    }
+
+    fn render(&self, cx: &craft_plugin::Cx, frame: &mut craft_plugin::Frame) -> craft_plugin::Result<()> {
+        let table = cx.file("table")?;
+        let first = f32::from(table.first().copied().unwrap_or(0));
+        frame.pixels.iter_mut().for_each(|pixel| *pixel = [table.len() as f32, first, 0.0, 1.0]);
+        Ok(())
+    }
+}
+
+fn lut() -> craft_plugin::Plugin {
+    craft_plugin::Plugin::new().effect(Lut)
+}
+
+#[test]
+fn a_file_param_is_read_at_render_and_keyed_by_its_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("warm.cube");
+    std::fs::write(&path, b"LUT_1D_SIZE 2").unwrap();
+    let saved = craft_plugin_host::file_ref(&path).unwrap();
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.lut", "name": "LUT", "version": "1.0.0", "api": 3, "entry": {"wasm": "lut.wasm"}}"#).unwrap();
+    let plugin = TestPlugin::with_manifest(manifest, lut()).unwrap();
+    let render = |file: &craft_plugin::FileRef| plugin.render("lut").size(2, 1).float().set("table", craft_plugin::Value::File(file.clone())).run();
+    let drawn = render(&saved).unwrap();
+    assert_eq!(drawn.at(0, 0), [13.0, f32::from(b'L'), 0.0, 1.0], "the effect read the file with no files.read permission");
+
+    std::fs::write(&path, b"LUT_1D_SIZE 3").unwrap();
+    let changed = render(&saved).unwrap_err();
+    assert!(changed.contains("changed since it was saved"), "{changed}");
+    let resaved = craft_plugin_host::file_ref(&path).unwrap();
+    assert_ne!(resaved.digest, saved.digest);
+
+    let spec = craft_plugin::Effect::spec(&Lut);
+    let key = |file: &craft_plugin::FileRef| {
+        let params = std::collections::BTreeMap::from([("table".to_string(), craft_plugin::Value::File(file.clone()))]);
+        let cx = craft_plugin::RasterCx { params, size: [2, 1], scale: 1.0, ..Default::default() };
+        craft_plugin_host::cache_key(&spec, &cx, &mut crate::Recorder::default())
+    };
+    assert_ne!(key(&saved), key(&resaved), "a changed file is a new cache key");
+    assert_eq!(key(&resaved), key(&resaved));
+}

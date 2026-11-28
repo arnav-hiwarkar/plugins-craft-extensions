@@ -89,6 +89,10 @@ impl craft_plugin_host::CoreHost for Stage {
 }
 
 impl craft_plugin_host::RasterHost for Stage {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }

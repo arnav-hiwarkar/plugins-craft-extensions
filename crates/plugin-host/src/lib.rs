@@ -3,6 +3,7 @@ mod app;
 mod cache;
 pub mod data;
 pub mod doc_check;
+mod files;
 pub mod forward;
 mod host;
 mod idle;
@@ -39,6 +40,7 @@ pub use craft_plugin::{
     PluginRef, RasterCx, Read, Rect, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget,
     applied_padding, default_curves_text,
 };
+pub use files::file_ref;
 pub use host::{
     Access, Answer, AuxPlanes, CallHost, CoreCallHost, CoreHost, DocHost, Headless, MAX_FRAME_SCALE, Origin, Pixels, RasterCallHost, RasterHost,
     Samples, SceneHost, Ticket, TimeReadsHost, cache_key, check_frame,

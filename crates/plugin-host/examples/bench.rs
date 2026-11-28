@@ -66,6 +66,10 @@ impl craft_plugin_host::CoreHost for NoHost {
 }
 
 impl craft_plugin_host::RasterHost for NoHost {
+    fn file(&mut self, _param: &str) -> Result<Vec<u8>, String> {
+        Err("no file here".into())
+    }
+
     fn effect(&self) -> &craft_plugin::EffectSpec {
         any_effect()
     }
@@ -210,7 +214,7 @@ fn defaults(plugin: &Plugin, effect: &str, size: [u32; 2]) -> BTreeMap<String, V
                 ParamKind::Text { default } | ParamKind::Custom { default } => Value::Text(default.clone()),
                 ParamKind::Gradient { default } => Value::Gradient(default.clone()),
                 ParamKind::Curve { default, channels } => Value::Text(craft_plugin_host::default_curves_text(default, *channels)),
-                ParamKind::Layer | ParamKind::Mask | ParamKind::Button => return None,
+                ParamKind::Layer | ParamKind::Mask | ParamKind::Button | ParamKind::File { .. } => return None,
             };
             Some((p.id.clone(), value))
         })

@@ -59,6 +59,7 @@ fn access(call: &HostCall, host: &CallHost, plugin: &Identity, origin: Origin) -
         HostCall::Core(CoreHostCall::Log { .. })
         | HostCall::Core(CoreHostCall::Notify { .. })
         | HostCall::Raster(RasterHostCall::Layer { .. })
+        | HostCall::Raster(RasterHostCall::File { .. })
         | HostCall::TimeReads(TimeReadsHostCall::LayerAt { .. })
         | HostCall::TimeReads(TimeReadsHostCall::Source { .. })
         | HostCall::Raster(RasterHostCall::Masks)
@@ -95,6 +96,7 @@ fn access(call: &HostCall, host: &CallHost, plugin: &Identity, origin: Origin) -
 fn undeclared(call: &HostCall, spec: &EffectSpec) -> Option<String> {
     let needs: Vec<Read> = match call {
         HostCall::Raster(RasterHostCall::Aux { channels, .. }) => channels.iter().cloned().map(Read::Aux).collect(),
+        HostCall::Raster(RasterHostCall::File { param }) => vec![Read::File(craft_plugin::ParamRef(param.clone()))],
         HostCall::Scene(SceneHostCall::Scene) | HostCall::Scene(SceneHostCall::Placement { time: None, .. }) => vec![Read::Scene],
         HostCall::Scene(SceneHostCall::SceneAt { .. }) | HostCall::Scene(SceneHostCall::Placement { time: Some(_), .. }) => {
             vec![Read::Scene, Read::OtherFrames]
@@ -116,6 +118,11 @@ fn undeclared(call: &HostCall, spec: &EffectSpec) -> Option<String> {
     }
     if !channels.is_empty() {
         declare.push_str(&format!(".reads_aux([{}])", channels.join(", ")));
+    }
+    for read in &missing {
+        if let Read::File(param) = read {
+            declare.push_str(&format!(".reads([Read::File(ParamRef(\"{}\".into()))])", param.0));
+        }
     }
     (!declare.is_empty()).then_some(declare)
 }

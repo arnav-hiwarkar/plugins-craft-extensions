@@ -325,6 +325,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         }
         .map(|value| (value, Bulk::None)),
         HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.raster()?.layer(&param)),
+        HostCall::Raster(RasterHostCall::File { param }) => cx.host.raster()?.file(&param).map(|bytes| (Value::Null, Bulk::Bytes(bytes))),
         HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.time()?.layer_at(&param, time)),
         HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.time()?.source(time)),
         HostCall::Raster(RasterHostCall::Masks) if !reads_masks(&cx.host) => plain(json!([])),

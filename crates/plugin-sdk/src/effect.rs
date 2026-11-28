@@ -212,6 +212,11 @@ impl Cx {
         image(&HostCall::Raster(RasterHostCall::Layer { param: param.into() }))
     }
 
+    /// The bytes of the file param `param` names; the effect declares `Read::File` of `param` to read it.
+    pub fn file(&self, param: &str) -> Result<Vec<u8>> {
+        host::call::<serde_json::Value>(&HostCall::Raster(RasterHostCall::File { param: param.into() }), &[]).map(|(_, bytes)| bytes.bytes().to_vec())
+    }
+
     pub fn layer_at(&self, param: &str, comp_time: f64) -> Option<Image> {
         image(&HostCall::TimeReads(TimeReadsHostCall::LayerAt { param: param.into(), time: comp_time }))
     }
