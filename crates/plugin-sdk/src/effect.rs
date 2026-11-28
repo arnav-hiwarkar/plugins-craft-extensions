@@ -245,10 +245,15 @@ impl Cx {
     pub fn at(&self, layer_time: f64) -> Option<Cx> {
         let answer = params_at(layer_time)?;
         let mut cx = self.0.clone();
-        cx.comp_time += layer_time - cx.time;
+        cx.comp_time = answer.comp_time.unwrap_or(cx.comp_time + layer_time - cx.time);
         cx.time = layer_time;
         cx.params = answer.params;
         Some(Cx(cx, self.1))
+    }
+
+    /// Whether the app has called this render off; a long render checks it and returns early.
+    pub fn cancelled(&self) -> bool {
+        host::call::<bool>(&HostCall::Cancelled, &[]).is_ok_and(|(cancelled, _)| cancelled)
     }
 
     pub fn param_history(&self) -> Option<u64> {

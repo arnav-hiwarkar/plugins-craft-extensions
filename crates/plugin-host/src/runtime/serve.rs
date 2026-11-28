@@ -205,7 +205,10 @@ fn serve(cx: &mut HostCx, request: &[u8], bulk: &[u8]) -> (Vec<u8>, Bulk) {
     if let Some(refused) = oversized(&call, bulk.len()) {
         return reply(Err(refused));
     }
-    if cx.origin == Origin::Render && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+    if cx.origin == Origin::Render
+        && !matches!(call, HostCall::Cancelled)
+        && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return reply(Err("the render was called off".into()));
     }
     if cx.on_task_thread
@@ -428,6 +431,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         HostCall::ClosePanel { panel, instance } => cx.host.panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None)),
         HostCall::UploadImage { key, width, height } => cx.plugin.images.put(key, width, height, bulk).map(|()| (Value::Null, Bulk::None)),
         HostCall::RemoveImage { key } => plain(json!(cx.plugin.images.remove(&key))),
+        HostCall::Cancelled => plain(json!(cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed)))),
         HostCall::ParamsAt { time } => cx.host.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into()),
         HostCall::ClipboardRead => cx.host.clipboard().map(|text| (json!(text), Bulk::None)),
         HostCall::ClipboardWrite { text } => cx.host.set_clipboard(&text).map(|()| (Value::Null, Bulk::None)),
