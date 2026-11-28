@@ -374,3 +374,163 @@ fn bump_rewrites_every_manifest() {
     assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
     check_fails(dir.path(), &["pin", "abc"], "a full 40-character lowercase hex commit");
 }
+
+const LEVEL_PLUGIN: &str = r#"use craft_plugin::prelude::*;
+
+struct Level;
+
+impl Effect for Level {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("level", "Level", "Test")
+            .param(Param::slider("level", "Level", 0.0, 0.0..=1.0))
+            .param(Param::layer("other", "Other"))
+            .time_dependent()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        let blue = cx.layer("other").map_or(0.0, |image| image.at(0, 0)[2]);
+        let drawn = [cx.f("level") as f32, (cx.time / 10.0) as f32, blue, 1.0];
+        frame.map(|_| drawn);
+        Ok(())
+    }
+}
+
+fn plugin() -> Plugin {
+    Plugin::new().effect(Level)
+}
+
+craft_plugin::export!(plugin);
+"#;
+
+fn level_crate(dir: &Path) {
+    let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sdk = kit.join("crates/plugin-sdk");
+    let cargo = format!(
+        "[package]\nname = \"level\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\ncraft-plugin = {{ path = '{}' }}\n\n[workspace]\n",
+        sdk.display()
+    );
+    fs::write(dir.join("Cargo.toml"), cargo).unwrap();
+    fs::copy(kit.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), LEVEL_PLUGIN).unwrap();
+    let manifest = r#"{"id":"test.level","name":"Level","version":"1.0.0","api":2,"entry":{"wasm":"plugin.wasm"}}"#;
+    fs::write(dir.join("plugin.json"), manifest).unwrap();
+}
+
+#[test]
+fn render_builds_a_crate_and_draws_the_given_inputs_as_a_check_fixture_with_the_same_ones_does() {
+    use craft_plugin_host::testing::Picture;
+
+    let dir = tempfile::tempdir().unwrap();
+    level_crate(dir.path());
+    let in_target = |args: &[&str]| {
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("level-plugin");
+        Command::new(env!("CARGO_BIN_EXE_craft-ext")).current_dir(dir.path()).env("CARGO_TARGET_DIR", target).args(args).output().unwrap()
+    };
+    let passes = |args: &[&str]| {
+        let output = in_target(args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let blue = Picture { width: 8, height: 4, pixels: vec![[0.0, 0.0, 0.6, 1.0]; 32] };
+    blue.save(&dir.path().join("blue.png")).unwrap();
+
+    let said = passes(&["render", "--set", "level=0.25", "--time", "5", "--in", "blue.png", "--out", "out.png"]);
+    assert!(said.starts_with("rendered `level` at 8x4 in ") && said.contains("(sandboxed): out.png"), "{said}");
+    assert!(!dir.path().join("plugin.wasm").exists(), "render stages its build outside the plugin folder");
+    let out = Picture::open(&dir.path().join("out.png")).unwrap();
+    assert_eq!(out.rgba8(), [64, 128, 153, 255].repeat(32));
+
+    passes(&["render", ".", "--size", "6x2", "--pattern", "checker", "--set", "level=1"]);
+    let defaulted = Picture::open(&dir.path().join("target/level.png")).unwrap();
+    assert_eq!((defaulted.width, defaulted.height, defaulted.at(5, 1)[0]), (6, 2, 1.0));
+    let compare = ["render", "--set", "level=0.25", "--time", "5", "--in", "blue.png", "--out", "again.png", "--compare"];
+    assert!(passes(&[&compare[..], &["out.png"]].concat()).contains("matches the stored frame out.png"));
+    blue.save(&dir.path().join("other.png")).unwrap();
+    let refused = in_target(&[&compare[..], &["other.png"]].concat());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(!refused.status.success() && error.contains("32 of 32 pixels are off by more than 1/255"), "{error}");
+
+    passes(&["build"]);
+    let folder = dir.path().join("fixtures/lit");
+    blue.save(&folder.join("blue.png")).unwrap();
+    let config = r#"{"effect":"level","params":{"level":1},"size":[2,2],"time":10,"layers":{"other":"blue.png"},"tolerance":1}"#;
+    fs::write(folder.join("params.json"), config).unwrap();
+    let expected = Picture { width: 2, height: 2, pixels: vec![[1.0, 1.0, 0.6, 1.0]; 4] };
+    expected.save(&folder.join("expected.png")).unwrap();
+    assert!(passes(&["check"]).contains("1 fixture passed\n"));
+    fs::write(folder.join("params.json"), config.replace(r#""other""#, r#""missing""#)).unwrap();
+    let refused = in_target(&["check"]);
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(!refused.status.success() && error.contains("effect `level` has no layer parameter `missing`"), "{error}");
+}
+
+const SHARED_MANIFEST: &str = r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#;
+
+#[test]
+fn bench_prints_a_timing_for_every_effect_at_every_size() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path(), SHARED_MANIFEST);
+    let printed = succeeds(dir.path(), &["bench", "--rounds", "3", "--size", "64x32", "--size", "16x8"]);
+    let lines: Vec<Vec<&str>> = printed.lines().map(|line| line.split_whitespace().collect()).collect();
+    assert!(printed.contains("best of 3 renders"), "{printed}");
+    assert_eq!(lines[1], ["effect", "size", "sandboxed"], "{printed}");
+    for (line, size) in lines[2..4].iter().zip(["64x32", "16x8"]) {
+        assert_eq!((line[0], line[1], line[3]), ("peek", size, "ms"), "{printed}");
+        assert!(line[2].parse::<f64>().is_ok_and(|millis| millis >= 0.0), "{printed}");
+    }
+}
+
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn dev_loads_the_plugin_into_the_app_and_again_when_a_file_changes() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path(), SHARED_MANIFEST);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_craft-ext"));
+    command.current_dir(dir.path()).args(["dev", "--bridge", &port]).stdout(std::process::Stdio::null());
+    let _dev = Running(command.spawn().unwrap());
+    let (connected, accepted) = std::sync::mpsc::channel();
+    std::thread::spawn(move || connected.send(listener.accept().unwrap().0));
+    let stream = accepted.recv_timeout(Duration::from_secs(60)).expect("dev connects to the app");
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut requests = BufReader::new(stream).lines();
+    let (mut loaded, mut changed) = (Vec::new(), false);
+    for _ in 0..100 {
+        let request: serde_json::Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+        let params = &request["params"]["params"];
+        let result = if request["params"]["command"] == "plugin.load" {
+            let bundle = Path::new(params["path"].as_str().unwrap());
+            assert!(bundle.ends_with("target/craft-dev/test.shared"), "{}", bundle.display());
+            let manifest: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("plugin.json")).unwrap()).unwrap();
+            loaded.push(manifest["version"].as_str().unwrap().to_string());
+            serde_json::json!({})
+        } else {
+            assert_eq!((request["params"]["command"].as_str(), params["id"].as_str()), (Some("plugin.log"), Some("test.shared")));
+            if !changed {
+                fs::write(dir.path().join("plugin.json"), SHARED_MANIFEST.replace("1.0.0", "2.0.0")).unwrap();
+                changed = true;
+            }
+            serde_json::json!({"load": 1, "missed": 0, "lines": []})
+        };
+        writeln!(writer, "{}", serde_json::json!({"id": request["id"], "ok": true, "result": result})).unwrap();
+        if loaded.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(loaded, ["1.0.0", "2.0.0"]);
+}
