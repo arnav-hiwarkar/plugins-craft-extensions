@@ -46,30 +46,18 @@ fn copy_data(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(&staging, to)
 }
 
-fn migrate_bundle(source: &Registry, target: &mut Registry, existing: &Registry, bundle: &Bundle) -> Result<(), BundleError> {
+fn migrate_bundle(source: &Registry, target: &mut Registry, bundle: &Bundle) -> Result<(), BundleError> {
     let id = &bundle.manifest.id;
     let digest = bundle.folder_digest().ok_or_else(|| BundleError::NotInstalled(id.clone()))?;
-    let migrated = match existing.current(id) {
-        Some(current) => current,
-        None => match target.install_checked(&bundle.dir, |staged| {
-            if existing.current(id).is_some() {
-                return Err(format!("the shared store already has a plug-in `{id}`"));
-            }
-            if staged.digest().map_err(|error| error.to_string())? != digest {
-                return Err(format!("the old plug-in `{id}` changed during migration"));
-            }
-            Ok(())
-        }) {
-            Ok(installed) => installed,
-            Err(BundleError::Rejected(_)) if existing.current(id).is_some() => return Ok(()),
-            Err(BundleError::Refused(_, Refusal::Revoked(_)) | BundleError::WouldReplaceStorePackage(_)) => return Ok(()),
-            Err(error) => return Err(error),
-        },
+    let migrated = match target.import_release(source, id) {
+        Ok(imported) => imported,
+        Err(BundleError::Refused(_, Refusal::Revoked(_))) => return Ok(()),
+        Err(BundleError::Rejected(why)) if target.current(id).is_some_and(|current| current.folder_digest() != Some(digest.clone())) => {
+            log::warn!("{why}");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     };
-    if migrated.folder_digest().as_deref() != Some(&digest) {
-        log::warn!("the shared store already has a different plug-in `{id}`");
-        return Ok(());
-    }
 
     let data = target.data_dir(id);
     copy_data(&source.data_dir(id), &data).map_err(|error| BundleError::Io(data, error))?;
@@ -111,10 +99,9 @@ pub(super) fn migrate(app: &AppId, legacy: &Path, suite: &Path, revocations: fn(
     recover(&mut target, app)?;
     let mut source = Registry::open(legacy);
     recover(&mut source, app)?;
-    let existing = Registry::for_app(suite, app.id);
     let mut retry = false;
-    for bundle in source.bundles() {
-        let result = bundle.and_then(|bundle| migrate_bundle(&source, &mut target, &existing, &bundle));
+    for bundle in source.try_bundles()? {
+        let result = bundle.and_then(|bundle| migrate_bundle(&source, &mut target, &bundle));
         if let Err(error) = result {
             retry = true;
             log::warn!("a plug-in in the old store was not moved into the shared store: {error}");
@@ -162,7 +149,7 @@ mod tests {
         assert!(target.consent(id).is_none());
         launcher.disable(id).unwrap();
 
-        migrate_bundle(&source, &mut target, &launcher, &installed).unwrap();
+        migrate_bundle(&source, &mut target, &installed).unwrap();
 
         let current = launcher.current(id).unwrap();
         assert_eq!(launcher.grants(&current), Err(Refusal::Disabled));
@@ -175,11 +162,10 @@ mod tests {
         let mut target = Registry::for_app(&root.path().join("suite"), APP);
         let bundle = source.install(&data_bundle(root.path(), "test.changed-migration")).unwrap();
         source.approve(&bundle).unwrap();
-        let existing = Registry::for_app(&root.path().join("suite"), APP);
         let installed = target.install(&bundle.dir).unwrap();
         fs::write(installed.dir.join("a.cube"), "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n").unwrap();
 
-        let error = migrate_bundle(&source, &mut target, &existing, &bundle).unwrap_err();
+        let error = migrate_bundle(&source, &mut target, &bundle).unwrap_err();
         assert!(matches!(error, BundleError::Refused(_, Refusal::Changed(_))), "{error}");
         assert!(target.consent("test.changed-migration").is_none());
     }

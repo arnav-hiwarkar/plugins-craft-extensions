@@ -177,6 +177,70 @@ fn the_old_plugin_folder_moves_into_the_suite_once_with_its_consent_and_data() {
 }
 
 #[test]
+fn a_malformed_old_store_is_kept_and_retried() {
+    let root = tempfile::tempdir().unwrap();
+    let (legacy, suite) = (root.path().join("Plugins"), root.path().join("suite"));
+    let mut old = Registry::open(&legacy);
+    let installed = old.install(&data_bundle(root.path(), "test.kept-old")).unwrap();
+    old.approve(&installed).unwrap();
+    drop(old);
+    let store = legacy.join(craft_ext_store::STORE_FILE);
+    let good = fs::read(&store).unwrap();
+    fs::write(&store, b"{ not json").unwrap();
+
+    migrate(&legacy, &suite);
+
+    assert!(legacy.is_dir() && !legacy.with_extension("migrated").exists());
+    assert!(Registry::for_app(&suite, APP).current("test.kept-old").is_none());
+
+    fs::write(&store, good).unwrap();
+    let plugins = migrate(&legacy, &suite);
+
+    assert!(!legacy.exists() && legacy.with_extension("migrated").is_dir());
+    assert_eq!(listed(&plugins, "test.kept-old").state, PluginState::Running);
+}
+
+fn migrated_from_the_catalogue(root: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let (legacy, suite) = (root.join("Plugins"), root.join("suite"));
+    let mut old = Registry::open(&legacy);
+    let installed = old.install_from_store(&data_bundle(root, id), craft_ext_store::Origin::store("aa", "vendor")).unwrap();
+    old.approve(&installed).unwrap();
+    drop(old);
+    assert_eq!(listed(&migrate(&legacy, &suite), id).state, PluginState::Running);
+    assert!(!legacy.exists());
+    (legacy, suite)
+}
+
+#[test]
+fn a_migrated_catalogue_release_keeps_its_digest_revocation() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "test.migrated-revoked";
+    let (_, suite) = migrated_from_the_catalogue(root.path(), id);
+
+    touch_catalogue(&suite);
+    let plugins = suite_at(&suite, revoke_archive_aa);
+
+    assert!(revoked(&plugins, id));
+    assert_eq!(plugins.app().count(&format!("data {id}")), 0);
+}
+
+#[test]
+fn a_migrated_catalogue_release_is_still_offered_its_update() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "test.migrated-update";
+    let (_, suite) = migrated_from_the_catalogue(root.path(), id);
+
+    let mut registry = Registry::for_app(&suite, APP);
+    assert_eq!(registry.origin(id), Some(craft_ext_store::Origin::store("aa", "vendor")));
+    let newer = data_bundle(&root.path().join("newer"), id);
+    let manifest = newer.join("plugin.json");
+    fs::write(&manifest, fs::read_to_string(&manifest).unwrap().replace("1.0.0", "1.1.0")).unwrap();
+    let installation = registry.current(id).unwrap().installation().unwrap().to_string();
+    let (updated, moved) = registry.update_from_store(&newer, craft_ext_store::Origin::store("bb", "vendor"), &installation).unwrap();
+    assert_eq!((updated.manifest.version.as_str(), moved), ("1.1.0", vec![APP.to_string()]));
+}
+
+#[test]
 fn one_unreadable_old_plugin_does_not_stop_the_others_from_moving() {
     let root = tempfile::tempdir().unwrap();
     let (legacy, suite) = (root.path().join("Plugins"), root.path().join("suite"));
