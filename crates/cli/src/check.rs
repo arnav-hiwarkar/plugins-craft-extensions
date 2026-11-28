@@ -7,7 +7,7 @@ use craft_plugin::{MANIFEST_FILE, Manifest, RunMode};
 use craft_plugin_host::Bundle;
 use craft_plugin_host::testing::{Picture, Render, TestPlugin};
 
-use crate::{Result, bundle, file_in, fixture, render};
+use crate::{Result, bundle, file_in, fixture, new, render};
 
 pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
     let unknown = Context { plugin: &directory.display().to_string(), contribution: "bundle" };
@@ -75,6 +75,9 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         (count, true) => println!("{count} fixtures blessed"),
     }
     println!("Checked {} and rendered {} effect(s).", manifest.id, contributions.effects.len());
+    if manifest.id.starts_with(new::PLACEHOLDER_ID) {
+        eprintln!("warning: plugin id `{}` is the placeholder `craft-ext new` writes; give it your own before publishing", manifest.id);
+    }
     Ok(())
 }
 
