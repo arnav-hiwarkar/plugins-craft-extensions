@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use craft_plugin::{HostKernel, Pixel, Plan, PlanImage, PlanPass};
 
+use super::map::Regs;
 use super::{CLEAR, Image, each_row, pointwise};
 
 const MAX_FUSED_PASSES: usize = 14;
@@ -39,7 +40,11 @@ fn pointwise(pass: &PlanPass) -> Option<&HostKernel> {
 }
 
 fn reads_aux(kernel: &HostKernel) -> bool {
-    matches!(kernel, HostKernel::Blend { .. })
+    match kernel {
+        HostKernel::Blend { .. } => true,
+        HostKernel::Map(map) => map.reads_aux(),
+        _ => false,
+    }
 }
 
 fn keeps_target(pass: &PlanPass) -> bool {
@@ -110,8 +115,8 @@ pub(crate) fn run(fused: &Fused, inputs: &[Image], width: usize, out: &mut [Pixe
     each_row(
         out,
         width,
-        || (vec![Vec::new(); last], vec![CLEAR; width]),
-        |(held, clear), y, row| {
+        || (vec![Vec::new(); last], vec![CLEAR; width], Regs::default()),
+        |(held, clear, regs), y, row| {
             for (k, op) in fused.ops.iter().enumerate() {
                 let (done, rest) = held.split_at_mut(k.min(last));
                 let read = |r: Ref| match r {
@@ -120,11 +125,11 @@ pub(crate) fn run(fused: &Fused, inputs: &[Image], width: usize, out: &mut [Pixe
                 };
                 let (src, top) = (read(op.src), op.aux.map_or(&clear[..], read));
                 if k == last {
-                    pointwise::row(op.kernel, src, top, y, row);
+                    pointwise::row(op.kernel, src, top, y, regs, row);
                 } else {
                     let target = &mut rest[0];
                     target.resize(width, CLEAR);
-                    pointwise::row(op.kernel, src, top, y, target);
+                    pointwise::row(op.kernel, src, top, y, regs, target);
                 }
             }
         },

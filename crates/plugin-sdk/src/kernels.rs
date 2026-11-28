@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::map::Map;
 use crate::wire::Pixel;
 
 pub const MAX_BLUR_RADIUS: f32 = 512.0;
@@ -98,6 +99,7 @@ pub enum HostKernel {
         radius: u32,
         iterations: u32,
     },
+    Map(Map),
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -220,10 +222,14 @@ impl HostKernel {
             HostKernel::HslRange { .. } => "hsl_range",
             HostKernel::Splat { .. } => "splat",
             HostKernel::Flow { .. } => "flow",
+            HostKernel::Map(_) => "map",
         }
     }
 
     pub fn pointwise(&self) -> bool {
+        if let HostKernel::Map(map) = self {
+            return map.pointwise();
+        }
         !matches!(
             self,
             HostKernel::Blur { .. }
@@ -391,6 +397,11 @@ impl HostKernel {
                 }
                 same("src", src)?;
                 same("aux", needs_aux("frame to track to")?)
+            }
+            HostKernel::Map(map) => {
+                map.check(aux.is_some())?;
+                same("src", src)?;
+                aux.map_or(Ok(()), |aux| same("aux", aux))
             }
             HostKernel::ToLinear | HostKernel::ToSrgb | HostKernel::Transfer { .. } | HostKernel::Dither { .. } | HostKernel::LightAlpha => {
                 same("src", src)

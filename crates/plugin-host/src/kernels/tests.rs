@@ -1,4 +1,4 @@
-use craft_plugin::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Measure, Negatives, Pixel, Plan, PlanImage, PlanPass, Taps};
+use craft_plugin::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Map, Measure, Negatives, Pixel, Plan, PlanImage, PlanPass, Taps};
 
 use super::{Image, Lowered, Ref, Step, StepImage, blur_taps, lower, run, run_fused, stamp, steps};
 
@@ -869,4 +869,89 @@ fn a_flow_stops_between_its_steps_when_called_off() {
     let finished = run(&HostKernel::Flow { levels: 4, radius: 3, iterations: 2 }, image, Some(image), size, &mut out, &stop);
     let steps = super::flow::flow_steps(size, 4, 2).0.len();
     assert!(!finished && checks.into_inner() < steps, "the flow ran on after being called off");
+}
+
+fn guest_posterize(src: &[Pixel], levels: f32) -> Vec<Pixel> {
+    src.iter()
+        .map(|c| [(c[0] * levels + 0.5).floor() / levels, (c[1] * levels + 0.5).floor() / levels, (c[2] * levels + 0.5).floor() / levels, c[3]])
+        .collect()
+}
+
+fn posterize(levels: f32) -> Map {
+    Map::build(|m| {
+        let p = m.src();
+        ((p * levels + 0.5).floor() / levels).rgb_with_alpha_of(p)
+    })
+}
+
+#[test]
+fn a_posterize_map_matches_the_guest_posterize_on_a_nonuniform_frame() {
+    let src = picture(SIZE);
+    for levels in [2.0, 5.0, 32.0] {
+        let got = host(HostKernel::Map(posterize(levels)), &src, SIZE, None, SIZE);
+        assert_close(&got, &guest_posterize(&src, levels), 1e-6, &format!("{levels} levels"));
+    }
+}
+
+#[test]
+fn a_map_without_sample_fuses_with_curves_and_matrix() {
+    let source = picture(SIZE);
+    let mut plan = Plan::new();
+    let [a, b] = [plan.scratch(SIZE), plan.scratch(SIZE)];
+    let tinted = Map::build(|m| m.src().mix(m.aux(), m.splat(0.25)) * m.vec4([1.0, 0.8, 0.6, 1.0]));
+    let rows = [[0.5, 0.2, 0.0, 0.0], [0.0, 1.0, 0.3, 0.0], [0.1, 0.0, 0.7, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let plan = plan
+        .pass(PlanPass::matrix(PlanImage::Source, a, rows))
+        .pass(PlanPass::map(a, b, posterize(4.0)))
+        .pass(PlanPass::map(b, b, tinted).aux(PlanImage::Source))
+        .pass(PlanPass::curves(b, PlanImage::Output, &[[0.0; 4], [1.0, 0.5, 1.0, 1.0]]));
+    assert_eq!(plan.validate(SIZE), Ok(()));
+    let groups: Vec<usize> = steps(&plan, SIZE).iter().map(|step| if let Step::Fused(group) = step { group.ops.len() } else { 0 }).collect();
+    assert_eq!(groups, [4], "the maps join the matrix and curves in one loop");
+    assert_eq!(fused(&plan, &source), sequential(&plan, &source));
+}
+
+#[test]
+fn a_sample_map_reads_transparent_outside_the_frame() {
+    let src = picture(SIZE);
+    let (width, height) = (SIZE[0] as isize, SIZE[1] as isize);
+    for offset in [[3.0, 0.0], [-2.0, 1.0], [0.4, -5.0]] {
+        let shifted = Map::build(|m| m.vec4([offset[0], offset[1], 0.0, 0.0]).sample());
+        assert!(!HostKernel::Map(shifted.clone()).pointwise());
+        let got = host(HostKernel::Map(shifted), &src, SIZE, None, SIZE);
+        let (dx, dy) = (offset[0].floor() as isize, offset[1].floor() as isize);
+        for (i, p) in got.iter().enumerate() {
+            let (x, y) = (i as isize % width + dx, i as isize / width + dy);
+            let inside = (0..width).contains(&x) && (0..height).contains(&y);
+            assert_eq!(*p, if inside { at(&src, SIZE, x, y) } else { [0.0; 4] }, "offset {offset:?} at {i}");
+        }
+        assert!(got.contains(&[0.0; 4]) && got.iter().any(|p| *p != [0.0; 4]), "{offset:?}");
+    }
+    let mut plan = Plan::new();
+    let a = plan.scratch(SIZE);
+    let plan = plan.pass(PlanPass::matrix(PlanImage::Source, a, [[1.0, 0.0, 0.0, 0.0]; 4])).pass(PlanPass::map(
+        a,
+        PlanImage::Output,
+        Map::build(|m| m.splat(1.0).sample()),
+    ));
+    assert_eq!(steps(&plan, SIZE).len(), 2, "a sampling map is not fused");
+}
+
+#[test]
+fn map_ops_follow_the_lane_rules_the_gpu_must_match() {
+    let src = vec![[-4.0, 0.0, 2.0, 9.0], [0.25, 3.0, -1.0, 0.5]];
+    let size = [2, 1];
+    let run_map = |map: Map| host(HostKernel::Map(map), &src, size, None, size);
+    assert_eq!(run_map(Map::build(|m| m.splat(1.0) / m.src())), [[-0.25, 0.0, 0.5, 1.0 / 9.0], [4.0, 1.0 / 3.0, -1.0, 2.0]], "x / 0 is 0");
+    assert_eq!(run_map(Map::build(|m| m.src().sqrt())), [[0.0, 0.0, 2f32.sqrt(), 3.0], [0.5, 3f32.sqrt(), 0.0, 0.5f32.sqrt()]]);
+    assert_eq!(run_map(Map::build(|m| m.src().pow(m.splat(0.5)))), run_map(Map::build(|m| m.src().sqrt())), "pow clamps its base too");
+    assert_eq!(run_map(Map::build(|m| m.src().step(m.splat(0.0)))), [[0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]]);
+    assert_eq!(run_map(Map::build(|m| m.src().swizzle([3, 4, 5, 0]))), [[9.0, 0.0, 1.0, -4.0], [0.5, 0.0, 1.0, 0.25]]);
+    assert_eq!(run_map(Map::build(|m| m.src().merge(m.splat(7.0), 0b0101))), [[7.0, 0.0, 7.0, 9.0], [7.0, 3.0, 7.0, 0.5]]);
+    assert_eq!(run_map(Map::build(|m| m.src().dot3(m.vec4([1.0, 1.0, 1.0, 100.0])))), [[-2.0; 4], [2.25; 4]]);
+    assert_eq!(run_map(Map::build(|m| (m.pos() - m.vec4([0.5, -3.5, 0.0, 0.0])).length2())), [[4.0; 4], [17f32.sqrt(); 4]]);
+    assert_eq!(run_map(Map::build(|m| m.pos())), [[0.5, 0.5, 0.0, 0.0], [1.5, 0.5, 0.0, 0.0]]);
+    let ramp = |m: &craft_plugin::MapBuilder| m.table(vec![[0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 2.0, 1.0]]);
+    assert_eq!(run_map(Map::build(|m| m.src().lut(ramp(m)))), [[0.0, 1.0, 0.0, 1.0], [0.25, 0.75, 0.5, 1.0]], "lane 0, clamped, linear");
+    assert_eq!(run_map(Map::build(|m| m.src().clamp(0.0, 1.0).fract())), [[0.0, 0.0, 0.0, 0.0], [0.25, 0.0, 0.0, 0.5]]);
 }

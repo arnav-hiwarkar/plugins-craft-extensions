@@ -1,6 +1,7 @@
 mod flow;
 mod fuse;
 mod gpu;
+mod map;
 mod pointwise;
 #[cfg(test)]
 mod tests;
@@ -168,6 +169,12 @@ pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u3
             );
         }
         HostKernel::Flow { levels, radius, iterations } => return flow::run([*levels, *radius, *iterations], src, top, size, out, stop),
+        HostKernel::Map(m) => {
+            let clear = vec![CLEAR; width];
+            each_row(out, width, map::Regs::default, |regs, y, row| {
+                map::row(m, src.row(y), top.pixels.get(y * width..(y + 1) * width).unwrap_or(&clear), y, Some(src), regs, row)
+            });
+        }
         HostKernel::Blend { .. }
         | HostKernel::HslRange { .. }
         | HostKernel::Noise { .. }
@@ -180,12 +187,9 @@ pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u3
         | HostKernel::Dither { .. }
         | HostKernel::LightAlpha => {
             let clear = vec![CLEAR; width];
-            each_row(
-                out,
-                width,
-                || (),
-                |_, y, row| pointwise::row(kernel, src.row(y), top.pixels.get(y * width..(y + 1) * width).unwrap_or(&clear), y, row),
-            );
+            each_row(out, width, map::Regs::default, |regs, y, row| {
+                pointwise::row(kernel, src.row(y), top.pixels.get(y * width..(y + 1) * width).unwrap_or(&clear), y, regs, row)
+            });
         }
     }
     true

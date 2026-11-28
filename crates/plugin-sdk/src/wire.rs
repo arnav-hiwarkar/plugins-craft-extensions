@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gradient::Gradient;
 use crate::kernels::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Measure, Negatives, Taps};
+use crate::map::Map;
 use crate::viewer::{ToolEvent, ToolSpec};
 
 pub const ABI: u32 = 1;
@@ -1238,6 +1239,10 @@ impl PlanPass {
 
     pub fn dither(src: PlanImage, out: PlanImage, seed: u32, origin: [i64; 2]) -> Self {
         PlanPass::host(HostKernel::Dither { seed, origin }, src, out)
+    }
+
+    pub fn map(src: PlanImage, out: PlanImage, map: Map) -> Self {
+        PlanPass::host(HostKernel::Map(map), src, out)
     }
 
     pub fn light_alpha(src: PlanImage, out: PlanImage) -> Self {

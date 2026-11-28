@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 use craft_plugin::math::{linear_to_srgb, srgb_to_linear};
 use craft_plugin::{BlendMode, Encoding, HostKernel, Measure, Negatives, Pixel};
 
+use super::map::{self, Regs};
+
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const SEGMENT_SHIFT: u32 = 15;
 const FIRST_SEGMENT: u32 = (1.0f32 / 16384.0).to_bits() >> SEGMENT_SHIFT;
@@ -11,7 +13,7 @@ const DITHER_LEVELS: f32 = 255.0;
 const OCTAVE_SEED: u32 = 0x9e37_79b9;
 const NOISE_SCALE: f32 = 1.0 / 65536.0 / DITHER_LEVELS;
 
-pub(crate) fn row(kernel: &HostKernel, src: &[Pixel], top: &[Pixel], y: usize, out: &mut [Pixel]) {
+pub(crate) fn row(kernel: &HostKernel, src: &[Pixel], top: &[Pixel], y: usize, regs: &mut Regs, out: &mut [Pixel]) {
     let pairs = out.iter_mut().zip(src);
     match kernel {
         HostKernel::Blend { mode, amount } => blend_row(*mode, *amount, src, top, out),
@@ -40,6 +42,7 @@ pub(crate) fn row(kernel: &HostKernel, src: &[Pixel], top: &[Pixel], y: usize, o
             let m = hsl_range(*p, *hue, *saturation, *lightness, *softness);
             *o = [m, m, m, 1.0];
         }),
+        HostKernel::Map(m) => map::row(m, src, top, y, None, regs, out),
         HostKernel::LightAlpha => pairs.for_each(|(o, p)| *o = [p[0], p[1], p[2], p[3].max(p[0].max(p[1]).max(p[2]).clamp(0.0, 1.0))]),
         HostKernel::Blur { .. }
         | HostKernel::Resample { .. }
@@ -125,7 +128,7 @@ fn blended(mode: BlendMode, base: Pixel, top: Pixel) -> Pixel {
     [channel(0), channel(1), channel(2), channel(3)]
 }
 
-fn curve(table: &[Pixel], channel: usize, x: f32) -> f32 {
+pub(super) fn curve(table: &[Pixel], channel: usize, x: f32) -> f32 {
     let last = table.len() - 1;
     let t = x.clamp(0.0, 1.0) * last as f32;
     let i = (t as usize).min(last - 1);

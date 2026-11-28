@@ -243,7 +243,8 @@ fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> 
                 | HostKernel::DirectionalBlur { .. }
                 | HostKernel::Bilateral { .. }
                 | HostKernel::Splat { .. }
-                | HostKernel::Flow { .. } => Form::Keep,
+                | HostKernel::Flow { .. }
+                | HostKernel::Map(_) => Form::Keep,
             };
             Piece { form, src: op.src, aux: op.aux, at }
         })
