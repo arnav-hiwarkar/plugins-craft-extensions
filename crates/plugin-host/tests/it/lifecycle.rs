@@ -323,6 +323,73 @@ fn migration_recovers_the_legacy_run_before_importing_consent() {
     assert_eq!(target.grants(&target.current(id).unwrap()), Err(Refusal::Disabled));
 }
 
+const KEEPS_CHOICE: &str = "test.migration-keeps-choice";
+
+fn disable_while_migrating(suite: &Path) -> Vec<Revocation> {
+    Registry::for_app(suite, &store_app()).disable(KEEPS_CHOICE).unwrap();
+    Vec::new()
+}
+
+#[test]
+fn migration_cannot_replace_a_shared_consent_committed_after_opening_the_registry() {
+    let root = tempfile::tempdir().unwrap();
+    let (legacy, suite) = (root.path().join("Plugins"), root.path().join("suite"));
+    let mut source = Registry::open(&legacy, &store_app());
+    let installed = source.install(&data_bundle(root.path(), KEEPS_CHOICE)).unwrap();
+    source.approve(&installed).unwrap();
+    drop(source);
+    let launcher = Registry::for_app(&suite, &store_app()).install(&installed.dir).unwrap();
+    assert!(Registry::for_app(&suite, &store_app()).consent(KEEPS_CHOICE).is_none());
+
+    let plugins =
+        Lifecycle::open(App::default(), options(StoreAt::Suite { root: suite.clone(), legacy: Some(legacy.clone()) }, disable_while_migrating));
+
+    assert_eq!(Registry::for_app(&suite, &store_app()).grants(&launcher), Err(Refusal::Disabled));
+    assert_eq!(plugins.app().count(&format!("data {KEEPS_CHOICE}")), 0);
+    assert!(!legacy.exists() && legacy.with_extension("migrated").is_dir());
+}
+
+#[test]
+fn migration_does_not_transfer_consent_to_a_changed_shared_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let (legacy, suite) = (root.path().join("Plugins"), root.path().join("suite"));
+    let id = "test.changed-migration";
+    let mut source = Registry::open(&legacy, &store_app());
+    let bundle = source.install(&data_bundle(root.path(), id)).unwrap();
+    source.approve(&bundle).unwrap();
+    drop(source);
+    let installed = Registry::for_app(&suite, &store_app()).install(&bundle.dir).unwrap();
+    fs::write(installed.dir.join("a.cube"), "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n").unwrap();
+
+    let plugins = migrate(&legacy, &suite);
+
+    assert!(Registry::for_app(&suite, &store_app()).consent(id).is_none());
+    assert_eq!(plugins.app().count(&format!("data {id}")), 0);
+    assert!(legacy.is_dir() && !legacy.with_extension("migrated").exists());
+}
+
+#[test]
+fn a_problem_report_goes_to_the_issues_of_the_plugins_source_repository() {
+    let root = tempfile::tempdir().unwrap();
+    let plugins = Lifecycle::open(App::default(), options(StoreAt::Private(root.path().join("registry")), no_revocations));
+    let report = |id: &str, source: &str| {
+        let dir = data_bundle(root.path(), id);
+        let manifest = json!({"id": id, "name": "Looks", "version": "1.0.0", "source": source, "contributes": {"luts": ["a.cube"]}});
+        fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        plugins.install(&dir).unwrap();
+        plugins.report_url(Some(id))
+    };
+    let fallback = plugins.report_url(None);
+
+    assert_eq!(report("test.report-git", "https://github.com/acme/glow.git"), "https://github.com/acme/glow/issues");
+    assert_eq!(report("test.report-issues", "https://github.com/acme/glow/issues/"), "https://github.com/acme/glow/issues");
+    assert_eq!(report("test.report-gitlab", "https://gitlab.com/acme/glow"), "https://gitlab.com/acme/glow/-/issues");
+    assert_eq!(report("test.report-token", "https://user:token@github.com/acme/glow"), fallback);
+    assert_eq!(report("test.report-file", "file:///home/acme/glow"), fallback);
+    assert_eq!(report("test.report-owner", "https://github.com/acme"), fallback);
+    assert_eq!(plugins.report_url(Some("test.report-absent")), fallback);
+}
+
 #[test]
 fn a_store_change_restarts_only_the_plugins_it_touched() {
     let root = tempfile::tempdir().unwrap();
