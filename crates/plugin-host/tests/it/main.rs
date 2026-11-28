@@ -2147,3 +2147,46 @@ fn mask_coverage_follows_the_band_rows_like_aux() {
         }
     });
 }
+
+#[test]
+fn one_render_shares_one_work_budget_across_bands_and_passes() {
+    let work = Duration::from_secs(3);
+    let (dir, bundle) = bundle(Kind::Wasm, &[]);
+    let loaded = open_within(dir, bundle, Vec::new(), Limits { interactive: GENEROUS, work });
+    let spending_it_at = |slow: Option<usize>| {
+        let made = AtomicUsize::new(0);
+        move || {
+            if Some(made.fetch_add(1, Ordering::Relaxed)) == slow {
+                std::thread::sleep(work);
+            }
+            Recorder::default()
+        }
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let banded = |slow| {
+        let frame: Vec<Pixel> = vec![[0.25, 0.25, 0.25, 1.0]; 64 * 128];
+        let mut pixels = frame.clone();
+        let mut cx = cx(64, 128);
+        cx.params.insert("amount".into(), craft_plugin::Value::Number(1.0));
+        let host = spending_it_at(slow);
+        let rendered = pool.install(|| loaded.plugin.render("invert", &cx, &Layout::pointwise(), None, &mut pixels, host));
+        (rendered, pixels == frame)
+    };
+    let passed = |slow| {
+        let mut pixels = ramp();
+        let plan = halve_and_restore([None, None]);
+        let host = spending_it_at(slow);
+        let rendered = loaded.plugin.run_passes("passes", &cx(PASS_FRAME[0], PASS_FRAME[1]), &plan, &mut pixels, host);
+        (rendered, pixels == ramp())
+    };
+    banded(None).0.unwrap();
+    passed(None).0.unwrap();
+    let second_band = banded(Some(1));
+    let second_pass = passed(Some(3));
+    for (rendered, untouched) in [(second_band.0.map(drop), second_band.1), (second_pass.0, second_pass.1)] {
+        let late = rendered.unwrap_err();
+        assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
+        assert!(untouched, "a render past its budget keeps its input");
+    }
+    banded(None).0.unwrap();
+}
