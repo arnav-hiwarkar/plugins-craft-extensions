@@ -745,3 +745,74 @@ fn two_recoveries_at_once_quarantine_a_crashed_run_once() {
     );
     assert!(!marker.exists());
 }
+
+fn made_for(version: &str, range: &str) -> TempDir {
+    let dir = bundle(version, &[]);
+    let manifest = serde_json::json!({
+        "id": GLOW, "name": "Glow", "version": version, "entry": {"wasm": "glow.wasm"}, "apps": {"effectcraft": range}
+    });
+    std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
+    dir
+}
+
+fn effectcraft(version: &str) -> App {
+    App::new("effectcraft", "EffectCraft", version)
+}
+
+#[test]
+fn loading_refuses_an_approved_release_the_running_app_version_cannot_run() {
+    let suite = TempDir::new().unwrap();
+    let mut newer = Registry::for_app_at(suite.path(), &effectcraft("0.10.0"));
+    let installed = newer.install(made_for("1.0.0", ">=0.10").path()).unwrap();
+    newer.approve(&installed).unwrap();
+    assert!(newer.approved(&installed).is_ok());
+
+    let downgraded = Registry::for_app_at(suite.path(), &effectcraft("0.9.0"));
+    let refused = downgraded.approved(&installed).map(|_| ()).unwrap_err();
+    assert_eq!(refused, Refusal::Incompatible(Incompatible::Older { app: "EffectCraft".into(), needs: "0.10".into() }));
+}
+
+#[test]
+fn a_caller_that_does_not_say_its_version_cannot_approve_a_release_made_for_app_versions() {
+    let suite = TempDir::new().unwrap();
+    let installed = Registry::for_app_at(suite.path(), &effectcraft("0.10.0")).install(made_for("1.0.0", ">=0.10").path()).unwrap();
+    let mut unversioned = Registry::for_app(suite.path(), "effectcraft");
+    let refused = unversioned.approve(&installed).unwrap_err();
+    let why = Incompatible::Unversioned { app: "effectcraft".into() };
+    assert!(matches!(&refused, BundleError::Refused(_, Refusal::Incompatible(found)) if *found == why), "{refused}");
+    assert_eq!(unversioned.consent(GLOW), None);
+    assert!(Registry::for_app(suite.path(), "effectcraft").install(made_for("1.0.1", ">=0.10").path()).is_err());
+}
+
+#[test]
+fn rollback_never_makes_current_a_release_no_app_in_scope_runs() {
+    let suite = TempDir::new().unwrap();
+    let mut older = Registry::for_app_at(suite.path(), &effectcraft("0.9.0"));
+    let old = older.install(made_for("1.0.0", "<0.10").path()).unwrap();
+    older.approve(&old).unwrap();
+    let mut newer = Registry::for_app_at(suite.path(), &effectcraft("0.10.0"));
+    let current = newer.install(made_for("2.0.0", ">=0.10").path()).unwrap();
+    let refused = newer.roll_back(GLOW, &old.digest().unwrap()).unwrap_err();
+    assert!(matches!(&refused, BundleError::Refused(_, Refusal::Incompatible(_))), "{refused}");
+    assert_eq!(newer.current(GLOW).map(|b| b.dir), Some(current.dir));
+}
+
+#[test]
+fn a_stale_update_neither_replaces_a_newer_install_nor_reinstalls_after_removal() {
+    let suite = TempDir::new().unwrap();
+    let mut ec = Registry::for_app_at(suite.path(), &effectcraft("0.10.0"));
+    let shown = ec.install(bundle("1.0.0", &[]).path()).unwrap();
+    let installation = shown.installation().unwrap().to_string();
+    let newest = ec.install(bundle("3.0.0", &[]).path()).unwrap();
+    let origin = Origin::store(&"a".repeat(64), "alice");
+
+    let stale = ec.update_from_store(bundle("2.0.0", &[]).path(), origin.clone(), &installation).unwrap_err();
+    assert!(matches!(&stale, BundleError::Refused(_, Refusal::Changed(_))), "{stale}");
+    assert_eq!(ec.current(GLOW).map(|b| b.dir), Some(newest.dir));
+    assert!(ec.update_from_store(bundle("4.0.0", &[]).path(), origin.clone(), &installation).is_ok());
+
+    ec.uninstall(GLOW).unwrap();
+    let removed = ec.update_from_store(bundle("5.0.0", &[]).path(), origin, &installation).unwrap_err();
+    assert!(matches!(&removed, BundleError::NotInstalled(_)), "{removed}");
+    assert!(ec.current(GLOW).is_none());
+}

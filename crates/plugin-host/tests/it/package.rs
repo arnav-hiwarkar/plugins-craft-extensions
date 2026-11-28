@@ -1,14 +1,13 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use craft_plugin::{Pixel, RenderCx, RunMode, Value, native_target};
-use craft_plugin_host::{BundleError, Limits, PackageError, Plugin, Refusal, Registry};
+use craft_plugin_host::{BundleError, PackageError, Plugin, Refusal, Registry};
 use serde_json::json;
 use zip::write::SimpleFileOptions;
 
-use super::{Kind, Recorder, bundle};
+use super::{Kind, LOADING, Recorder, bundle};
 
 fn options() -> SimpleFileOptions {
     SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
@@ -67,8 +66,7 @@ fn a_packed_plugin_installs_loads_and_renders_a_frame() {
     registry.approve(&installed).unwrap();
     let grants = registry.grants(&installed).unwrap();
 
-    let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_millis(400) };
-    let plugin = Plugin::load(&registry.running(&installed), grants, root.path().join("data"), limits).unwrap();
+    let plugin = Plugin::load(&registry.running(&installed), grants, root.path().join("data"), LOADING).unwrap();
     let mut cx = RenderCx { size: [2, 1], scale: 1.0, ..Default::default() };
     cx.params.insert("amount".into(), Value::Number(1.0));
     let mut pixels: Vec<Pixel> = vec![[0.25, 0.5, 1.0, 1.0], [0.0, 0.0, 0.0, 0.5]];
@@ -209,13 +207,12 @@ fn both_builds_of_a_plugin_give_the_same_picture() {
     let mut registry = Registry::open(root.path());
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
-    let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_millis(400) };
     let mut cx = RenderCx { size: [2, 1], scale: 1.0, ..Default::default() };
     cx.params.insert("amount".into(), Value::Number(1.0));
     for unsandboxed in [false, true] {
         registry.set_unsandboxed(&installed.manifest, unsandboxed).unwrap();
         let running = registry.running(&installed);
-        let plugin = Plugin::load(&running, BTreeSet::new(), root.path().join("data"), limits).unwrap();
+        let plugin = Plugin::load(&running, BTreeSet::new(), root.path().join("data"), LOADING).unwrap();
         let mut pixels: Vec<Pixel> = vec![[0.25, 0.5, 1.0, 1.0], [0.0, 0.0, 0.0, 0.5]];
         plugin.render("invert", &cx, &craft_plugin::Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
         assert_eq!(pixels, [[0.75, 0.5, 0.0, 1.0], [1.0, 1.0, 1.0, 0.5]], "unsandboxed={unsandboxed}");

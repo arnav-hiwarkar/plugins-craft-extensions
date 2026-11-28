@@ -14,7 +14,10 @@ use craft_plugin_host::{Access, AuxPlanes, Bundle, Host, Limits, Memo, Pixels, P
 use serde_json::{Value, json};
 
 mod caps;
+mod forward;
+mod lifecycle;
 mod package;
+mod panel_test;
 mod testing;
 
 fn build(extra: &[&str]) {
@@ -38,52 +41,62 @@ fn native_filename() -> String {
     format!("{}probe{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
 }
 
-fn prepare_native_helper() {
-    static BUILT: OnceLock<()> = OnceLock::new();
+struct Built {
+    wasm: Vec<u8>,
+    native: Vec<u8>,
+}
+
+fn built() -> &'static Built {
+    static BUILT: OnceLock<Built> = OnceLock::new();
     BUILT.get_or_init(|| {
-        if std::env::var_os("CRAFT_PLUGIN_HELPER").is_some() {
-            return;
-        }
-        let test = std::env::current_exe().unwrap();
-        let dir = test.parent().unwrap();
-        let helper = dir.join("craft-plugin-helper");
-        if helper.is_file() {
-            return;
-        }
         let target = probe_dir().join("target");
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin-helper/Cargo.toml");
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "-p", "craft-plugin-helper", "--manifest-path"])
-            .arg(manifest)
-            .env("CARGO_TARGET_DIR", &target)
-            .status()
-            .unwrap();
-        assert!(status.success(), "the native helper builds");
-        let staged = tempfile::NamedTempFile::new_in(dir).unwrap();
-        std::fs::copy(target.join("debug/craft-plugin-helper"), staged.path()).unwrap();
-        if let Err(error) = staged.persist_noclobber(&helper) {
-            assert_eq!(error.error.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::create_dir_all(&target).unwrap();
+        let lock = std::fs::File::create(target.join("tests.lock")).unwrap();
+        lock.lock().unwrap();
+        build(&["--target", "wasm32-unknown-unknown"]);
+        build(&[]);
+        prepare_native_helper(&target);
+        Built {
+            wasm: std::fs::read(target.join("wasm32-unknown-unknown/release/probe.wasm")).unwrap(),
+            native: std::fs::read(target.join("release").join(native_filename())).unwrap(),
         }
-    });
+    })
+}
+
+fn prepare_native_helper(target: &Path) {
+    if std::env::var_os("CRAFT_PLUGIN_HELPER").is_some() {
+        return;
+    }
+    let test = std::env::current_exe().unwrap();
+    let dir = test.parent().unwrap();
+    let helper = dir.join("craft-plugin-helper");
+    if helper.is_file() {
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin-helper/Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "--quiet", "-p", "craft-plugin-helper", "--manifest-path"])
+        .arg(manifest)
+        .env("CARGO_TARGET_DIR", target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the native helper builds");
+    let staged = tempfile::NamedTempFile::new_in(dir).unwrap();
+    std::fs::copy(target.join("debug/craft-plugin-helper"), staged.path()).unwrap();
+    if let Err(error) = staged.persist_noclobber(&helper) {
+        assert_eq!(error.error.kind(), std::io::ErrorKind::AlreadyExists);
+    }
 }
 
 fn bundle(kind: Kind, permissions: &[&str]) -> (tempfile::TempDir, Bundle) {
-    static BUILT: OnceLock<()> = OnceLock::new();
-    BUILT.get_or_init(|| {
-        build(&["--target", "wasm32-unknown-unknown"]);
-        build(&[]);
-    });
+    let built = built();
     let dir = tempfile::tempdir().unwrap();
-    let release = probe_dir().join("target");
     let native_file = native_filename();
-    let (entry, file, built) = match kind {
-        Kind::Wasm => (json!({"wasm": "probe.wasm"}), "probe.wasm", release.join("wasm32-unknown-unknown/release/probe.wasm")),
-        Kind::Native => {
-            prepare_native_helper();
-            (json!({"native": {native_target(): native_file}}), native_file.as_str(), release.join("release").join(&native_file))
-        }
+    let (entry, file, bytes) = match kind {
+        Kind::Wasm => (json!({"wasm": "probe.wasm"}), "probe.wasm", &built.wasm),
+        Kind::Native => (json!({"native": {native_target(): native_file}}), native_file.as_str(), &built.native),
     };
-    std::fs::copy(&built, dir.path().join(file)).unwrap();
+    std::fs::write(dir.path().join(file), bytes).unwrap();
     let manifest = json!({"id": "test.probe", "name": "Probe", "version": "1.0.0", "entry": entry, "permissions": permissions});
     std::fs::write(dir.path().join("plugin.json"), manifest.to_string()).unwrap();
     let bundle = Bundle::open(dir.path()).unwrap();
@@ -114,10 +127,24 @@ fn open(dir: tempfile::TempDir, bundle: Bundle) -> Loaded {
     open_protecting(dir, bundle, Vec::new())
 }
 
+const GENEROUS: Duration = Duration::from_secs(30);
+
+const LOADING: Limits = Limits { interactive: GENEROUS, work: GENEROUS };
+
+const SHORT_WORK: Limits = Limits { interactive: GENEROUS, work: Duration::from_millis(400) };
+
+fn load_with_short_work(kind: Kind, permissions: &[&str]) -> Loaded {
+    let (dir, bundle) = bundle(kind, permissions);
+    open_within(dir, bundle, Vec::new(), SHORT_WORK)
+}
+
 fn open_protecting(dir: tempfile::TempDir, bundle: Bundle, protected: Vec<PathBuf>) -> Loaded {
+    open_within(dir, bundle, protected, LOADING)
+}
+
+fn open_within(dir: tempfile::TempDir, bundle: Bundle, protected: Vec<PathBuf>, limits: Limits) -> Loaded {
     let data = tempfile::tempdir().unwrap();
     let grants = bundle.manifest.permissions.clone();
-    let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_millis(400) };
     let digest = bundle.digest().unwrap();
     let plugin = Plugin::open_with_protected_paths(&bundle, &digest, grants, data.path().join("data"), limits, protected).unwrap();
     Loaded { _dir: dir, data, plugin }
@@ -728,7 +755,7 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
             Ok(Value::Null)
         }
     }
-    let loaded = load(Kind::Wasm, &[]);
+    let loaded = load_with_short_work(Kind::Wasm, &[]);
     std::fs::write(loaded._dir.path().join("relay.json"), json!({"command": "comp.info", "params": {}}).to_string()).unwrap();
     let late = loaded.plugin.call::<()>(&Call::Command { command: "relay".into() }, None, &mut Slow).unwrap_err();
     assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
@@ -736,7 +763,7 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
 
 #[test]
 fn a_sandboxed_plugin_that_never_returns_is_stopped_and_the_next_call_still_works() {
-    let loaded = load(Kind::Wasm, &[]);
+    let loaded = load_with_short_work(Kind::Wasm, &[]);
     let mut pixels: Vec<Pixel> = vec![[0.0; 4]; 4];
     let stopped = loaded.plugin.render("spin", &cx(2, 2), &Layout::whole_frame(), None, &mut pixels, Recorder::default).unwrap_err();
     assert!(matches!(stopped, PluginError::Trap(_)), "{stopped:?}");
@@ -759,7 +786,7 @@ impl Host for CalledOff {
 fn a_sandboxed_render_called_off_stops_at_the_next_tick_without_an_error_and_the_next_render_works() {
     let (dir, bundle) = bundle(Kind::Wasm, &[]);
     let data = tempfile::tempdir().unwrap();
-    let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_secs(20) };
+    let limits = Limits { interactive: GENEROUS, work: Duration::from_secs(20) };
     let loaded =
         Loaded { plugin: Plugin::load(&bundle, bundle.manifest.permissions.clone(), data.path().join("data"), limits).unwrap(), _dir: dir, data };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -841,6 +868,7 @@ fn a_pointwise_render_called_off_between_bands_returns_cancelled_and_caches_noth
     let stopped = called_off_after_a_band(&loaded, "invert", &mut pixels);
     assert!(matches!(stopped, PluginError::Cancelled), "{stopped:?}");
     assert_eq!(loaded.plugin.cached("invert"), None);
+    assert!(pixels == vec![[0.25, 0.25, 0.25, 1.0]; 2 * 256], "a render called off after its first band keeps its input");
 }
 
 #[test]
@@ -854,6 +882,36 @@ fn a_render_called_off_after_a_band_leaves_no_cache_entry_behind() {
     cx.params.insert("amount".into(), craft_plugin::Value::Number(1.0));
     loaded.plugin.render("tally", &cx, &Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
     assert!(loaded.plugin.cached("tally").is_some(), "a finished render keeps its cache writes");
+}
+
+#[test]
+fn a_render_called_off_during_a_host_callback_gets_no_more_answers_from_the_app() {
+    struct CallsOffInMasks(Arc<AtomicBool>, Arc<AtomicUsize>);
+    impl Host for CallsOffInMasks {
+        fn cancel(&self) -> Option<Arc<AtomicBool>> {
+            Some(self.0.clone())
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.store(true, Ordering::Relaxed);
+            Vec::new()
+        }
+    }
+    each_kind(|kind| {
+        let loaded = load(kind, &[]);
+        let (cancel, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let mut cx = cx(1, 1);
+        cx.params.insert("calls".into(), craft_plugin::Value::Number(50.0));
+        let mut pixels: Vec<Pixel> = vec![[0.25, 0.25, 0.25, 1.0]];
+        let stopped = loaded
+            .plugin
+            .render("ask-masks", &cx, &Layout::whole_frame(), None, &mut pixels, || CallsOffInMasks(cancel.clone(), asked.clone()))
+            .unwrap_err();
+        assert!(matches!(stopped, PluginError::Cancelled), "{kind:?} {stopped:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{kind:?}: the app answered host calls after the render was called off");
+        assert_eq!(pixels, [[0.25, 0.25, 0.25, 1.0]], "{kind:?}");
+    });
 }
 
 #[test]
@@ -1007,37 +1065,28 @@ fn an_empty_frame_renders_to_nothing_without_failing() {
 }
 
 #[test]
-fn an_effect_whose_last_band_fails_leaves_each_other_band_finished_or_as_it_was() {
+fn an_effect_whose_last_band_fails_or_traps_leaves_the_frame_as_it_was() {
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        for (size, reach) in [([2, 2], None), ([3, 512], Some(0)), ([3, 512], Some(2))] {
-            let source: Vec<Pixel> = (0..size[0] * size[1]).map(|i| [i as f32, 0.2, 0.3, 1.0]).collect();
-            let mut pixels = source.clone();
-            let failed = pool
-                .install(|| {
-                    loaded.plugin.render(
-                        "half-done",
-                        &cx(size[0], size[1]),
-                        &reach.map_or(Layout::whole_frame(), Layout::neighbourhood),
-                        None,
-                        &mut pixels,
-                        Recorder::default,
-                    )
-                })
-                .unwrap_err();
-            assert!(failed.to_string().contains("gave up half way"), "{kind:?} {reach:?}: {failed}");
-            if reach != Some(0) {
-                assert!(pixels == source, "{kind:?} {reach:?}: a failed render changed a frame that is not changed in place");
-                continue;
-            }
-            let band = 3 * 128;
-            let (earlier, last) = pixels.split_at(source.len() - band);
-            assert!(last == &source[source.len() - band..], "{kind:?}: the failing band");
-            for (at, rows) in earlier.chunks(band).enumerate() {
-                let written = rows.iter().all(|pixel| *pixel == [9.0; 4]);
-                let untouched = rows == &source[at * band..(at + 1) * band];
-                assert!(written || untouched, "{kind:?}: band {at} is neither finished nor as it was");
+        for effect in ["half-done", "late-trap"] {
+            for (size, reach) in [([2, 2], None), ([3, 512], Some(0)), ([3, 512], Some(2))] {
+                let source: Vec<Pixel> = (0..size[0] * size[1]).map(|i| [i as f32, 0.2, 0.3, 1.0]).collect();
+                let mut pixels = source.clone();
+                let failed = pool
+                    .install(|| {
+                        loaded.plugin.render(
+                            effect,
+                            &cx(size[0], size[1]),
+                            &reach.map_or(Layout::whole_frame(), Layout::neighbourhood),
+                            None,
+                            &mut pixels,
+                            Recorder::default,
+                        )
+                    })
+                    .unwrap_err();
+                assert!(failed.to_string().contains("gave up half way"), "{kind:?} {effect} {reach:?}: {failed}");
+                assert!(pixels == source, "{kind:?} {effect} {reach:?}: a failed render changed its frame");
             }
         }
     });
@@ -1108,8 +1157,7 @@ fn an_update_whose_entry_file_is_missing_keeps_the_working_install() {
     let kept = Bundle::open(&installed.dir).unwrap();
     assert_eq!(kept.manifest.version, "1.0.0");
     let data = tempfile::tempdir().unwrap();
-    let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_millis(400) };
-    assert!(Plugin::load(&kept, BTreeSet::new(), data.path().join("data"), limits).is_ok());
+    assert!(Plugin::load(&kept, BTreeSet::new(), data.path().join("data"), LOADING).is_ok());
 }
 
 #[test]
@@ -1121,11 +1169,10 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
         let installed = registry.install(source.path()).unwrap();
         registry.approve(&installed).unwrap();
         let craft_plugin_host::ApprovedBundle { bundle: running, digest, grants } = registry.approved(&installed).unwrap();
-        let limits = Limits { interactive: Duration::from_millis(400), work: Duration::from_millis(400) };
         let compiled = registry.root().join(".data/.compiled");
         std::fs::create_dir_all(&compiled).unwrap();
         let consent = root.path().join("store.json");
-        let plugin = Plugin::open(&running, &digest, grants, registry.data_dir("test.probe"), limits).unwrap();
+        let plugin = Plugin::open(&running, &digest, grants, registry.data_dir("test.probe"), LOADING).unwrap();
         let before = std::fs::read_to_string(&consent).unwrap();
         let entry = running.entry_path().unwrap();
         let attempt = |command: &str, target: &Path| {
@@ -1156,7 +1203,7 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     let outside = tempfile::tempdir().unwrap();
     let chosen = outside.path().join("chosen.txt");
     std::fs::write(&chosen, "chosen slowly").unwrap();
-    let loaded = load(Kind::Wasm, &["files.write"]);
+    let loaded = load_with_short_work(Kind::Wasm, &["files.write"]);
     loaded.plugin.call::<()>(&Call::Command { command: "pick-and-read".into() }, None, &mut SlowPicker(chosen.clone())).unwrap();
     assert_eq!(std::fs::read_to_string(loaded.data.path().join("data/picked.txt")).unwrap(), "chosen slowly");
     assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "overwritten");
@@ -1222,7 +1269,7 @@ fn a_task_reports_progress_and_finishes_with_its_result_without_a_time_limit() {
 
 #[test]
 fn cancel_stops_a_task_that_never_reports_progress() {
-    let loaded = load(Kind::Wasm, &[]);
+    let loaded = load_with_short_work(Kind::Wasm, &[]);
     let id = loaded.plugin.start("forever", json!({}), &Recorder::default()).unwrap();
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(loaded.plugin.tasks()[0].status, TaskStatus::Running, "a task has no fixed time limit");
@@ -1412,7 +1459,7 @@ fn a_save_target_picked_inside_the_apps_folders_is_refused() {
 
 #[test]
 fn a_sandboxed_call_whose_host_request_stalls_returns_only_after_the_request_finished() {
-    let loaded = load(Kind::Wasm, &["document.write"]);
+    let loaded = load_with_short_work(Kind::Wasm, &["document.write"]);
     let mut host = Recorder { stall: Duration::from_millis(700), ..Default::default() };
     let error = command(&loaded, "mark", &mut host).unwrap_err().to_string();
     assert!(error.contains("the plugin passed its time limit while the host served a call"), "{error}");

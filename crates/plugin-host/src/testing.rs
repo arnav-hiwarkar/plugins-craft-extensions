@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    AppEvent, Call, Channel, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place, Plan,
-    PlanPass, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, UiEvent, UiEventKind, UiInput, Value, View, Widget,
+    AppEvent, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place,
+    Plan, PlanPass, Pointer, PointerPhase, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, Topic, UiEvent, UiEventKind, UiInput, Value,
+    Widget,
 };
 pub use serde_json::json;
 
 use crate::panel::walk;
-use crate::{Access, AuxPlanes, Bundle, Host, Limits, Pixels, Plugin};
+use crate::{Access, AuxPlanes, Bundle, Host, Limits, Pixels, Plugin, Retained};
 
 pub const MAX_PADDING: u32 = 4096;
 const TASK_WAIT: Duration = Duration::from_secs(60);
@@ -626,9 +627,7 @@ impl TestPlugin {
     }
 
     fn open_panel(&self, id: &str, instance: Option<String>) -> Result<PanelTest<'_>, String> {
-        let mut panel = PanelTest { plugin: self, id: id.to_string(), instance, reply: PanelReply::default(), views: Vec::new() };
-        panel.call(UiInput::default())?;
-        Ok(panel)
+        PanelTest::open(self, id, instance)
     }
 
     fn spec(&self, effect: &str) -> Result<&EffectSpec, String> {
@@ -939,84 +938,187 @@ fn placed(cropped: &[Pixel], area: Rect, size: [u32; 2]) -> Vec<Pixel> {
     whole
 }
 
+const PANEL_SIZE: [f32; 2] = [320.0, 480.0];
+
 pub struct PanelTest<'a> {
     plugin: &'a TestPlugin,
     id: String,
     instance: Option<String>,
-    reply: PanelReply,
-    views: Vec<View>,
+    retained: Retained,
+    now: Duration,
+    state: Vec<AppEvent>,
+    calls: u64,
 }
 
-impl PanelTest<'_> {
-    fn call(&mut self, input: UiInput) -> Result<(), String> {
-        let input = UiInput { size: [320.0, 480.0], views: self.views.clone(), instance: self.instance.clone(), ..input };
+impl<'a> PanelTest<'a> {
+    fn open(plugin: &'a TestPlugin, id: &str, instance: Option<String>) -> Result<PanelTest<'a>, String> {
+        let retained = Retained::with_level(plugin.plugin.contributions().ui_level);
+        let mut panel = PanelTest { plugin, id: id.to_string(), instance, retained, now: Duration::ZERO, state: Vec::new(), calls: 0 };
+        panel.settle()?;
+        Ok(panel)
+    }
+
+    fn finish(&mut self, input: UiInput) -> Result<(), String> {
+        let subscribed: Vec<Topic> = self.state.iter().map(AppEvent::topic).filter(|topic| self.retained.subscribed(*topic)).collect();
+        let input = UiInput { size: PANEL_SIZE, instance: self.instance.clone(), ..input };
+        self.calls += 1;
         let call = Call::Panel { panel: self.id.clone(), input };
-        self.reply = self.plugin.plugin.call(&call, None, &mut TestHost::bare(&self.plugin.recorder)).map_err(|e| e.to_string())?;
+        let reply: Result<PanelReply, String> =
+            self.plugin.plugin.call(&call, None, &mut TestHost::bare(&self.plugin.recorder)).map_err(|e| e.to_string());
+        let failed = reply.as_ref().err().cloned();
+        self.retained.finish(reply, self.now);
+        for event in self.state.iter().filter(|event| event.topic() != Topic::Edit && !subscribed.contains(&event.topic())) {
+            self.retained.notify(event);
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn settle(&mut self) -> Result<(), String> {
+        while let Some(input) = self.retained.start(PANEL_SIZE, self.now) {
+            self.finish(input)?;
+        }
         Ok(())
     }
 
-    pub fn widgets(&self) -> &[Widget] {
-        &self.reply.widgets
+    fn push(&mut self, id: u64, kind: UiEventKind) -> Result<(), String> {
+        self.retained.push(vec![UiEvent { id, kind }], "");
+        self.settle()
     }
 
-    pub fn texts(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        walk(&self.reply.widgets, &mut |widget| {
-            if let Some((_, text)) = labelled(widget) {
-                out.push(text.to_string());
-            } else if let Widget::Label { text, .. } | Widget::Progress { text, .. } = widget {
-                out.push(text.clone());
-            } else if let Widget::Text { spans } = widget {
-                out.push(spans.iter().map(|span| span.text.as_str()).collect());
-            }
-        });
-        out
+    fn shown(&self, name: &str) -> String {
+        self.plugin.plugin.words().and_then(|words| words.text(name)).unwrap_or_else(|| name.to_string())
     }
 
-    pub fn send(&mut self, label: &str, kind: UiEventKind) -> Result<(), String> {
+    fn nth(&self, kind: &str, n: usize, id: impl Fn(&Widget) -> Option<u64>) -> Result<u64, String> {
+        let mut found = Vec::new();
+        walk(self.retained.widgets(), &mut |widget| found.extend(id(widget)));
+        let shown = found.len();
+        found.get(n).copied().ok_or_else(|| format!("panel `{}` shows {shown} {kind}s, so it has no {kind} {n}", self.id))
+    }
+
+    fn labelled_id(&self, label: &str, text_field: bool) -> Result<u64, String> {
+        let label = self.shown(label);
         let mut found = None;
-        walk(&self.reply.widgets, &mut |widget| {
+        walk(self.retained.widgets(), &mut |widget| {
+            let wanted = !text_field || matches!(widget, Widget::TextEdit { .. } | Widget::TextArea { .. });
             if found.is_none()
+                && wanted
                 && let Some((id, text)) = labelled(widget)
                 && text == label
             {
                 found = Some(id);
             }
         });
-        let id = found.ok_or_else(|| format!("panel `{}` shows no widget labelled `{label}`; it shows {:?}", self.id, self.texts()))?;
-        self.call(UiInput { events: vec![UiEvent { id, kind }], ..Default::default() })
+        let what = if text_field { "text field with the hint" } else { "widget labelled" };
+        found.ok_or_else(|| format!("panel `{}` shows no {what} `{label}`; it shows {:?}", self.id, self.texts()))
+    }
+
+    pub fn widgets(&self) -> &[Widget] {
+        self.retained.widgets()
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.retained.error()
+    }
+
+    pub fn texts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        walk(self.retained.widgets(), &mut |widget| out.extend(text_of(widget)));
+        out
+    }
+
+    pub fn find(&self, label: &str) -> Option<&Widget> {
+        let label = self.shown(label);
+        let mut found = None;
+        walk(self.retained.widgets(), &mut |widget| {
+            if found.is_none() && text_of(widget).is_some_and(|text| text == label) {
+                found = Some(widget);
+            }
+        });
+        found
+    }
+
+    pub fn with_state(mut self, state: &[AppEvent]) -> Result<Self, String> {
+        for event in state {
+            self.state.retain(|known| known.topic() != event.topic());
+            self.state.push(event.clone());
+            self.retained.notify(event);
+        }
+        self.settle()?;
+        Ok(self)
+    }
+
+    pub fn send(&mut self, label: &str, kind: UiEventKind) -> Result<(), String> {
+        let id = self.labelled_id(label, false)?;
+        self.push(id, kind)
     }
 
     pub fn input(&mut self, input: UiInput) -> Result<(), String> {
-        self.call(input)
+        self.finish(input)
     }
 
     pub fn click(&mut self, label: &str) -> Result<(), String> {
         self.send(label, UiEventKind::Click)
     }
 
+    pub fn type_text(&mut self, hint: &str, text: &str) -> Result<(), String> {
+        let id = self.labelled_id(hint, true)?;
+        self.push(id, UiEventKind::Text(text.to_string()))
+    }
+
     pub fn click_frame(&mut self, frame: usize) -> Result<(), String> {
-        let mut frames = Vec::new();
-        walk(&self.reply.widgets, &mut |widget| {
-            if let Widget::Frame { id, .. } = widget {
-                frames.push(*id);
-            }
-        });
-        let shown = frames.len();
-        let id = *frames.get(frame).ok_or_else(|| format!("panel `{}` shows {shown} frames, so it has no frame {frame}", self.id))?;
-        self.call(UiInput { events: vec![UiEvent { id, kind: UiEventKind::Click }], ..Default::default() })
+        let id = self.nth("frame", frame, |widget| if let Widget::Frame { id, .. } = widget { Some(*id) } else { None })?;
+        self.push(id, UiEventKind::Click)
+    }
+
+    pub fn pointer(&mut self, canvas: usize, at: [f32; 2], phase: PointerPhase) -> Result<(), String> {
+        let id = self.nth("canvas", canvas, |widget| if let Widget::Canvas { id, .. } = widget { Some(*id) } else { None })?;
+        self.push(id, UiEventKind::Pointer(Pointer::new(at, phase)))
+    }
+
+    pub fn drop_files(&mut self, target: usize, paths: &[&str]) -> Result<(), String> {
+        let id = self.nth("drop target", target, |widget| if let Widget::DropTarget { id, .. } = widget { Some(*id) } else { None })?;
+        self.push(id, UiEventKind::Drop(Dropped::Files { paths: paths.iter().map(|path| path.to_string()).collect() }))
+    }
+
+    pub fn held(&mut self, during: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.settle()?;
+        self.retained.invalidate();
+        let input = self.retained.start(PANEL_SIZE, self.now).ok_or_else(|| format!("panel `{}` already has a held call", self.id))?;
+        let during = during(self);
+        self.finish(input)?;
+        during?;
+        self.settle()
+    }
+
+    pub fn advance(&mut self, ms: u64) -> Result<(), String> {
+        let until = self.now + Duration::from_millis(ms);
+        while let Some(due) = self.retained.next_due().filter(|due| *due <= until) {
+            self.now = self.now.max(due);
+            self.settle()?;
+        }
+        self.now = until;
+        self.settle()
     }
 
     pub fn app_event(&mut self, event: AppEvent) -> Result<(), String> {
-        self.call(UiInput { app: vec![event], ..Default::default() })
+        self.state.retain(|known| known.topic() != event.topic());
+        self.retained.notify(&event);
+        self.state.push(event);
+        self.settle()
     }
 
     pub fn timer(&mut self, name: &str) -> Result<(), String> {
-        self.call(UiInput { timers: vec![name.to_string()], ..Default::default() })
+        self.finish(UiInput { timers: vec![name.to_string()], ..Default::default() })
     }
 
     pub fn redraw(&mut self) -> Result<(), String> {
-        self.call(UiInput::default())
+        self.retained.invalidate();
+        self.settle()
     }
 
     pub fn press(&mut self, chord: &str) -> Result<(), String> {
@@ -1025,47 +1127,44 @@ impl PanelTest<'_> {
         if !keys.iter().any(|key| key.eq_ignore_ascii_case(chord)) {
             return Err(format!("panel `{}` does not take `{chord}`; it takes {keys:?}. Add the chord with .keys(&[..]) after .panel(..)", self.id));
         }
-        self.call(UiInput { pressed: vec![chord.to_string()], ..Default::default() })
+        self.retained.press(chord);
+        self.settle()
     }
 
     pub fn panel_menu(&self) -> Vec<String> {
         let mut out = Vec::new();
-        menu_texts(&self.reply.menu, &mut out);
+        menu_texts(self.retained.menu(), &mut out);
         out
     }
 
     pub fn pick_panel_menu(&mut self, item: &str) -> Result<(), String> {
-        let index = menu_index(&self.reply.menu, item, &mut 0)
+        let index = menu_index(self.retained.menu(), &self.shown(item), &mut 0)
             .ok_or_else(|| format!("the panel menu of `{}` has no item `{item}`; it has {:?}", self.id, self.panel_menu()))?;
-        self.call(UiInput {
-            events: vec![UiEvent { id: craft_plugin::PANEL_MENU, kind: UiEventKind::Number(f64::from(index)) }],
-            ..Default::default()
-        })
+        self.push(craft_plugin::PANEL_MENU, UiEventKind::Number(f64::from(index)))
     }
 
     pub fn pick(&mut self, menu: &str, item: &str) -> Result<(), String> {
+        let (wanted, item_text) = (self.shown(menu), self.shown(item));
         let mut found = None;
-        walk(&self.reply.widgets, &mut |widget| {
+        walk(self.retained.widgets(), &mut |widget| {
             if let Widget::Menu { id, text, items } = widget
                 && found.is_none()
-                && text.as_deref().unwrap_or_default() == menu
+                && text.as_deref().unwrap_or_default() == wanted
             {
-                found = Some((*id, menu_index(items, item, &mut 0)));
+                found = Some((*id, menu_index(items, &item_text, &mut 0)));
             }
         });
         let shown = if menu.is_empty() { "a context menu".to_string() } else { format!("a menu `{menu}`") };
         match found {
             None => Err(format!("panel `{}` shows no {shown}", self.id)),
             Some((_, None)) => Err(format!("{shown} of panel `{}` has no item `{item}`", self.id)),
-            Some((id, Some(index))) => {
-                self.call(UiInput { events: vec![UiEvent { id, kind: UiEventKind::Number(f64::from(index)) }], ..Default::default() })
-            }
+            Some((id, Some(index))) => self.push(id, UiEventKind::Number(f64::from(index))),
         }
     }
 
     fn nth_list(&self, list: usize) -> Result<(u64, u32, Vec<String>), String> {
         let mut lists = Vec::new();
-        walk(&self.reply.widgets, &mut |widget| {
+        walk(self.retained.widgets(), &mut |widget| {
             if let Widget::List { id, first, items, .. } = widget {
                 lists.push((*id, *first, items.iter().map(|item| item.cells.join("\t")).collect()));
             }
@@ -1080,12 +1179,23 @@ impl PanelTest<'_> {
 
     pub fn list_event(&mut self, list: usize, event: ListEvent) -> Result<(), String> {
         let (id, ..) = self.nth_list(list)?;
-        if let ListEvent::Show { first, count } = event {
-            self.views.retain(|view| view.id != id);
-            self.views.push(View { id, first, count });
-            return self.redraw();
-        }
-        self.call(UiInput { events: vec![UiEvent { id, kind: UiEventKind::List(event) }], ..Default::default() })
+        self.push(id, UiEventKind::List(event))
+    }
+
+    pub fn select(&mut self, list: usize, rows: &[u32]) -> Result<(), String> {
+        self.list_event(list, ListEvent::Select(rows.to_vec()))
+    }
+
+    pub fn activate(&mut self, list: usize, row: u32) -> Result<(), String> {
+        self.list_event(list, ListEvent::Activate(row))
+    }
+}
+
+fn text_of(widget: &Widget) -> Option<String> {
+    match widget {
+        Widget::Label { text, .. } | Widget::Progress { text, .. } => Some(text.clone()),
+        Widget::Text { spans } => Some(spans.iter().map(|span| span.text.as_str()).collect()),
+        _ => labelled(widget).map(|(_, text)| text.to_string()),
     }
 }
 

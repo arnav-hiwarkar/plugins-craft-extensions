@@ -3,6 +3,7 @@ mod check;
 mod fixture;
 mod new;
 mod pack;
+mod pin;
 mod store;
 
 use std::ffi::OsString;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: craft-ext new <name> | build [directory] | pack [directory] | check [--bless] [directory] | store";
+const USAGE: &str = "Usage: craft-ext new <name> | build [directory] | pack [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]";
 
 enum Command {
     Help,
@@ -20,6 +21,8 @@ enum Command {
     Pack(PathBuf),
     Check { directory: PathBuf, bless: bool },
     Store(Vec<OsString>),
+    PinCheck(Vec<PathBuf>),
+    PinBump { rev: String, directory: PathBuf },
 }
 
 impl Command {
@@ -49,6 +52,16 @@ impl Command {
                 Ok(Self::Check { directory: directory(args)?, bless })
             }
             (Some("store"), _) => Ok(Self::Store(rest.to_vec())),
+            (Some("pin"), [flag, roots @ ..]) if flag == "--check" => match roots {
+                [] => Ok(Self::PinCheck(vec![PathBuf::from(".")])),
+                _ if roots.iter().all(|root| !root.is_empty() && !root.to_string_lossy().starts_with('-')) => {
+                    Ok(Self::PinCheck(roots.iter().map(PathBuf::from).collect()))
+                }
+                _ => Err(USAGE.into()),
+            },
+            (Some("pin"), [rev, dir @ ..]) if !rev.to_string_lossy().starts_with('-') => {
+                Ok(Self::PinBump { rev: rev.to_str().ok_or("revisions must be valid UTF-8")?.into(), directory: directory(dir)? })
+            }
             _ => Err(USAGE.into()),
         }
     }
@@ -64,6 +77,8 @@ impl Command {
             Self::Pack(directory) => pack::run(&directory),
             Self::Check { directory, bless } => check::run(&directory, bless),
             Self::Store(args) => store::run(&args),
+            Self::PinCheck(roots) => pin::run_check(&roots),
+            Self::PinBump { rev, directory } => pin::run_bump(&directory, &rev),
         }
     }
 }

@@ -159,8 +159,17 @@ impl Engine {
             picked: Mutex::new(Vec::new()),
             images: Images::new(IMAGE_BUDGET),
             journal: Default::default(),
+            words: OnceLock::new(),
         };
         Arc::new(Engine { identity, kind, work_budget })
+    }
+
+    pub fn keep_words(&self, words: craft_plugin::Words) {
+        let _ = self.identity.words.set(words);
+    }
+
+    pub fn words(&self) -> Option<&craft_plugin::Words> {
+        self.identity.words.get()
     }
 
     pub fn journal(&self) -> &crate::journal::Journal {

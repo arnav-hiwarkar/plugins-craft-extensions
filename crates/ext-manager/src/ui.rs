@@ -80,7 +80,17 @@ fn fix_word(fix: Fix) -> Word {
 
 fn badge(ui: &mut egui::Ui, theme: &Theme, words: Words, tier: Tier) {
     let (colour, word) = theme.tier(tier);
-    ui.label(RichText::new(words(word)).small().color(colour));
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, colour))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(4, 1))
+        .show(ui, |ui| ui.label(RichText::new(words(word)).small().strong().color(colour)));
+}
+
+fn saved_line(words: Words, age: u64) -> String {
+    const HOUR: u64 = 60 * 60;
+    let (word, n) = if age < 2 * 24 * HOUR { (Word::CatalogueSavedHours, age / HOUR) } else { (Word::CatalogueSavedDays, age / (24 * HOUR)) };
+    words(word).replace("{n}", &n.to_string())
 }
 
 /// Draws the manager and returns the effects the host must carry out.
@@ -94,7 +104,7 @@ pub fn show(model: &mut Model, ui: &mut egui::Ui, theme: &Theme, words: Words) -
         let message = match model.catalogue() {
             CatalogueState::Offline => Some(words(Word::CatalogueOffline)),
             CatalogueState::Failed(m) => Some(format!("{}: {m}", words(Word::CatalogueFailed))),
-            _ => None,
+            _ => model.catalogue_age().map(|age| saved_line(words, age)),
         };
         if let Some(m) = message {
             ui.colored_label(theme.warn, m);
@@ -185,6 +195,7 @@ fn list(model: &Model, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: 
 fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
     let id = row.card.id.clone();
     ui.group(|ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             if ui.selectable_label(model.selected() == Some(id.as_str()), RichText::new(&row.card.name).strong()).clicked() {
                 actions.push(Action::Select(Some(id.clone())));
@@ -192,11 +203,9 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
             badge(ui, theme, words, row.card.tier);
             ui.label(RichText::new(&row.card.version).small().color(theme.muted));
         });
-        ui.label(RichText::new(&row.card.summary).color(theme.muted));
-        if model.tab() == Tab::Discover && !row.installed {
-            let line = if !row.card.permissions_known {
-                words(Word::PermissionsBeforeInstall)
-            } else if row.card.full_access {
+        ui.add(egui::Label::new(RichText::new(&row.card.summary).color(theme.muted)).wrap());
+        if model.tab() == Tab::Discover && !row.installed && row.card.permissions_known {
+            let line = if row.card.full_access {
                 words(Word::FullAccess)
             } else if row.card.permissions.is_empty() {
                 words(Word::NoPermissions)
@@ -207,7 +216,9 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
         }
         ui.horizontal(|ui| match model.tab() {
             Tab::Discover if !row.installed => {
-                if ui.button(words(Word::Install)).clicked() {
+                if let Some(why) = &row.card.incompatible {
+                    ui.colored_label(theme.warn, why);
+                } else if ui.button(words(Word::Install)).clicked() {
                     actions.push(Action::Install(id.clone()));
                 }
             }
@@ -215,8 +226,13 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
                 ui.label(words(Word::TabInstalled));
             }
             Tab::Updates => {
-                if ui.button(format!("{} {}", words(Word::Update), row.update.clone().unwrap_or_default())).clicked() {
+                if let Some(v) = &row.update
+                    && ui.button(format!("{} {v}", words(Word::Update))).clicked()
+                {
                     actions.push(Action::Update(id.clone()));
+                }
+                if let Some(held) = &row.card.held {
+                    ui.colored_label(theme.warn, held_line(words, held));
                 }
             }
             _ => {
@@ -248,6 +264,12 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
         });
         ui.label(format!("{}: {}   {}: {}", words(Word::Version), d.card.version, words(Word::By), d.card.author));
         ui.label(&d.card.summary);
+        if let Some(why) = &d.card.incompatible {
+            ui.colored_label(theme.warn, why);
+        }
+        if let Some(held) = &d.card.held {
+            ui.colored_label(theme.warn, held_line(words, held));
+        }
         if let Some(r) = &d.card.revocation {
             let word = match r.kind {
                 RevocationKind::Warn => Word::RevokedWarn,
@@ -256,37 +278,37 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
             };
             ui.colored_label(theme.error, format!("{}: {}", words(word), r.reason));
         }
-        ui.separator();
-        ui.strong(words(Word::Permissions));
-        if !d.card.permissions_known {
-            ui.label(RichText::new(words(Word::PermissionsBeforeInstall)).color(theme.muted));
-        } else if d.card.permissions.is_empty() && !d.card.full_access {
-            ui.label(RichText::new(words(Word::NoPermissions)).color(theme.muted));
-        }
-        for p in &d.card.permissions {
-            ui.label(format!("{}: {}", p.id, p.reason));
-        }
-        if d.card.full_access {
-            ui.colored_label(theme.warn, words(Word::FullAccess));
+        if d.card.permissions_known {
+            ui.separator();
+            ui.strong(words(Word::Permissions));
+            if d.card.permissions.is_empty() && !d.card.full_access {
+                ui.label(RichText::new(words(Word::NoPermissions)).color(theme.muted));
+            }
+            for p in &d.card.permissions {
+                ui.label(p.text());
+            }
+            if d.card.full_access {
+                ui.colored_label(theme.warn, words(Word::FullAccess));
+            }
         }
         if let Some(p) = &d.installed {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                match model.scope() {
-                    Scope::App { .. } => {}
-                    Scope::Suite { apps } => {
-                        for app in apps {
-                            let on = p.enabled.iter().any(|e| e.app == app.id);
-                            let word = if on { Word::TurnOff } else { Word::TurnOn };
-                            if ui.button(format!("{} {}", words(word), app.name)).clicked() {
-                                let (plugin, app) = (id.clone(), Some(app.id.clone()));
-                                actions.push(if on { Action::Disable { plugin, app } } else { Action::Enable { plugin, app } });
-                            }
-                        }
-                        if p.enabled.is_empty() {
-                            ui.label(RichText::new(words(Word::NotEnabled)).color(theme.muted));
-                        }
+                for toggle in &d.toggles {
+                    let named = |text: String| toggle.name.as_ref().map_or_else(|| text.clone(), |name| format!("{text} {name}"));
+                    if let Some(why) = &toggle.cannot_run {
+                        let line = toggle.name.as_ref().map_or_else(|| why.clone(), |name| format!("{name}: {why}"));
+                        ui.label(RichText::new(line).color(theme.muted));
+                        continue;
                     }
+                    let word = if toggle.on { Word::TurnOff } else { Word::TurnOn };
+                    if ui.button(named(words(word))).clicked() {
+                        let (plugin, app) = (id.clone(), Some(toggle.app.clone()));
+                        actions.push(if toggle.on { Action::Disable { plugin, app } } else { Action::Enable { plugin, app } });
+                    }
+                }
+                if model.scope().single_app().is_none() && p.enabled.is_empty() {
+                    ui.label(RichText::new(words(Word::NotEnabled)).color(theme.muted));
                 }
                 if p.settings_panel.is_some() && ui.button(words(Word::OpenSettings)).clicked() {
                     actions.push(Action::OpenSettings(id.clone()));
@@ -305,7 +327,7 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
                     actions.push(Action::Uninstall(id.clone()));
                 }
             });
-        } else if ui.button(words(Word::Install)).clicked() {
+        } else if d.card.incompatible.is_none() && ui.button(words(Word::Install)).clicked() {
             actions.push(Action::Install(id.clone()));
         }
         for (word, text) in [(Word::Help, &d.help), (Word::Changes, &d.changes)] {
@@ -318,6 +340,10 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
     });
 }
 
+fn held_line(words: Words, held: &Held) -> String {
+    format!("{} {}: {}", words(Word::NewerVersion), held.version, held.reason)
+}
+
 fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
     let Some(c) = model.consent() else { return };
     let title = words(if c.update { Word::ConsentUpdateTitle } else { Word::ConsentTitle });
@@ -327,7 +353,7 @@ fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, acti
             ui.label(words(Word::NoPermissions));
         }
         for p in &c.permissions {
-            ui.label(format!("{}: {}", p.id, p.reason));
+            ui.label(p.text());
         }
         if c.full_access {
             ui.colored_label(theme.warn, words(Word::FullAccess));

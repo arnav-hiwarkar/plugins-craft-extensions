@@ -72,6 +72,26 @@ Installed releases never change. All store metadata is in one file, written by o
       layout stays as it was, and the next change runs the same conversion again.
     - Old `.intent.json` files are dropped, not replayed.
 
+## Compatibility
+
+A release says which apps run it: `api` (the plugin API it was built for; 0 means 1) and `apps` (app id to semver
+range; empty means every app). An app runs it when `api <= App.api` and its version is in its range
+(`craft_ext_store::App::runs`, `runs_release`). The reasons the manager shows are `Incompatible`'s text:
+"Needs EffectCraft 0.10 or later", "Built for a newer plugin API (3; this app has 2)", "Not made for PhotoCraft".
+
+- The manager offers, installs and updates to the newest release that at least one app in scope can run. A newer
+  release no app in scope can run shows as `Card.held` (Updates, detail); a card with nothing runnable carries
+  `Card.incompatible` and cannot be installed. `Plugin.cannot_run` lists the apps that cannot turn the installed
+  release on.
+- An update only some apps can run installs a new digest and moves only those apps; the rest keep the digest
+  they approved, and it is not their `pending` update. An update none of them can run is refused with its
+  reason and installs nothing.
+- `Registry::for_app_at(suite, &App)` knows the app's version: install (file or store) is refused when none of
+  the apps it knows (itself plus `know_apps`) runs the manifest, and approval is refused when this app cannot.
+  Each change records the app's version in `store.json` (`seen`), so changes made by other apps or the
+  launcher move it only onto releases it runs. An app whose version is unknown moves only onto releases with
+  no `apps` ranges. The host still checks `Manifest::supports` at load.
+
 ## API (`craft_ext_store::Registry`)
 
 - `bundles()`, `bundle(id)`: the release this app loads.

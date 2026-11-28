@@ -93,19 +93,19 @@ impl Helper {
         budget: Duration,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Vec<u8>, PluginError> {
-        let mut lease = self.acquire(cancelled, budget, cx.on_task_thread)?;
-        let deadline = || Instant::now().checked_add(budget).ok_or_else(|| PluginError::Protocol("invalid helper deadline".into()));
+        let deadline = Instant::now().checked_add(budget).ok_or_else(|| PluginError::Protocol("invalid helper deadline".into()))?;
+        let mut lease = self.acquire(cancelled, deadline, cx.on_task_thread)?;
         let result = (|| {
             if lease.process.is_none() {
                 let mut process = self.spawn()?;
-                let warning = process.ready(deadline()?, cancelled)?;
+                let warning = process.ready(deadline, cancelled)?;
                 if let Some(warning) = warning {
                     cx.plugin.journal.push(craft_plugin::LogLevel::Warn, warning);
                 }
                 lease.process = Some(process);
             }
             let process = lease.process.as_mut().ok_or_else(|| PluginError::Trap("the helper is unavailable".into()))?;
-            process.exchange(request, pixels, cx, deadline()?, cancelled, self)
+            process.exchange(request, pixels, cx, deadline, cancelled, self)
         })();
         if let Err(error) = &result {
             lease.process.take();
@@ -114,8 +114,8 @@ impl Helper {
         result
     }
 
-    fn acquire(&self, cancelled: Option<&dyn Fn() -> bool>, budget: Duration, on_task_thread: bool) -> Result<Lease<'_>, PluginError> {
-        let (owner, started) = (thread::current().id(), Instant::now());
+    fn acquire(&self, cancelled: Option<&dyn Fn() -> bool>, deadline: Instant, on_task_thread: bool) -> Result<Lease<'_>, PluginError> {
+        let owner = thread::current().id();
         let mut state = self.state.lock().map_err(|_| stopped())?;
         loop {
             if cancelled.is_some_and(|check| check()) {
@@ -134,7 +134,7 @@ impl Helper {
                     return Err(PluginError::Failed("the native plugin's task is waiting for the app".into()));
                 }
                 Some(_) => {
-                    let left = budget.saturating_sub(started.elapsed());
+                    let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(PluginError::Failed("the native plugin is busy".into()));
                     }

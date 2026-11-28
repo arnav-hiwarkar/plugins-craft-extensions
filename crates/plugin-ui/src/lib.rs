@@ -9,6 +9,8 @@ mod list;
 mod marks;
 mod panel;
 mod pen;
+#[cfg(feature = "testing")]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +68,10 @@ pub trait Host {
     fn drag(&self, drag: &Drag) -> Option<Self::Payload>;
     fn dropped(&self, payload: &Self::Payload) -> Option<Dropped>;
     fn accept_files(&mut self, paths: &[String]);
+
+    fn unanswered(&self, _id: u64) -> bool {
+        false
+    }
 
     fn icon(&mut self, _painter: &egui::Painter, _rect: egui::Rect, _name: &str, _color: Color32) -> bool {
         false

@@ -1,0 +1,23 @@
+[package]
+name = "craft-plugin-wgpu"
+description = "Craft Plugin Kit GPU executor: runs a plugin's lowered GPU program on wgpu with loop guards, draw passes and host kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-plugin-host = { workspace = true }
+wgpu = { workspace = true, features = ["naga-ir"] }
+naga = { workspace = true, features = ["wgsl-in"] }
+log = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true }
+
+[dev-dependencies]
+craft-plugin = { workspace = true }
+pollster = { workspace = true }

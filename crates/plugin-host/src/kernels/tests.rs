@@ -1,6 +1,10 @@
-use craft_plugin::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Map, Measure, Negatives, Pixel, Plan, PlanImage, PlanPass, Taps};
+use std::sync::Arc;
 
-use super::{Image, Lowered, Ref, Step, StepImage, blur_taps, lower, run, run_fused, stamp, steps};
+use craft_plugin::{
+    BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Layout, Map, Measure, Negatives, Pixel, Plan, PlanData, PlanImage, PlanPass, Taps,
+};
+
+use super::{GpuProgram, GpuSlot, Image, Lowered, Ref, Step, StepImage, blur_taps, lower, run, run_fused, stamp, steps};
 
 const SIZE: [u32; 2] = [37, 23];
 
@@ -363,7 +367,7 @@ fn fused(plan: &Plan, source: &[Pixel]) -> Vec<Pixel> {
             .map(|image| Image { size: SIZE, pixels: if *image == PlanImage::Source { source } else { &images[index(*image)] } })
             .collect();
         let mut out = vec![[0.0; 4]; source.len()];
-        run_fused(&group, &inputs, SIZE[0] as usize, &mut out);
+        run_fused(&group, &inputs, SIZE[0] as usize, &mut out, &|| false);
         images[index(group.out)] = out;
     }
     std::mem::take(&mut images[0])
@@ -864,11 +868,103 @@ fn a_flow_stops_between_its_steps_when_called_off() {
     let frame = moved(size, |x, y| (x, y));
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let stop = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
-    let mut out = vec![[0.0; 4]; 64 * 48];
+    let mut out = vec![[f32::NAN; 4]; 64 * 48];
     let image = Image { size, pixels: &frame };
     let finished = run(&HostKernel::Flow { levels: 4, radius: 3, iterations: 2 }, image, Some(image), size, &mut out, &stop);
-    let steps = super::flow::flow_steps(size, 4, 2).0.len();
-    assert!(!finished && checks.into_inner() < steps, "the flow ran on after being called off");
+    assert!(!finished && out.iter().all(|p| p[0].is_nan()), "the flow ran on after being called off");
+}
+
+#[test]
+fn a_heavy_host_kernel_called_off_after_its_first_row_writes_no_more_rows() {
+    let size = [64, 256];
+    let frame = picture(size);
+    let image = Image { size, pixels: &frame };
+    let kernels = [
+        HostKernel::Bilateral { radius: 12, tolerance: 0.2 },
+        HostKernel::Blur { shape: BlurShape::Gaussian, radius: [24.0; 2] },
+        HostKernel::Convolve { taps: Taps::Full { width: 9, weights: vec![1.0 / 81.0; 81] } },
+        HostKernel::Dilate { radius: [6, 6] },
+        HostKernel::Resample { filter: Filter::Bicubic, scale: None },
+    ];
+    for kernel in kernels {
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
+        let mut out = vec![[f32::NAN; 4]; frame.len()];
+        let finished = run(&kernel, image, None, size, &mut out, &stop);
+        let written = out.chunks_exact(size[0] as usize).filter(|row| !row[0][0].is_nan()).count();
+        assert!(!finished && written < size[1] as usize / 2, "{kernel:?} wrote {written} rows after being called off");
+    }
+}
+
+const PADDED: [u32; 2] = [SIZE[0] + 4, SIZE[1] + 6];
+
+fn program_plan() -> Plan {
+    let mut plan = Plan::new();
+    let soft = plan.scratch(PADDED);
+    let picture = plan.texture("paper", [4, 4]);
+    plan.buffer(PlanData::Cache("mesh".to_string()));
+    plan.buffer(PlanData::Floats(vec![0.5; 3]));
+    plan.pass(PlanPass::blur(PlanImage::Source, soft, [2.0; 2]))
+        .pass(PlanPass::to_linear(soft, soft))
+        .pass(PlanPass::to_srgb(soft, soft))
+        .pass(PlanPass { aux: Some(picture), ..PlanPass::new("tint", soft, PlanImage::Output) })
+}
+
+fn from_layout(plan: Plan, reads_other_frames: bool, cached: &[&str]) -> Result<Option<GpuProgram>, String> {
+    let layout = Layout { padding: [1, 2, 3, 4], gpu: Some(plan), ..Layout::default() };
+    GpuProgram::from_layout(layout, SIZE, reads_other_frames, |key| cached.contains(&key).then(|| Arc::from(key.as_bytes())))
+}
+
+#[test]
+fn program_from_layout_matches_lowering() {
+    let plan = program_plan();
+    let (lowered, temps) = lower(&plan, PADDED);
+    let program = from_layout(plan.clone(), false, &["mesh", "paper"]).unwrap().unwrap();
+    let soft = GpuSlot::Scratch(0);
+    let temp = GpuSlot::Scratch(plan.images.len());
+    let table: Vec<(&str, GpuSlot, Option<GpuSlot>, GpuSlot, bool)> =
+        program.passes.iter().map(|pass| (pass.kernel.as_str(), pass.src, pass.aux, pass.out, pass.host.is_some())).collect();
+    assert_eq!(
+        table,
+        [
+            ("craft_convolve_x", GpuSlot::Source, None, temp, true),
+            ("craft_convolve_y", temp, None, soft, true),
+            ("craft_pointwise", soft, None, soft, true),
+            ("tint", soft, Some(GpuSlot::Texture(0)), GpuSlot::Output, false),
+        ]
+    );
+    assert_eq!(program.passes.len(), lowered.len());
+    assert_eq!(program.images, plan.images.iter().copied().chain(temps).collect::<Vec<_>>());
+    assert_eq!(program.padding, [1, 2, 3, 4]);
+    let names: Vec<&str> = program.buffers.iter().map(|buffer| buffer.name.as_str()).collect();
+    assert_eq!(names, ["mesh", "#1"]);
+    assert_eq!(program.buffers[1].bytes.len(), 3 * size_of::<f32>());
+    assert_eq!(program.textures.iter().map(|texture| (texture.name.as_str(), texture.size)).collect::<Vec<_>>(), [("paper", [4, 4])]);
+}
+
+#[test]
+fn a_missing_cache_key_names_the_key() {
+    let missing_texture = from_layout(program_plan(), false, &["mesh"]).unwrap_err();
+    assert!(missing_texture.contains("\"paper\""), "{missing_texture}");
+    let missing_buffer = from_layout(program_plan(), false, &["paper"]).unwrap_err();
+    assert!(missing_buffer.contains("\"mesh\""), "{missing_buffer}");
+}
+
+#[test]
+fn sources_without_reads_other_frames_are_refused() {
+    let mut plan = Plan::new();
+    let earlier = plan.source_at(-1.0);
+    let plan = plan.pass(PlanPass::blend_images(PlanImage::Source, earlier, PlanImage::Output, BlendMode::Over, 0.5));
+    let refused = from_layout(plan.clone(), false, &[]).unwrap_err();
+    assert!(refused.contains("reads_other_frames"), "{refused}");
+    let program = from_layout(plan, true, &[]).unwrap().unwrap();
+    assert_eq!(program.passes[0].aux, Some(GpuSlot::SourceAt(0)));
+    assert_eq!(program.sources, [-1.0]);
+}
+
+#[test]
+fn a_layout_without_a_gpu_plan_has_no_program() {
+    assert_eq!(GpuProgram::from_layout(Layout::default(), SIZE, false, |_| None), Ok(None));
 }
 
 fn guest_posterize(src: &[Pixel], levels: f32) -> Vec<Pixel> {
