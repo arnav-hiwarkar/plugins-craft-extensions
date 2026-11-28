@@ -1875,8 +1875,8 @@ pub enum CoreHostCall {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum DocHostCall {
-    Read { reads: Vec<crate::doc::DocRead> },
-    Edit { edit: crate::doc::DocEdit },
+    Read { reads: Vec<crate::doc_core::DocRead> },
+    Edit { edit: crate::doc_core::DocEdit },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

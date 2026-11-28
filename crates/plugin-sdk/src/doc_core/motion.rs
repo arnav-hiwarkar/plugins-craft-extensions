@@ -11,9 +11,10 @@ use crate::mask::{MaskMode, MaskPath};
 
 mod lower;
 
-pub use lower::{Lowered, Makes, Nodes, lower, prop_from_text, prop_text};
+pub use lower::{Lowered, Makes, Nodes, lower, prop_from_text, prop_node, prop_text};
 
 pub const FAMILY: &str = "motion";
+pub const PROJECT: &str = "project";
 pub const COMP: &str = "comp";
 pub const LAYER: &str = "layer";
 pub const EFFECT: &str = "effect";
@@ -50,6 +51,7 @@ pub fn family() -> Vec<KindSpec> {
         PropSpec::new("frame_rate", number(Unit::Plain)),
         PropSpec::new("duration", number(Unit::Seconds)),
         PropSpec::new("work_area", PropType::Point(2)),
+        PropSpec::new("time", number(Unit::Seconds)),
     ];
     let layer = vec![
         PropSpec::new("name", PropType::Text).writable(),
@@ -82,10 +84,16 @@ pub fn family() -> Vec<KindSpec> {
     vec![
         spec(COMP, comp, &[LAYER, MARKER], &[]),
         spec(LAYER, layer, &[EFFECT, MASK, MARKER, EXPRESSION], &[Create, Delete, Set, SetKeys]),
-        spec(EFFECT, vec![PropSpec::new("effect", PropType::Text).writable()], &[EXPRESSION], &[Create, Set, SetKeys]),
+        spec(
+            EFFECT,
+            vec![PropSpec::new("effect", PropType::Text).writable(), PropSpec::new("uid", PropType::Int)],
+            &[EXPRESSION],
+            &[Create, Set, SetKeys],
+        ),
         spec(MASK, mask, &[], &[Create, Set]),
         spec(MARKER, marker, &[], &[Create]),
         spec(EXPRESSION, expression, &[], &[Create, Delete, Set]),
+        spec(PROJECT, vec![PropSpec::new("path", PropType::Text)], &[COMP], &[]),
     ]
 }
 

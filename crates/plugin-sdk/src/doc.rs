@@ -2,9 +2,10 @@ use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::call;
-use crate::wire::{DocHostCall, HostCall, MaskPath};
-use crate::{Error, Result};
+use crate::Result;
+use crate::wire::MaskPath;
+
+mod remote;
 
 /// A composition, numbered by the app.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -448,47 +449,7 @@ impl DocEdit {
     }
 }
 
-/// Asks the app several questions about the open project at once; the answers come in the same order.
-pub fn read(reads: Vec<DocRead>) -> Result<Vec<DocInfo>> {
-    call(&HostCall::Doc(DocHostCall::Read { reads }), &[]).map(|(answers, _)| answers)
-}
-
-fn one(read: DocRead) -> Result<DocInfo> {
-    self::read(vec![read])?.into_iter().next().ok_or_else(|| Error("the app gave no answer".into()))
-}
-
-fn unexpected<T>(info: DocInfo) -> Result<T> {
-    Err(Error(format!("the app answered with {info:?}")))
-}
-
-pub fn layers(comp: Option<CompId>) -> Result<Vec<LayerInfo>> {
-    match one(DocRead::Layers { comp })? {
-        DocInfo::Layers(layers) => Ok(layers),
-        other => unexpected(other),
-    }
-}
-
-pub fn selection() -> Result<Selected> {
-    match one(DocRead::Selection)? {
-        DocInfo::Selection(selected) => Ok(selected),
-        other => unexpected(other),
-    }
-}
-
-pub fn keys(props: &[PropRef]) -> Result<Vec<PropKeys>> {
-    match one(DocRead::Keys { props: props.to_vec() })? {
-        DocInfo::Keys(keys) => Ok(keys),
-        other => unexpected(other),
-    }
-}
-
-/// The effect instance `instance` (from the render or button call) as a property, wherever it now is.
-pub fn own_effect(instance: u64) -> Result<Option<PropRef>> {
-    match one(DocRead::Effect { instance })? {
-        DocInfo::Effect(found) => Ok(found),
-        other => unexpected(other),
-    }
-}
+pub use remote::{keys, layers, own_effect, read, selection};
 
 /// The steps of one edit, built inside [`edit`].
 #[derive(Debug, Default)]
@@ -591,13 +552,11 @@ impl Done {
 }
 
 /// Builds an edit with `build` and sends it whole: the app applies it as one undo step named `label`, or not at all.
-/// Nothing is sent when `build` fails.
+/// Nothing is sent when `build` fails. The edit travels as document-protocol steps through the motion family.
 pub fn edit<T>(label: &str, build: impl FnOnce(&mut Edit) -> Result<T>) -> Result<(T, Done)> {
     let mut steps = Edit::default();
     let built = build(&mut steps)?;
-    let edit = DocEdit { label: label.into(), ops: steps.ops };
-    edit.check().map_err(Error)?;
-    let (made, _) = call(&HostCall::Doc(DocHostCall::Edit { edit }), &[])?;
+    let made = remote::edit(&DocEdit { label: label.into(), ops: steps.ops })?;
     Ok((built, Done(made)))
 }
 

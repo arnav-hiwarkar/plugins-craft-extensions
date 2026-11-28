@@ -1,5 +1,5 @@
 use craft_plugin::DocHostCall;
-use craft_plugin::doc::{DocEdit, DocInfo, DocMade, DocOp, DocRead};
+use craft_plugin::doc_core::{DocEdit, DocInfo, DocMade, DocOp, DocRead};
 use craft_plugin::{HostCall, Permission};
 
 use crate::host::{Access, CoreHost, DocHost, Origin};
@@ -23,15 +23,39 @@ pub(super) fn access(call: &HostCall, host: &dyn CoreHost, origin: Origin) -> Ac
     Access::Needs(needed)
 }
 
-pub(super) fn read(host: &mut dyn DocHost, reads: &[DocRead]) -> Result<Vec<DocInfo>, String> {
-    let answers = host.read(reads)?;
-    let fits = answers.len() == reads.len() && reads.iter().zip(&answers).all(|(read, answer)| read.answered_by(answer));
+/// Checks every read against the app's schema first, then asks the app; the app never sees a read the check refuses.
+pub(super) fn read(host: &mut dyn DocHost, plugin: &str, reads: &[DocRead]) -> Result<Vec<DocInfo>, String> {
+    let checked = reads
+        .iter()
+        .map(|read| crate::doc_check::check_read(host.schema(), plugin, read, |node| host.kind_of(node)))
+        .collect::<Result<Vec<DocRead>, String>>()?;
+    let answers = host.read(&checked)?;
+    let fits = answers.len() == checked.len() && checked.iter().zip(&answers).all(|(read, answer)| read.answered_by(answer));
     fits.then_some(answers).ok_or_else(|| "the app answered the document reads out of order".into())
 }
 
-pub(super) fn edit(host: &mut dyn DocHost, edit: &DocEdit) -> Result<Vec<DocMade>, String> {
-    edit.check()?;
-    let made = host.edit(edit)?;
-    let fits = made.len() == edit.ops.len() && edit.ops.iter().zip(&made).all(|(op, made)| op.made_by(made));
+fn made_by(op: &DocOp, made: &DocMade) -> bool {
+    matches!(
+        (op, made),
+        (DocOp::Create { .. } | DocOp::Duplicate { .. }, DocMade::Node(_))
+            | (DocOp::Command { .. }, DocMade::Command(_))
+            | (
+                DocOp::Delete { .. }
+                    | DocOp::Move { .. }
+                    | DocOp::Set { .. }
+                    | DocOp::SetKeys { .. }
+                    | DocOp::RemoveKeys { .. }
+                    | DocOp::Select { .. }
+                    | DocOp::SetData { .. },
+                DocMade::Nothing
+            )
+    )
+}
+
+/// Checks the edit against the app's schema first, then has the app apply it; the app never sees an edit the check refuses.
+pub(super) fn edit(host: &mut dyn DocHost, plugin: &str, edit: &DocEdit) -> Result<Vec<DocMade>, String> {
+    let checked = crate::doc_check::check_edit(host.schema(), plugin, edit, |node| host.kind_of(node))?;
+    let made = host.edit(&checked)?;
+    let fits = made.len() == checked.ops.len() && checked.ops.iter().zip(&made).all(|(op, made)| made_by(op, made));
     fits.then_some(made).ok_or_else(|| "the app reported results that do not match the edit's steps".into())
 }

@@ -133,11 +133,13 @@ pub(crate) fn check(call: &HostCall, host: &CallHost, plugin: &Identity, origin:
     match access(call, host, plugin, origin) {
         Access::Free => Ok(()),
         Access::Refused(why) => Err(format!("refused: {why}")),
-        Access::Needs(needed) => match needed.iter().find(|p| !grants.contains(p)) {
-            None => Ok(()),
-            Some(missing) => {
-                Err(format!("permission denied: this plugin does not have `{missing}`; add \"{missing}\" to `permissions` in plugin.json"))
+        Access::Needs(needed) => {
+            match needed.iter().find(|p| !grants.contains(p) && !(**p == Permission::DocumentRead && grants.contains(&Permission::DocumentWrite))) {
+                None => Ok(()),
+                Some(missing) => {
+                    Err(format!("permission denied: this plugin does not have `{missing}`; add \"{missing}\" to `permissions` in plugin.json"))
+                }
             }
-        },
+        }
     }
 }

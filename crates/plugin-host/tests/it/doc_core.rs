@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use craft_plugin::doc_core::{
     Children, DocEdit, DocOp, DocRead, DocValue, Key, KindSpec, NodeRef, OpKind, PropSpec, PropType, Ref, Schema, Time, TimeBase, Unit,
 };
-use craft_plugin_host::doc_check::{check_edit, check_read, data_key};
+use craft_plugin_host::doc_check::{check_edit, data_key};
 
 const PAGE: NodeRef = NodeRef(1);
 const GROUP: NodeRef = NodeRef(2);
@@ -61,8 +61,32 @@ fn edit(ops: Vec<DocOp>) -> DocEdit {
     DocEdit { label: "Test".into(), ops }
 }
 
+/// The edit the app sees once the kit has checked `edit` from `plugin` on its way through the wire.
+fn wire_edit(plugin: &str, schema: Schema, edit: DocEdit) -> Result<DocEdit, String> {
+    let (answered, app) = super::doc::through_the_wire(plugin, schema, kind_of, super::doc::Ask::Edit(edit));
+    match answered {
+        Ok(()) => Ok(app.edits.first().cloned().unwrap_or_default()),
+        Err(why) => {
+            assert!(app.edits.is_empty(), "the app saw an edit the kit refused: {why}");
+            Err(why)
+        }
+    }
+}
+
+/// The read the app sees once the kit has checked `read` from `plugin` on its way through the wire.
+fn wire_read(plugin: &str, schema: Schema, read: DocRead) -> Result<DocRead, String> {
+    let (answered, app) = super::doc::through_the_wire(plugin, schema, kind_of, super::doc::Ask::Read(read));
+    match answered {
+        Ok(()) => app.seen.first().cloned().ok_or_else(|| "the app saw no read".into()),
+        Err(why) => {
+            assert!(app.seen.is_empty(), "the app saw a read the kit refused: {why}");
+            Err(why)
+        }
+    }
+}
+
 fn checked(time: Option<TimeBase>, ops: Vec<DocOp>) -> Result<DocEdit, String> {
-    check_edit(&schema(time), "acme.glow", &edit(ops), kind_of)
+    wire_edit("acme.glow", schema(time), edit(ops))
 }
 
 fn set(node: impl Into<Ref>, prop: &str, value: DocValue) -> DocOp {
@@ -114,10 +138,16 @@ fn an_edit_that_sets_an_unknown_prop_is_refused_before_the_app() {
         DocOp::Select { nodes: vec![PATH.into(), ARTBOARD.into()] },
     ];
     for op in refused {
-        let error = checked(None, vec![set(PATH, "name", text("Outline")), op.clone()]).unwrap_err();
-        assert!(error.starts_with("step 1:"), "{op:?}: {error}");
+        let ops = vec![set(PATH, "name", text("Outline")), op.clone()];
+        let error = checked(None, ops.clone()).unwrap_err();
+        if error.starts_with("malformed host call") {
+            let direct = check_edit(&schema(None), "acme.glow", &edit(ops), kind_of).unwrap_err();
+            assert!(direct.starts_with("step 1:"), "{op:?} cannot travel as JSON, and the kit refuses it too: {direct}");
+        } else {
+            assert!(error.starts_with("step 1:"), "{op:?}: {error}");
+        }
     }
-    assert!(check_edit(&schema(None), "acme.glow", &DocEdit { label: " ".into(), ops: vec![] }, kind_of).is_err());
+    assert!(wire_edit("acme.glow", schema(None), DocEdit { label: " ".into(), ops: vec![] }).is_err());
 }
 
 #[test]
@@ -139,7 +169,7 @@ fn keys_are_refused_on_a_schema_without_time() {
     assert!(checked(frames, vec![keys("opacity", vec![key(Time::Count(0), DocValue::Bool(true))])]).is_err());
     assert!(checked(frames, vec![DocOp::SetKeys { node: GROUP.into(), prop: "name".into(), keys: vec![], replace: true }]).is_err());
 
-    let read = |time, read: DocRead| check_read(&schema(time), "acme.glow", &read, kind_of);
+    let read = |time, read: DocRead| wire_read("acme.glow", schema(time), read);
     let at = |at| DocRead::Get { node: PATH, props: vec!["opacity".into()], at };
     assert!(read(None, DocRead::Keys { node: PATH, prop: "opacity".into() }).is_err());
     assert!(read(None, at(Some(Time::Count(3)))).is_err());
@@ -166,7 +196,7 @@ fn a_made_ref_resolves_in_step_order() {
         schema.kinds[0].children = Children::Any;
         schema
     };
-    assert_eq!(check_edit(&page_holds_styles(schema(None)), "acme.glow", &edit(good.clone()), kind_of), Ok(edit(good)));
+    assert_eq!(wire_edit("acme.glow", page_holds_styles(schema(None)), edit(good.clone())), Ok(edit(good)));
 
     let refused: [(Vec<DocOp>, usize); 7] = [
         (vec![create("path", made(1)), create("group", PAGE)], 0),
@@ -188,7 +218,7 @@ fn data_is_namespaced_by_plugin() {
     let schema = schema(None);
     let write = |plugin: &str, node: Option<NodeRef>| {
         let op = DocOp::SetData { node: node.map(Ref::from), key: "look".into(), value: Some(vec![1, 2, 3]) };
-        check_edit(&schema, plugin, &edit(vec![op]), kind_of).map(|edit| edit.ops)
+        wire_edit(plugin, schema.clone(), edit(vec![op])).map(|edit| edit.ops)
     };
     let kept = |ops: Vec<DocOp>| match ops.as_slice() {
         [DocOp::SetData { key, value: Some(_), .. }] => key.clone(),
@@ -200,8 +230,8 @@ fn data_is_namespaced_by_plugin() {
     assert!(glow.starts_with("acme.glow") && glow.ends_with("look"));
 
     let read = DocRead::Data { node: Some(PATH), key: "look".into() };
-    assert_eq!(check_read(&schema, "acme.blur", &read, kind_of), Ok(DocRead::Data { node: Some(PATH), key: blur }));
-    assert!(check_read(&schema, "acme.blur", &DocRead::Data { node: Some(NodeRef(99)), key: "look".into() }, kind_of).is_err());
+    assert_eq!(wire_read("acme.blur", schema.clone(), read), Ok(DocRead::Data { node: Some(PATH), key: blur }));
+    assert!(wire_read("acme.blur", schema.clone(), DocRead::Data { node: Some(NodeRef(99)), key: "look".into() }).is_err());
 
     assert!(write("testcraft.widget", None).is_err(), "the app's own keys");
     assert!(write("testcraft.widgets.extra", Some(PATH)).is_err());

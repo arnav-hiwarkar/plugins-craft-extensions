@@ -2,54 +2,64 @@ use craft_plugin::{CoreCall, DocHostCall};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use craft_plugin::doc::{self, CompId, DocEdit, DocInfo, DocMade, DocOp, DocRead, Interp, Key, LayerId, LayerKind, PropPath, Ref};
-use craft_plugin::doc_core::motion;
-use craft_plugin::doc_core::{NodeRef, PropSpec, PropType, Unit};
+use craft_plugin::doc::{self, Interp, Key, LayerId, LayerKind};
+use craft_plugin::doc_core::{self as core, NodeRef, PropSpec, PropType, Schema, Unit, motion};
 use craft_plugin::{Call, Cx, Effect, EffectSpec, Frame, HostCall, Layout, Permission, RasterCx};
 use craft_plugin_host::{Access, Limits, Plugin};
 use serde_json::{Value, json};
 
 const OPEN_COMP: NodeRef = NodeRef(1 << 40);
+const EFFECT_UID: i64 = 7;
 
-struct Open;
-
-impl motion::Nodes for Open {
-    fn comp(&self, comp: Option<CompId>) -> Option<NodeRef> {
-        comp.is_none_or(|comp| comp == CompId(1)).then_some(OPEN_COMP)
-    }
-
-    fn layer(&self, layer: LayerId) -> Option<NodeRef> {
-        Some(NodeRef(layer.0))
-    }
-
-    fn effect(&self, _layer: LayerId, _uid: u64) -> Option<NodeRef> {
-        None
-    }
-
-    fn mask(&self, _layer: LayerId, _index: u32) -> Option<NodeRef> {
-        None
-    }
-
-    fn expression(&self, _layer: LayerId, _path: &PropPath) -> Option<NodeRef> {
-        None
-    }
-}
-
-fn allowed_by_the_motion_schema(edit: &DocEdit) -> Result<(), String> {
+fn schema() -> Schema {
     let mut schema = motion::schema("testcraft");
     for kind in schema.kinds.iter_mut().filter(|kind| kind.name == motion::EFFECT) {
         kind.props.push(PropSpec::new("slider", PropType::Number { unit: Unit::Plain }).animatable());
     }
-    let kind_of = |node: NodeRef| Some(if node == OPEN_COMP { motion::COMP } else { motion::LAYER }.to_string());
-    let lowered = motion::lower(edit, &Open)?;
-    craft_plugin_host::doc_check::check_edit(&schema, "test.doc", &lowered.edit, kind_of).map(drop)
+    schema
 }
 
-#[derive(Default)]
-struct Document {
-    edits: Vec<DocEdit>,
+pub(crate) struct Document {
+    pub(crate) edits: Vec<core::DocEdit>,
+    pub(crate) seen: Vec<core::DocRead>,
     reads: usize,
     command: Option<Access>,
+    schema: Schema,
+    kinds: BTreeMap<u64, String>,
+    kind_of: Option<fn(NodeRef) -> Option<String>>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Document { edits: Vec::new(), seen: Vec::new(), reads: 0, command: None, schema: schema(), kinds: BTreeMap::new(), kind_of: None }
+    }
+}
+
+/// What a plugin sends through the wire in [`through_the_wire`].
+pub(crate) enum Ask {
+    Edit(core::DocEdit),
+    Read(core::DocRead),
+}
+
+/// Has plugin `id` send `ask` to an app with `schema` whose nodes are of `kind_of`, and returns the kit's answer to the
+/// plugin and what the app saw.
+pub(crate) fn through_the_wire(id: &str, schema: Schema, kind_of: fn(NodeRef) -> Option<String>, ask: Ask) -> (Result<(), String>, Document) {
+    let answer: std::sync::Arc<Mutex<Option<Result<(), String>>>> = std::sync::Arc::default();
+    let kept = answer.clone();
+    let ask = std::sync::Arc::new(ask);
+    let send = move || {
+        let sent = match &*ask {
+            Ask::Edit(edit) => core::edit(edit.clone()).map(drop),
+            Ask::Read(read) => core::read(vec![read.clone()]).map(drop),
+        };
+        *kept.lock().unwrap() = Some(sent.map_err(|e| e.0));
+        Ok(())
+    };
+    let (_dir, plugin) = load_as(id, &["document.write"], craft_plugin::Plugin::new().command("ask", "Ask", send));
+    let mut host = Document { schema, kind_of: Some(kind_of), ..Document::default() };
+    run(&plugin, "ask", &mut host).unwrap();
+    let answered = answer.lock().unwrap().take().unwrap_or(Err("the plugin sent nothing".into()));
+    (answered, host)
 }
 
 impl Document {
@@ -57,25 +67,48 @@ impl Document {
         self.command.clone().unwrap_or(Access::Free)
     }
 
-    fn host_doc_read(&mut self, reads: &[DocRead]) -> Result<Vec<DocInfo>, String> {
-        self.reads += 1;
-        Ok(reads.iter().map(|_| DocInfo::Layers(Vec::new())).collect())
+    fn kind(&self, node: NodeRef) -> String {
+        if node == OPEN_COMP { motion::COMP.into() } else { self.kinds.get(&node.0).cloned().unwrap_or_else(|| motion::LAYER.into()) }
     }
 
-    fn host_doc_edit(&mut self, edit: &DocEdit) -> Result<Vec<DocMade>, String> {
+    fn answer(&self, read: &core::DocRead) -> core::DocInfo {
+        let info = |node: NodeRef| core::NodeInfo { node, kind: self.kind(node) };
+        match read {
+            core::DocRead::Active => core::DocInfo::Node(Some(info(OPEN_COMP))),
+            core::DocRead::Parent { node } if self.kind(*node) == motion::EFFECT => core::DocInfo::Node(Some(info(NodeRef(40)))),
+            core::DocRead::Get { props, .. } if props == &[core::PropPath::from("uid")] => {
+                core::DocInfo::Values(vec![Some(core::DocValue::Int(EFFECT_UID))])
+            }
+            core::DocRead::Get { props, .. } => core::DocInfo::Values(vec![None; props.len().max(1)]),
+            core::DocRead::Keys { .. } => core::DocInfo::Keys(Vec::new()),
+            core::DocRead::Data { .. } => core::DocInfo::Data(None),
+            core::DocRead::Children { .. } | core::DocRead::Find { .. } | core::DocRead::Selection => core::DocInfo::Nodes(Vec::new()),
+            core::DocRead::Root | core::DocRead::Own | core::DocRead::Parent { .. } => core::DocInfo::Node(None),
+        }
+    }
+
+    fn host_doc_read(&mut self, reads: &[core::DocRead]) -> Result<Vec<core::DocInfo>, String> {
+        self.reads += 1;
+        self.seen.extend(reads.iter().cloned());
+        Ok(reads.iter().map(|read| self.answer(read)).collect())
+    }
+
+    fn host_doc_edit(&mut self, edit: &core::DocEdit) -> Result<Vec<core::DocMade>, String> {
         self.edits.push(edit.clone());
-        allowed_by_the_motion_schema(edit)?;
-        Ok(edit
-            .ops
-            .iter()
-            .enumerate()
-            .map(|(at, op)| match op {
-                DocOp::NewLayer { .. } => DocMade::Layer(LayerId(40 + at as u64)),
-                DocOp::ApplyEffect { .. } => DocMade::Effect { layer: LayerId(40), path: PropPath::from("effects/slider") },
-                DocOp::Command { .. } => DocMade::Command(json!({"ran": at})),
-                _ => DocMade::Nothing,
-            })
-            .collect())
+        let mut made = Vec::new();
+        for (at, op) in edit.ops.iter().enumerate() {
+            made.push(match op {
+                core::DocOp::Create { kind, .. } => {
+                    let node = if kind == motion::EFFECT { 100 + at as u64 } else { 40 + at as u64 };
+                    self.kinds.insert(node, kind.clone());
+                    core::DocMade::Node(NodeRef(node))
+                }
+                core::DocOp::Duplicate { .. } => core::DocMade::Node(NodeRef(200 + at as u64)),
+                core::DocOp::Command { .. } => core::DocMade::Command(json!({"ran": at})),
+                _ => core::DocMade::Nothing,
+            });
+        }
+        Ok(made)
     }
 }
 
@@ -136,11 +169,22 @@ impl craft_plugin_host::CoreHost for Document {
 }
 
 impl craft_plugin_host::DocHost for Document {
-    fn read(&mut self, _a_reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn kind_of(&self, node: NodeRef) -> Option<String> {
+        match self.kind_of {
+            Some(kind_of) => kind_of(node),
+            None => Some(self.kind(node)),
+        }
+    }
+
+    fn read(&mut self, _a_reads: &[core::DocRead]) -> Result<Vec<core::DocInfo>, String> {
         self.host_doc_read(_a_reads)
     }
 
-    fn edit(&mut self, _a_edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
+    fn edit(&mut self, _a_edit: &core::DocEdit) -> Result<Vec<core::DocMade>, String> {
         self.host_doc_edit(_a_edit)
     }
 }
@@ -244,8 +288,12 @@ impl craft_plugin_host::RasterCallHost for Document {
 }
 
 fn load(permissions: &[&str], plugin: craft_plugin::Plugin) -> (tempfile::TempDir, Plugin) {
+    load_as("test.doc", permissions, plugin)
+}
+
+fn load_as(id: &str, permissions: &[&str], plugin: craft_plugin::Plugin) -> (tempfile::TempDir, Plugin) {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = json!({"id": "test.doc", "name": "Doc", "version": "1.0.0", "api": 3, "entry": {"wasm": "doc.wasm"}, "permissions": permissions});
+    let manifest = json!({"id": id, "name": "Doc", "version": "1.0.0", "api": 3, "entry": {"wasm": "doc.wasm"}, "permissions": permissions});
     let manifest = serde_json::from_value(manifest).unwrap();
     let plugin = Plugin::in_process(manifest, plugin, dir.path().into(), dir.path().join("data"), Limits::default()).unwrap();
     (dir, plugin)
@@ -283,6 +331,13 @@ fn keyframes() -> craft_plugin::Result<()> {
     })?;
     let (null, ran) = null;
     seen(format!("order: {:?} {}", done.layer(null), done.command(ran).cloned().unwrap_or_default()));
+    seen(format!(
+        "effect: {:?}",
+        done.0.get(1).and_then(|made| match made {
+            doc::DocMade::Effect { layer, path } => Some(doc::PropRef { layer: doc::Ref::Id(*layer), path: path.clone() }),
+            _ => None,
+        })
+    ));
     Ok(())
 }
 
@@ -294,37 +349,41 @@ fn an_edit_reaches_the_host_as_one_request_in_step_order() {
     assert_eq!(host.edits.len(), 1);
     let edit = &host.edits[0];
     assert_eq!(edit.label, "Pulse: Keyframes");
-    assert!(matches!(
-        edit.ops.as_slice(),
-        [
-            DocOp::NewLayer { .. },
-            DocOp::ApplyEffect { layer: Ref::Made { made: 0 }, .. },
-            DocOp::SetKeys { prop, replace: true, .. },
-            DocOp::Command { .. },
-        ] if prop.layer == Ref::Made { made: 1 }
-    ));
+    assert!(
+        matches!(
+            edit.ops.as_slice(),
+            [
+                core::DocOp::Create { kind: layer, parent: core::Ref::Node(OPEN_COMP), .. },
+                core::DocOp::Create { kind: effect, parent: core::Ref::Made { made: 0 }, .. },
+                core::DocOp::SetKeys { node: core::Ref::Made { made: 1 }, replace: true, .. },
+                core::DocOp::Command { .. },
+            ] if layer == motion::LAYER && effect == motion::EFFECT
+        ),
+        "{:?}",
+        edit.ops
+    );
     assert_eq!(seen_with("order: "), [r#"order: Some(LayerId(40)) {"ran":3}"#]);
+    assert!(
+        seen_with("effect: ")
+            .iter()
+            .any(|line| line == "effect: Some(PropRef { layer: Id(LayerId(40)), path: PropPath([Id(\"effects\"), Uid(7)]) })")
+    );
 }
 
 fn send(edit: Value) -> craft_plugin::Result<()> {
-    let edit: DocEdit = serde_json::from_value(edit)?;
+    let edit: core::DocEdit = serde_json::from_value(edit)?;
     craft_plugin::host::call::<Value>(&HostCall::Doc(DocHostCall::Edit { edit }), &[]).map(drop)
 }
 
 #[test]
 fn a_made_reference_to_a_later_or_wrong_kind_step_is_refused_before_the_host() {
-    let later = || {
-        send(
-            json!({"label": "L", "ops": [{"rename": {"layer": {"made": 1}, "name": "A"}}, {"new_layer": {"comp": null, "kind": "null", "name": "N"}}]}),
-        )
-    };
-    let wrong = || send(json!({"label": "W", "ops": [{"command": {"id": "x", "params": null}}, {"remove": {"layer": {"made": 0}}}]}));
-    let effect = || {
-        send(json!({"label": "E", "ops": [
-            {"new_layer": {"comp": null, "kind": "null", "name": "N"}},
-            {"apply_effect": {"layer": {"made": 0}, "effect": "fx"}},
-            {"apply_effect": {"layer": {"made": 1}, "effect": "fx"}}
-        ]}))
+    let layer = || json!({"create": {"kind": "layer", "parent": OPEN_COMP.0, "index": null, "props": []}});
+    let later =
+        move || send(json!({"label": "L", "ops": [{"set": {"node": {"made": 1}, "prop": [{"name": "name"}], "value": {"text": "A"}}}, layer()]}));
+    let wrong = || send(json!({"label": "W", "ops": [{"command": {"id": "x", "params": null}}, {"delete": {"node": {"made": 0}}}]}));
+    let effect = move || {
+        let fx = |parent: u32| json!({"create": {"kind": "effect", "parent": {"made": parent}, "index": null, "props": []}});
+        send(json!({"label": "E", "ops": [layer(), fx(0), fx(1)]}))
     };
     let unnamed = || send(json!({"label": " ", "ops": []}));
     let plugin = craft_plugin::Plugin::new()
@@ -415,6 +474,30 @@ fn an_edit_needs_document_write_and_a_nested_command_adds_its_own_access() {
     assert_eq!(nested[2], "nested: Ok(())");
     assert_eq!(host.edits.len(), 2);
     assert_eq!(host.reads, 0);
+}
+
+fn set_volume() -> craft_plugin::Result<()> {
+    let mut edit = core::DocEdit::new("Louder");
+    edit.step(core::DocOp::Set { node: NodeRef(5).into(), prop: "volume".into(), value: core::DocValue::Number(2.0) });
+    core::edit(edit).map(drop)
+}
+
+fn set_name() -> craft_plugin::Result<()> {
+    let mut edit = core::DocEdit::new("Name");
+    edit.step(core::DocOp::Set { node: NodeRef(5).into(), prop: "name".into(), value: core::DocValue::Text("Lead".into()) });
+    edit.step(core::DocOp::SetData { node: None, key: "seen".into(), value: Some(vec![1]) });
+    core::edit(edit).map(drop)
+}
+
+#[test]
+fn a_doc_edit_from_a_plugin_is_checked_before_the_app_sees_it() {
+    let (_dir, plugin) = load(&["document.write"], craft_plugin::Plugin::new().command("volume", "V", set_volume).command("name", "N", set_name));
+    let mut host = Document::default();
+    let refused = run(&plugin, "volume", &mut host).unwrap_err();
+    assert!(refused.contains("step 0: a `layer` has no property `volume`"), "{refused}");
+    assert!(host.edits.is_empty(), "the app never saw the edit the check refused");
+    run(&plugin, "name", &mut host).unwrap();
+    assert!(matches!(&host.edits[0].ops[1], core::DocOp::SetData { key, .. } if key == "test.doc/seen"), "{:?}", host.edits[0].ops);
 }
 
 fn any_effect() -> &'static craft_plugin::EffectSpec {

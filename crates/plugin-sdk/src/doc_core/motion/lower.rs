@@ -212,6 +212,16 @@ pub fn lower(edit: &doc::DocEdit, nodes: &impl Nodes) -> Result<Lowered, String>
     Ok(lowering.lowered)
 }
 
+/// The node and path a motion property names: an effect's own node when the path goes through its number.
+pub fn prop_node(prop: &PropRef, nodes: &impl Nodes) -> Result<(NodeRef, PropPath), String> {
+    let lowered = Lowered { edit: DocEdit::default(), from: Vec::new(), makes: Vec::new() };
+    let lowering = Lowering { nodes, lowered, expressions: Vec::new(), masks: Vec::new() };
+    match lowering.target(prop)? {
+        (Ref::Node(node), path) => Ok((node, path)),
+        (Ref::Made { .. }, _) => Err("a property of a step of this edit is not in the document yet".into()),
+    }
+}
+
 impl Lowered {
     /// What each step of the motion edit made, from what the app made in each lowered step. `layer` and `effect`
     /// name a node the app made in the family's own ids.

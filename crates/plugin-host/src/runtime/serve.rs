@@ -473,8 +473,10 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             cx.host.core().set_data(&cx.plugin.id, place, &key, (!remove).then(|| bulk.to_vec()))?;
             plain(Value::Null)
         }
-        HostCall::Doc(DocHostCall::Read { reads }) => super::doc::read(cx.host.doc()?, &reads).map(|answers| (json!(answers), Bulk::None)),
-        HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host.doc()?, &edit).map(|made| (json!(made), Bulk::None)),
+        HostCall::Doc(DocHostCall::Read { reads }) => {
+            super::doc::read(cx.host.doc()?, &cx.plugin.id, &reads).map(|answers| (json!(answers), Bulk::None))
+        }
+        HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host.doc()?, &cx.plugin.id, &edit).map(|made| (json!(made), Bulk::None)),
     }
 }
 

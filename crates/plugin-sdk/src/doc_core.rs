@@ -265,12 +265,18 @@ pub struct Filter {
 #[serde(rename_all = "snake_case")]
 pub enum DocRead {
     Root,
+    /// The container the user is working in, such as the open comp or sequence.
+    Active,
+    /// The effect instance whose call asks; `None` outside an effect call.
+    Own,
     Children {
         node: NodeRef,
     },
     Parent {
         node: NodeRef,
     },
+    /// The values of `props`; with no props, every property of the node as one [`DocValue::Struct`] whose groups
+    /// are nested structs.
     Get {
         node: NodeRef,
         props: Vec<PropPath>,
@@ -315,9 +321,9 @@ impl DocRead {
     /// Whether `info` is the kind of answer this read asks for.
     pub fn answered_by(&self, info: &DocInfo) -> bool {
         match (self, info) {
-            (DocRead::Root | DocRead::Parent { .. }, DocInfo::Node(_)) => true,
+            (DocRead::Root | DocRead::Active | DocRead::Own | DocRead::Parent { .. }, DocInfo::Node(_)) => true,
             (DocRead::Children { .. } | DocRead::Find { .. } | DocRead::Selection, DocInfo::Nodes(_)) => true,
-            (DocRead::Get { props, .. }, DocInfo::Values(values)) => props.len() == values.len(),
+            (DocRead::Get { props, .. }, DocInfo::Values(values)) => props.len().max(1) == values.len(),
             (DocRead::Keys { .. }, DocInfo::Keys(_)) | (DocRead::Data { .. }, DocInfo::Data(_)) => true,
             _ => false,
         }
@@ -338,6 +344,16 @@ pub enum DocOp {
     Select { nodes: Vec<Ref> },
     SetData { node: Option<Ref>, key: String, value: Option<Vec<u8>> },
     Command { id: String, params: serde_json::Value },
+}
+
+/// Asks the app several questions about the open document at once; the answers come in the same order.
+pub fn read(reads: Vec<DocRead>) -> crate::Result<Vec<DocInfo>> {
+    crate::host::call(&crate::wire::HostCall::Doc(crate::wire::DocHostCall::Read { reads }), &[]).map(|(answers, _)| answers)
+}
+
+/// Sends `edit` whole: the app applies it as one undo step, or not at all, and says what each step made.
+pub fn edit(edit: DocEdit) -> crate::Result<Vec<DocMade>> {
+    crate::host::call(&crate::wire::HostCall::Doc(crate::wire::DocHostCall::Edit { edit }), &[]).map(|(made, _)| made)
 }
 
 /// What one step made, in step order.

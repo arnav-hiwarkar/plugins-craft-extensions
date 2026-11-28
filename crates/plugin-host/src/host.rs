@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use craft_plugin::doc::{DocEdit, DocInfo, DocMade, DocRead};
+use craft_plugin::doc_core::{DocEdit, DocInfo, DocMade, DocRead, NodeRef, Schema};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -100,8 +100,12 @@ pub trait CoreHost {
     fn revision(&self) -> u64;
 }
 
-/// The document profile.
+/// The document profile, over the document protocol. The kit checks every read and edit against [`DocHost::schema`]
+/// before the app sees it.
 pub trait DocHost {
+    fn schema(&self) -> &Schema;
+    /// The kind of a node of the open document, or `None` when it is not in it.
+    fn kind_of(&self, node: NodeRef) -> Option<String>;
     /// Answers each read in order. The kit has checked the plugin may read the document.
     fn read(&mut self, reads: &[DocRead]) -> Result<Vec<DocInfo>, String>;
     /// Applies every step as one undo step named `edit.label`, or none of them, and says what each step made.

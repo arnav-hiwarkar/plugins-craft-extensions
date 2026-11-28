@@ -207,7 +207,7 @@ pub fn check_read(schema: &Schema, plugin: &str, read: &DocRead, kind_of: impl F
     let check = Check { schema, plugin, kind_of, made: Vec::new() };
     let timeless = || format!("{} documents have no time", schema.app);
     match read {
-        DocRead::Root | DocRead::Selection => {}
+        DocRead::Root | DocRead::Active | DocRead::Own | DocRead::Selection => {}
         DocRead::Children { node } | DocRead::Parent { node } => {
             check.existing(*node)?;
         }

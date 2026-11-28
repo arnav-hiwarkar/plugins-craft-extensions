@@ -340,6 +340,11 @@ struct TestHost<'a> {
     layer_size: [f64; 2],
     spec: Option<&'a EffectSpec>,
     cancel: Option<&'a Arc<AtomicBool>>,
+    schema: craft_plugin::doc_core::Schema,
+}
+
+fn doc_schema(recorder: &Mutex<Recorder>) -> craft_plugin::doc_core::Schema {
+    recorder.lock().map(|recorder| recorder.doc.schema.clone()).unwrap_or_else(|_| craft_plugin::doc_core::motion::schema("testcraft"))
 }
 
 impl<'a> TestHost<'a> {
@@ -355,6 +360,7 @@ impl<'a> TestHost<'a> {
             layer_size: [0.0; 2],
             spec: None,
             cancel: None,
+            schema: doc_schema(recorder),
         }
     }
 }
@@ -485,14 +491,14 @@ impl TestHost<'_> {
         crate::data::write(keys, elsewhere, key, value.map(Into::into))
     }
 
-    fn host_doc_read(&mut self, reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
+    fn host_doc_read(&mut self, reads: &[craft_plugin::doc_core::DocRead]) -> Result<Vec<craft_plugin::doc_core::DocInfo>, String> {
         self.recorder.lock().map_err(|_| "the test host panicked earlier")?.doc.read(reads)
     }
 
-    fn host_doc_edit(&mut self, edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
+    fn host_doc_edit(&mut self, edit: &craft_plugin::doc_core::DocEdit) -> Result<Vec<craft_plugin::doc_core::DocMade>, String> {
         let mut recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
         let Recorder { doc, commands, answers, .. } = &mut *recorder;
-        doc.edit(edit, |id, params| {
+        doc.apply_edit(edit, |id, params| {
             commands.push((id.to_string(), params.clone()));
             answers.get(id).map_or(Ok(serde_json::Value::Null), |reply| reply(params))
         })
@@ -558,11 +564,19 @@ impl crate::CoreHost for TestHost<'_> {
 }
 
 impl crate::DocHost for TestHost<'_> {
-    fn read(&mut self, _a_reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
+    fn schema(&self) -> &craft_plugin::doc_core::Schema {
+        &self.schema
+    }
+
+    fn kind_of(&self, node: craft_plugin::doc_core::NodeRef) -> Option<String> {
+        self.recorder.lock().ok()?.doc.kind_of(node)
+    }
+
+    fn read(&mut self, _a_reads: &[craft_plugin::doc_core::DocRead]) -> Result<Vec<craft_plugin::doc_core::DocInfo>, String> {
         self.host_doc_read(_a_reads)
     }
 
-    fn edit(&mut self, _a_edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
+    fn edit(&mut self, _a_edit: &craft_plugin::doc_core::DocEdit) -> Result<Vec<craft_plugin::doc_core::DocMade>, String> {
         self.host_doc_edit(_a_edit)
     }
 }
@@ -1120,6 +1134,7 @@ impl Render<'_> {
             layer_size: cx.layer_size,
             spec: self.plugin.spec(&self.effect).ok(),
             cancel: self.cancel.as_ref(),
+            schema: doc_schema(&self.plugin.recorder),
         }
     }
 
