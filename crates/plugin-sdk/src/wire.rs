@@ -81,10 +81,7 @@ pub enum RasterCall {
     Button { effect: String, param: String, instance: u64, layer: u64 },
 }
 
-/// An app object (a composition, layer, key or other node) named for one session only; the app maps it to its own ids.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(transparent)]
-pub struct NodeRef(pub u64);
+pub use crate::doc_core::NodeRef;
 
 /// What a command was run on: the node it was run in, if any, and the nodes selected there.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]

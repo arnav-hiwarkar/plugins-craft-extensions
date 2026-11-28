@@ -1,6 +1,7 @@
 pub mod abi;
 mod curve;
 pub mod doc;
+pub mod doc_core;
 mod effect;
 mod gradient;
 pub mod host;
@@ -42,7 +43,7 @@ pub mod prelude {
         PointerPhase, Press, Rect, Result, Root, Rows, Scene, Space, Taps, Task, TaskState, TaskStatus, TextStyle, Tool, ToolEvent, ToolEventKind,
         Topic, Ui, Value,
     };
-    pub use crate::{Options, log, options, params};
+    pub use crate::{Options, log, options, params, tr};
     pub use serde_json::{self, json};
 }
 

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod caps;
 mod doc;
+mod doc_core;
 mod failures;
 mod forward;
 mod lifecycle;

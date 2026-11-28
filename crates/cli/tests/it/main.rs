@@ -128,6 +128,23 @@ fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
 }
 
 #[test]
+fn check_warns_about_the_placeholder_id_new_writes_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let warned = |id: &str| {
+        fixture(dir.path(), &format!(r#"{{"id":"{id}","name":"Shared","version":"1.0.0","api":3,"entry":{{"wasm":"shared.wasm"}}}}"#));
+        let output = invoke(dir.path(), &["check"]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{error}");
+        error
+    };
+    assert_eq!(
+        warned("com.example.shared"),
+        "warning: plugin id `com.example.shared` is the placeholder `craft-ext new` writes; give it your own before publishing\n"
+    );
+    assert_eq!(warned("com.examples.shared"), "");
+}
+
+#[test]
 fn check_reports_a_broken_manifest() {
     let dir = tempfile::tempdir().unwrap();
     fixture(dir.path(), r#"{"id":"invalid plugin","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);

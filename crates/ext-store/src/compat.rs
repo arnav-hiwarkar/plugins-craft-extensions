@@ -70,10 +70,10 @@ impl App {
         if req.matches(&version) {
             return Ok(());
         }
-        let lower = req.comparators.iter().find(|c| !matches!(c.op, semver::Op::Less | semver::Op::LessEq) && below(&version, c));
-        match lower {
-            Some(c) => Err(Incompatible::Older { app, needs: short(c) }),
-            None => Err(unmet()),
+        let open = req.comparators.iter().all(|c| matches!(c.op, semver::Op::Greater | semver::Op::GreaterEq));
+        match req.comparators.iter().find(|c| below(&version, c)) {
+            Some(c) if open => Err(Incompatible::Older { app, needs: short(c) }),
+            _ => Err(unmet()),
         }
     }
 }
@@ -105,14 +105,23 @@ mod tests {
         assert_eq!(ec.runs_release(1, &ranges(&[("effectcraft", ">=0.9")])), Ok(()));
         let older = ec.runs_release(1, &ranges(&[("effectcraft", ">=0.10")])).unwrap_err();
         assert_eq!(older.to_string(), "Needs EffectCraft 0.10 or later");
-        let caret = ec.runs_release(1, &ranges(&[("effectcraft", "^1.2.3")])).unwrap_err();
-        assert_eq!(caret.to_string(), "Needs EffectCraft 1.2.3 or later");
         let capped = ec.runs_release(1, &ranges(&[("effectcraft", "<0.9")])).unwrap_err();
         assert_eq!(capped.to_string(), "Needs EffectCraft <0.9; this is 0.9.4");
         let other = ec.runs_release(1, &ranges(&[("photocraft", "*")])).unwrap_err();
         assert_eq!(other.to_string(), "Not made for EffectCraft");
         let api = ec.runs_release(API + 1, &BTreeMap::new()).unwrap_err();
         assert_eq!(api.to_string(), format!("Built for a newer plugin API ({}; this app has {API})", API + 1));
+    }
+
+    #[test]
+    fn a_bounded_or_exact_range_is_shown_whole_and_never_as_or_later() {
+        let ec = App::new("effectcraft", "EffectCraft", "0.9.4");
+        for range in [">=0.10, <0.12", "=0.10.0", "^1.2.3", "~0.10", "0.10.*"] {
+            let refused = ec.runs_release(1, &ranges(&[("effectcraft", range)])).unwrap_err();
+            assert_eq!(refused.to_string(), format!("Needs EffectCraft {range}; this is 0.9.4"));
+        }
+        let open = ec.runs_release(1, &ranges(&[("effectcraft", ">=1.2.3")])).unwrap_err();
+        assert_eq!(open.to_string(), "Needs EffectCraft 1.2.3 or later");
     }
 
     #[test]
