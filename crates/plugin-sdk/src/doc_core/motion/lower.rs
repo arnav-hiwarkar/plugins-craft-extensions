@@ -53,6 +53,8 @@ pub fn prop_from_text(text: &str) -> PropPath {
 struct Lowering<'a, N> {
     nodes: &'a N,
     lowered: Lowered,
+    expressions: Vec<(PropRef, Option<Ref>)>,
+    masks: Vec<(doc::Ref<LayerId>, Ref)>,
 }
 
 impl<N: Nodes> Lowering<'_, N> {
@@ -129,20 +131,23 @@ impl<N: Nodes> Lowering<'_, N> {
             }
             doc::DocOp::SetExpression { prop, text: new } => {
                 let (node, path) = self.target(prop)?;
-                let existing = match prop.layer {
-                    doc::Ref::Id(layer) => self.nodes.expression(layer, &prop.path),
-                    doc::Ref::Made { .. } => None,
+                let existing = match (self.expressions.iter().rfind(|(driven, _)| driven == prop), prop.layer) {
+                    (Some((_, in_this_edit)), _) => *in_this_edit,
+                    (None, doc::Ref::Id(layer)) => self.nodes.expression(layer, &prop.path).map(Ref::Node),
+                    (None, doc::Ref::Made { .. }) => None,
                 };
                 match (existing, new) {
                     (Some(expression), Some(new)) => {
-                        self.push(at, DocOp::Set { node: expression.into(), prop: "text".into(), value: text(new) });
+                        self.push(at, DocOp::Set { node: expression, prop: "text".into(), value: text(new) });
                     }
                     (Some(expression), None) => {
-                        self.push(at, DocOp::Delete { node: expression.into() });
+                        self.push(at, DocOp::Delete { node: expression });
+                        self.expressions.push((prop.clone(), None));
                     }
                     (None, Some(new)) => {
                         let driven = text(&prop_text(&path)?);
-                        self.push(at, create(EXPRESSION, node, vec![("prop", driven), ("text", text(new))]));
+                        let made = self.push(at, create(EXPRESSION, node, vec![("prop", driven), ("text", text(new))]));
+                        self.expressions.push((prop.clone(), Some(Ref::Made { made })));
                     }
                     (None, None) => {}
                 }
@@ -153,17 +158,23 @@ impl<N: Nodes> Lowering<'_, N> {
                 self.push(at, add_marker(owner, marker));
             }
             doc::DocOp::SetMask { layer, index: None, mask } => {
-                let layer = self.layer(layer)?;
-                self.push(at, add_mask(layer, mask));
+                let made = self.push(at, add_mask(self.layer(layer)?, mask));
+                self.masks.push((*layer, Ref::Made { made }));
             }
             doc::DocOp::SetMask { layer, index: Some(index), mask } => {
-                let existing = match *layer {
-                    doc::Ref::Id(layer) => self.existing(layer).map(|_| self.nodes.mask(layer, *index))?,
-                    doc::Ref::Made { .. } => self.layer(layer).map(|_| None)?,
+                self.layer(layer)?;
+                let before = |place: u32| match *layer {
+                    doc::Ref::Id(layer) => self.nodes.mask(layer, place),
+                    doc::Ref::Made { .. } => None,
                 };
-                let node = existing.ok_or_else(|| format!("no mask {index}"))?;
+                let in_this_edit = || {
+                    let had = (0..*index).take_while(|place| before(*place).is_some()).count();
+                    let added = self.masks.iter().filter(|(owner, _)| owner == layer).map(|(_, mask)| *mask);
+                    usize::try_from(*index).ok().and_then(|index| index.checked_sub(had)).and_then(|place| added.clone().nth(place))
+                };
+                let node = before(*index).map(Ref::Node).or_else(in_this_edit).ok_or_else(|| format!("no mask {index}"))?;
                 for (name, value) in mask_props(mask) {
-                    self.push(at, DocOp::Set { node: node.into(), prop: name.into(), value });
+                    self.push(at, DocOp::Set { node, prop: name.into(), value });
                 }
             }
             doc::DocOp::Rename { layer, name } => {
@@ -192,7 +203,8 @@ impl<N: Nodes> Lowering<'_, N> {
 /// follow the steps they lowered to.
 pub fn lower(edit: &doc::DocEdit, nodes: &impl Nodes) -> Result<Lowered, String> {
     edit.check()?;
-    let mut lowering = Lowering { nodes, lowered: Lowered { edit: DocEdit::new(&edit.label), from: Vec::new(), makes: Vec::new() } };
+    let lowered = Lowered { edit: DocEdit::new(&edit.label), from: Vec::new(), makes: Vec::new() };
+    let mut lowering = Lowering { nodes, lowered, expressions: Vec::new(), masks: Vec::new() };
     for (at, op) in edit.ops.iter().enumerate() {
         let made = lowering.op(u32::try_from(at).unwrap_or(u32::MAX), op).map_err(|why| format!("step {at}: {why}"))?;
         lowering.lowered.makes.push(made);

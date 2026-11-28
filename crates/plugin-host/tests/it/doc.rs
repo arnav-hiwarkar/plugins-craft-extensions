@@ -1,10 +1,48 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use craft_plugin::doc::{self, DocEdit, DocInfo, DocMade, DocOp, DocRead, Interp, Key, LayerId, LayerKind, PropPath, Ref};
+use craft_plugin::doc::{self, CompId, DocEdit, DocInfo, DocMade, DocOp, DocRead, Interp, Key, LayerId, LayerKind, PropPath, Ref};
+use craft_plugin::doc_core::motion;
+use craft_plugin::doc_core::{NodeRef, PropSpec, PropType, Unit};
 use craft_plugin::{Call, Cx, Effect, EffectSpec, Frame, HostCall, Layout, Permission, RenderCx};
 use craft_plugin_host::{Access, Host, Limits, Plugin};
 use serde_json::{Value, json};
+
+const OPEN_COMP: NodeRef = NodeRef(1 << 40);
+
+struct Open;
+
+impl motion::Nodes for Open {
+    fn comp(&self, comp: Option<CompId>) -> Option<NodeRef> {
+        comp.is_none_or(|comp| comp == CompId(1)).then_some(OPEN_COMP)
+    }
+
+    fn layer(&self, layer: LayerId) -> Option<NodeRef> {
+        Some(NodeRef(layer.0))
+    }
+
+    fn effect(&self, _layer: LayerId, _uid: u64) -> Option<NodeRef> {
+        None
+    }
+
+    fn mask(&self, _layer: LayerId, _index: u32) -> Option<NodeRef> {
+        None
+    }
+
+    fn expression(&self, _layer: LayerId, _path: &PropPath) -> Option<NodeRef> {
+        None
+    }
+}
+
+fn allowed_by_the_motion_schema(edit: &DocEdit) -> Result<(), String> {
+    let mut schema = motion::schema("testcraft");
+    for kind in schema.kinds.iter_mut().filter(|kind| kind.name == motion::EFFECT) {
+        kind.props.push(PropSpec::new("slider", PropType::Number { unit: Unit::Plain }).animatable());
+    }
+    let kind_of = |node: NodeRef| Some(if node == OPEN_COMP { motion::COMP } else { motion::LAYER }.to_string());
+    let lowered = motion::lower(edit, &Open)?;
+    craft_plugin_host::doc_check::check_edit(&schema, "test.doc", &lowered.edit, kind_of).map(drop)
+}
 
 #[derive(Default)]
 struct Document {
@@ -25,6 +63,7 @@ impl Host for Document {
 
     fn doc_edit(&mut self, edit: &DocEdit) -> Result<Vec<DocMade>, String> {
         self.edits.push(edit.clone());
+        allowed_by_the_motion_schema(edit)?;
         Ok(edit
             .ops
             .iter()
