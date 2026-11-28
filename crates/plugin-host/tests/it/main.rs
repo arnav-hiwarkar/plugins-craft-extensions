@@ -21,6 +21,7 @@ mod failures;
 mod forward;
 mod invoke;
 mod lifecycle;
+mod motion_reads;
 mod package;
 mod panel_test;
 mod render_cx;

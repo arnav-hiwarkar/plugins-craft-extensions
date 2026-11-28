@@ -298,14 +298,16 @@ impl FakeDoc {
 
     fn props_struct(layer: &FakeLayer, under: &PropPath) -> BTreeMap<String, core::DocValue> {
         let mut all = BTreeMap::new();
-        for (path, prop) in layer.props.iter().filter(|(path, _)| path.0.len() == under.0.len() + 1 && path.0.starts_with(&under.0)) {
-            let Some(last) = path.0.last() else { continue };
-            let value = match &prop.group {
-                Some(_) => Some(core::DocValue::Struct(Self::props_struct(layer, path))),
-                None => prop.value.as_ref().map(motion::value),
+        for (path, prop) in layer.props.iter().filter(|(path, _)| path.0.len() > under.0.len() && path.0.starts_with(&under.0)) {
+            let Some(next) = path.0.get(under.0.len()) else { continue };
+            let here = PropPath(path.0.get(..=under.0.len()).unwrap_or_default().to_vec());
+            let value = if path.0.len() > here.0.len() || prop.group.is_some() {
+                Some(core::DocValue::Struct(Self::props_struct(layer, &here)))
+            } else {
+                prop.value.as_ref().map(motion::value)
             };
             if let Some(value) = value {
-                all.insert(key_of(last), value);
+                all.entry(key_of(next)).or_insert(value);
             }
         }
         all
