@@ -37,7 +37,7 @@ fn a_missing_plugin_reference_keeps_its_params_and_name_through_save_and_load() 
     let without_plugin = |_: &str| None;
     assert_eq!(opened.plugins.missing(without_plugin), [Missing { saved: glow("1.2.0", "aa11"), installed: None }]);
     assert_eq!(opened.plugins.name("acme.glow"), "Glow");
-    assert_eq!(in_use(&opened, &[]), [bloom.clone()]);
+    assert_eq!(in_use(&opened, &[]), [bloom]);
 
     let again = Document { plugins: opened.plugins.record(in_use(&opened, &[]), without_plugin), effects: opened.effects };
     assert_eq!(again, first, "a save without the plugin keeps its name, version, digest, references and values");
