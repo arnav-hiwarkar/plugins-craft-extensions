@@ -170,6 +170,35 @@ impl Host for Forms {
     }
 }
 
+#[test]
+fn a_form_shows_its_labels_from_the_plugins_string_table() {
+    craft_plugin_host::set_locale("de");
+    let mut manifest = manifest("test.localform");
+    manifest["strings"] = json!({"de": "strings/de.json"});
+    let ask = || {
+        let form = craft_plugin::Form::new("@title").field(Param::popup("mode", "@mode", &["@soft", "Hard"], 0)).field(Param::slider(
+            "size",
+            "@size",
+            1.0,
+            0.0..=2.0,
+        ));
+        craft_plugin::host::form(form).map(drop)
+    };
+    let table = r#"{"title": "Einstellungen", "mode": "Modus", "soft": "Weich"}"#;
+    let (_dir, loaded) = load(manifest, craft_plugin::Plugin::new().command("ask", "Ask", ask), &[("strings/de.json", table)]);
+    let mut asked = Forms::default();
+    loaded.unwrap().call::<()>(&craft_plugin::Call::Command { command: "ask".into() }, None, &mut asked).unwrap();
+    let form = &asked.shown[0];
+    assert_eq!(form.title, "Einstellungen");
+    assert_eq!(
+        [form.fields[0].name.as_str(), form.fields[1].name.as_str()],
+        ["Modus", "@size"],
+        "a key no table has stays as written, as kit forms do"
+    );
+    assert!(matches!(&form.fields[0].kind, craft_plugin::ParamKind::Popup { options, .. } if options == &["Weich", "Hard"]));
+    assert_eq!([form.fields[0].id.as_str(), form.fields[1].id.as_str()], ["mode", "size"], "ids stay as the plugin wrote them");
+}
+
 const MARKED_EN: &str =
     r#"{"go": "Go", "count": "{0} items for {1}", "mark": "Centre", "settings": "Settings", "mode": "Mode", "fast": "Fast", "late": "Too late"}"#;
 const MARKED_DE: &str =

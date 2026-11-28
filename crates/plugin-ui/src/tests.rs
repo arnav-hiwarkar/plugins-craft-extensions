@@ -661,3 +661,13 @@ fn a_short_list_that_may_fill_the_panel_claims_only_its_rows_so_the_button_after
     let (list, after) = (harness.get_by_label("List").rect(), harness.get_by_label("After").rect());
     assert!(list.max.y <= after.min.y, "the list area {list:?} reaches over the button {after:?}");
 }
+
+#[test]
+fn a_tree_painted_headless_exposes_its_widgets_and_sends_a_users_click() {
+    let tree = vec![Widget::Label { text: "Ready".into(), style: TextStyle::Body }, Widget::Button { id: 9, text: "Go".into(), enabled: true }];
+    let mut harness = crate::testing::painted(&tree, [200.0, 120.0]);
+    assert!(harness.query_by_label("Ready").is_some());
+    harness.get_by_label("Go").click();
+    harness.run();
+    assert_eq!(harness.state(), &[UiEvent { id: 9, kind: UiEventKind::Click }]);
+}

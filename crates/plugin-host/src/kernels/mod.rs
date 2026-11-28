@@ -108,27 +108,29 @@ pub(crate) fn stamp(mut p: Pixel, dab: &Dab, x: usize, y: usize) -> Pixel {
     p
 }
 
-pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u32; 2], out: &mut [Pixel], stop: &(dyn Fn() -> bool + Sync)) -> bool {
+pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u32; 2], out: &mut [Pixel], stop: Stop) -> bool {
     let top = aux.unwrap_or(Image { size, pixels: &[] });
     let width = size[0] as usize;
     match kernel {
         HostKernel::Blur { shape, radius } => {
             let [x, y] = radius.map(|r| blur_taps(*shape, r));
-            convolve_separable(src, &x, &y, width, out);
+            convolve_separable(src, &x, &y, width, out, stop);
         }
-        HostKernel::Convolve { taps: Taps::Separable { x, y } } => convolve_separable(src, x, y, width, out),
-        HostKernel::Convolve { taps: Taps::Full { width: side, weights } } => convolve_full(src, *side as usize, weights, width, out),
-        HostKernel::Resample { filter, scale } => resample(src, *filter, resample_scale(*scale, src.size, size), size, out),
-        HostKernel::Warp { amount } => each_pixel(src, out, width, |x, y, _| {
+        HostKernel::Convolve { taps: Taps::Separable { x, y } } => convolve_separable(src, x, y, width, out, stop),
+        HostKernel::Convolve { taps: Taps::Full { width: side, weights } } => convolve_full(src, *side as usize, weights, width, out, stop),
+        HostKernel::Resample { filter, scale } => resample(src, *filter, resample_scale(*scale, src.size, size), size, out, stop),
+        HostKernel::Warp { amount } => each_pixel(src, out, width, stop, |x, y, _| {
             let d = top.at(x as isize, y as isize);
             bilinear(src, x as f32 + amount[0] * d[0], y as f32 + amount[1] * d[1])
         }),
-        HostKernel::Dilate { radius } => morphology(src, *radius, f32::max, width, out),
-        HostKernel::Erode { radius } => morphology(src, *radius, f32::min, width, out),
+        HostKernel::Dilate { radius } => morphology(src, *radius, f32::max, width, out, stop),
+        HostKernel::Erode { radius } => morphology(src, *radius, f32::min, width, out, stop),
         HostKernel::DirectionalBlur { angle, length } => {
             let (samples, step) = directional_steps(*angle, *length);
             let middle = (samples - 1) as f32 * 0.5;
-            each_pixel(src, out, width, |x, y, _| {
+            each_pixel(src, out, width, stop, |x, y, _| {
                 let mut sum = CLEAR;
                 for s in 0..samples {
                     let t = s as f32 - middle;
@@ -140,7 +142,7 @@ pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u3
         HostKernel::Bilateral { radius, tolerance } => {
             let (space, range) = (bilateral_space(*radius), 1.0 / (2.0 * tolerance * tolerance));
             let (reach, height) = (*radius as usize, src.size[1] as usize);
-            each_pixel(src, out, width, |x, y, centre| {
+            each_pixel(src, out, width, stop, |x, y, centre| {
                 let (mut sum, mut total) = (CLEAR, 0.0);
                 for (from, wy) in (y as isize - reach as isize..).zip(&space).filter(|(from, _)| (0..height as isize).contains(from)) {
                     let row = src.row(from as usize);
@@ -159,6 +161,7 @@ pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u3
             each_row(
                 out,
                 width,
+                stop,
                 || (),
                 |_, y, row| {
                     let tile_row = (y / DAB_TILE as usize) * tiles_x;
@@ -185,29 +188,41 @@ pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u3
             each_row(
                 out,
                 width,
+                stop,
                 || (),
                 |_, y, row| pointwise::row(kernel, src.row(y), top.pixels.get(y * width..(y + 1) * width).unwrap_or(&clear), y, row),
             );
         }
     }
-    true
+    !stop()
 }
 
 fn rows_per_task(width: usize) -> usize {
     (MIN_TASK_PIXELS / width.max(1)).max(1)
 }
 
-fn each_row<S>(out: &mut [Pixel], width: usize, init: impl Fn() -> S + Sync + Send, f: impl Fn(&mut S, usize, &mut [Pixel]) + Sync + Send) {
+fn each_row<S>(
+    out: &mut [Pixel],
+    width: usize,
+    stop: Stop,
+    init: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, usize, &mut [Pixel]) + Sync + Send,
+) {
     if width == 0 {
         return;
     }
-    out.par_chunks_mut(width).enumerate().with_min_len(rows_per_task(width)).for_each_init(init, |state, (y, row)| f(state, y, row));
+    out.par_chunks_mut(width).enumerate().with_min_len(rows_per_task(width)).for_each_init(init, |state, (y, row)| {
+        if !stop() {
+            f(state, y, row);
+        }
+    });
 }
 
-fn each_pixel(src: Image, out: &mut [Pixel], width: usize, f: impl Fn(usize, usize, Pixel) -> Pixel + Sync + Send) {
+fn each_pixel(src: Image, out: &mut [Pixel], width: usize, stop: Stop, f: impl Fn(usize, usize, Pixel) -> Pixel + Sync + Send) {
     each_row(
         out,
         width,
+        stop,
         || (),
         |_, y, row| {
             let held = src.row(y);
@@ -236,14 +251,15 @@ fn convolve_row(row: &[Pixel], taps: &[f32], padded: &mut Vec<Pixel>, out: &mut 
     }
 }
 
-fn convolve_separable(src: Image, x: &[f32], y: &[f32], width: usize, out: &mut [Pixel]) {
+fn convolve_separable(src: Image, x: &[f32], y: &[f32], width: usize, out: &mut [Pixel], stop: Stop) {
     let mut across = vec![CLEAR; out.len()];
-    each_row(&mut across, width, Vec::new, |padded, row_y, row| convolve_row(src.row(row_y), x, padded, row));
+    each_row(&mut across, width, stop, Vec::new, |padded, row_y, row| convolve_row(src.row(row_y), x, padded, row));
     let height = out.len() / width.max(1);
     let reach = y.len() / 2;
     each_row(
         out,
         width,
+        stop,
         || (),
         |_, row_y, row| {
             row.fill(CLEAR);
@@ -255,11 +271,11 @@ fn convolve_separable(src: Image, x: &[f32], y: &[f32], width: usize, out: &mut 
     );
 }
 
-fn convolve_full(src: Image, side: usize, weights: &[f32], width: usize, out: &mut [Pixel]) {
+fn convolve_full(src: Image, side: usize, weights: &[f32], width: usize, out: &mut [Pixel], stop: Stop) {
     let rows = weights.len() / side.max(1);
     let (reach_x, reach_y) = (side / 2, rows / 2);
     let height = src.size[1] as usize;
-    each_row(out, width, Vec::new, |padded: &mut Vec<Pixel>, row_y, row| {
+    each_row(out, width, stop, Vec::new, |padded: &mut Vec<Pixel>, row_y, row| {
         row.fill(CLEAR);
         for (ky, line) in weights.chunks_exact(side).enumerate() {
             let Some(from) = (row_y + ky).checked_sub(reach_y).filter(|from| *from < height) else { continue };
@@ -274,7 +290,7 @@ fn convolve_full(src: Image, side: usize, weights: &[f32], width: usize, out: &m
     });
 }
 
-fn morphology(src: Image, radius: [u32; 2], pick: fn(f32, f32) -> f32, width: usize, out: &mut [Pixel]) {
+fn morphology(src: Image, radius: [u32; 2], pick: fn(f32, f32) -> f32, width: usize, out: &mut [Pixel], stop: Stop) {
     let [reach_x, reach_y] = radius.map(|r| r as usize);
     let height = out.len() / width.max(1);
     let fold = |into: &mut Pixel, p: &Pixel| *into = [0, 1, 2, 3].map(|c| pick(into[c], p[c]));
@@ -282,6 +298,7 @@ fn morphology(src: Image, radius: [u32; 2], pick: fn(f32, f32) -> f32, width: us
     each_row(
         &mut across,
         width,
+        stop,
         || (),
         |_, y, row| {
             let held = src.row(y);
@@ -295,6 +312,7 @@ fn morphology(src: Image, radius: [u32; 2], pick: fn(f32, f32) -> f32, width: us
     each_row(
         out,
         width,
+        stop,
         || (),
         |_, y, row| {
             let (first, end) = (y.saturating_sub(reach_y), (y + reach_y + 1).min(height));
@@ -347,7 +365,7 @@ fn axis_taps(filter: Filter, scale: f32, out_len: usize, src_len: usize) -> Vec<
         .collect()
 }
 
-fn resample(src: Image, filter: Filter, scale: [f32; 2], size: [u32; 2], out: &mut [Pixel]) {
+fn resample(src: Image, filter: Filter, scale: [f32; 2], size: [u32; 2], out: &mut [Pixel], stop: Stop) {
     let [width, height] = size.map(|side| side as usize);
     let [src_width, src_height] = src.size.map(|side| side as usize);
     let (across_taps, down_taps) = (axis_taps(filter, scale[0], width, src_width), axis_taps(filter, scale[1], height, src_height));
@@ -355,6 +373,7 @@ fn resample(src: Image, filter: Filter, scale: [f32; 2], size: [u32; 2], out: &m
     each_row(
         &mut across,
         width,
+        stop,
         || (),
         |_, y, row| {
             let held = src.row(y);
@@ -368,6 +387,7 @@ fn resample(src: Image, filter: Filter, scale: [f32; 2], size: [u32; 2], out: &m
     each_row(
         out,
         width,
+        stop,
         || (),
         |_, y, row| {
             row.fill(CLEAR);

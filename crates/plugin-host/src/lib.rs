@@ -2,6 +2,7 @@ mod app;
 #[cfg(not(target_family = "wasm"))]
 mod cache;
 pub mod data;
+pub mod forward;
 mod host;
 mod images;
 mod journal;

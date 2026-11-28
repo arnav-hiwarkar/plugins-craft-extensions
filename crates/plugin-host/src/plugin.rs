@@ -137,6 +137,12 @@ pub fn validate(manifest: &Manifest, contributions: &Contributions) -> Result<()
     if manifest.id.starts_with("ec.") {
         return Err("plugin ids starting with `ec.` are reserved for built-in effects".into());
     }
+    if let Some(built) = contributions.api.filter(|built| *built > manifest.effective_api()) {
+        return Err(format!(
+            "plugin.json asks for api {}, but the plugin was built with the api {built} SDK; set \"api\": {built}",
+            manifest.effective_api()
+        ));
+    }
     match contributions.effects.iter().find(|e| !plain_id(&e.id)) {
         Some(effect) => Err(format!("effect id `{}` may only use lower case letters, digits, `-` and `_`", effect.id)),
         None => Ok(()),
@@ -274,6 +280,7 @@ impl Plugin {
                 contributions
             }
         };
+        plugin.contributions.check_settings(plugin.manifest.settings.as_deref()).map_err(PluginError::Load)?;
         plugin.engine.know_tasks(plugin.contributions.tasks.iter().map(|task| task.id.clone()).collect());
         let (words, unread) = crate::locale::localise(&plugin.manifest, dir, &mut plugin.contributions);
         plugin.engine.keep_words(words);
@@ -341,6 +348,10 @@ impl Plugin {
         &self.contributions
     }
 
+    pub fn words(&self) -> Option<&craft_plugin::Words> {
+        self.engine.words()
+    }
+
     /// Asks the plugin before a save or export to `path`. A plugin that did not declare `kind` is not called.
     pub fn hook(&self, host: &mut dyn Host, kind: HookKind, path: &str) -> Result<HookReply, PluginError> {
         if !self.contributions.hooks.contains(&kind) {
@@ -380,9 +391,9 @@ impl Plugin {
         self.engine.commit(memo.0);
     }
 
-    /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. The frame in `pixels` is then
-    /// unspecified (bands may be half written, the buffer may be cropped); the caller must discard it, never show or
-    /// cache it. The plugin cache and the journal's errors are untouched by a cancelled call.
+    /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. On that or any other error
+    /// `pixels` is exactly as it was and no cache write of the call is kept; the journal's errors are untouched by a
+    /// cancelled call.
     pub fn render<H: Host>(
         &self,
         effect: &str,
@@ -432,8 +443,9 @@ impl Plugin {
                 };
                 Call::Render { effect: effect.into(), cx: cx.clone(), frame }
             };
-            let shown = &mut pixels[top * width..bottom * width];
-            let drawn = shown
+            let (mut output, _) = frames::take((bottom - top) * width);
+            output.copy_from_slice(&pixels[top * width..bottom * width]);
+            let drawn = output
                 .par_chunks_mut(even_rows * width)
                 .enumerate()
                 .map(|(band, rows)| {
@@ -443,10 +455,16 @@ impl Plugin {
                     let first = (top + band * even_rows) as i32;
                     Ok(drawn_in(reply, Rect { top: first, bottom: first + (rows.len() / width) as i32, ..area }))
                 })
-                .collect::<Result<Vec<Rect>, PluginError>>()?;
-            self.commit(memo, &make_host())?;
-            pixels.truncate(bottom * width);
-            pixels.drain(..top * width);
+                .collect::<Result<Vec<Rect>, PluginError>>()
+                .and_then(|drawn| self.commit(memo, &make_host()).map(|()| drawn));
+            let drawn = match drawn {
+                Ok(drawn) => drawn,
+                Err(error) => {
+                    frames::give_used(output);
+                    return Err(error);
+                }
+            };
+            frames::give_used(std::mem::replace(pixels, output));
             let unknown = 0..pixels.len();
             return Ok(cropped(pixels, area, &drawn, unknown));
         }
@@ -514,8 +532,13 @@ impl Plugin {
             host.finish(written);
             Ok(drawn)
         });
-        let drawn = drawn.collect::<Result<Vec<Rect>, PluginError>>()?;
-        self.commit(memo, &make_host())?;
+        let drawn = match drawn.collect::<Result<Vec<Rect>, PluginError>>().and_then(|drawn| self.commit(memo, &make_host()).map(|()| drawn)) {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                frames::give_used(output);
+                return Err(error);
+            }
+        };
         let left_dirty = if !starts_blank || wide.load(std::sync::atomic::Ordering::Relaxed) {
             0..output.len()
         } else {
@@ -556,9 +579,9 @@ impl Plugin {
         self.engine.pump(host)
     }
 
-    /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. The frame in `pixels` is then
-    /// unspecified (bands may be half written, the buffer may be cropped); the caller must discard it, never show or
-    /// cache it. The plugin cache and the journal's errors are untouched by a cancelled call.
+    /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. On that or any other error
+    /// `pixels` is exactly as it was and no cache write of the call is kept; the journal's errors are untouched by a
+    /// cancelled call.
     pub fn run_passes<H: Host>(
         &self,
         effect: &str,
@@ -639,8 +662,10 @@ impl Plugin {
             let ran = match &step {
                 Step::Fused(fused) => {
                     let inputs: Vec<Image> = fused.inputs.iter().map(|image| read(*image)).collect();
-                    kernels::run_fused(fused, &inputs, sizes[target][0] as usize, &mut out);
-                    Ok(())
+                    match kernels::run_fused(fused, &inputs, sizes[target][0] as usize, &mut out, &stop) {
+                        true => Ok(()),
+                        false => Err(PluginError::Cancelled),
+                    }
                 }
                 Step::Single(index) => {
                     let pass = &plan.passes[*index];
@@ -968,6 +993,18 @@ mod tests {
         assert_eq!(copied_band_rows(frame, 256, 64, 100, 4, 1_064_960), 64, "four bands stage 1,064,960 bytes");
         assert_eq!(copied_band_rows(frame, 256, 64, 100, 4, 800_000), 128, "two bands stage 729,088 bytes");
         assert_eq!(copied_band_rows(frame, 256, 64, 100, 4, 1000), 256, "nothing fits: one band");
+    }
+
+    #[test]
+    fn a_manifest_that_asks_for_an_older_api_than_its_sdk_fails_validation() {
+        let manifest = |api: u32| {
+            Manifest::parse(&format!(r#"{{"id":"test.api","name":"Api","version":"1.0.0","api":{api},"entry":{{"wasm":"a.wasm"}}}}"#)).unwrap()
+        };
+        let built = |api: Option<u32>| Contributions { api, ..Contributions::default() };
+        assert_eq!(validate(&manifest(craft_plugin::API), &built(Some(craft_plugin::API))), Ok(()));
+        assert_eq!(validate(&manifest(1), &built(None)), Ok(()), "a plugin that does not report its SDK is taken at its manifest");
+        let lower = validate(&manifest(1), &built(Some(craft_plugin::API))).unwrap_err();
+        assert!(lower.contains("plugin.json asks for api 1") && lower.contains(&format!("\"api\": {}", craft_plugin::API)), "{lower}");
     }
 
     #[test]
