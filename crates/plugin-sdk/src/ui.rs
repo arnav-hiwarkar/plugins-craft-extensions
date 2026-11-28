@@ -3,8 +3,9 @@ use std::ops::RangeInclusive;
 
 use crate::gradient::Gradient;
 use crate::wire::{
-    AppEvent, Axis, Column, ColumnWidth, Drag, Dropped, FrameRequest, Gap, Item, Key, LIST_WINDOW, ListEdit, ListEvent, MAX_LIST_ITEMS, MIN_TIMER_MS,
-    MenuItem, PANEL_MENU, Paint, PanelReply, Pointer, Shape, Span, TextStyle, Timer, Topic, UiEventKind, UiInput, Widget,
+    Align, AppEvent, Axis, ButtonStyle, Column, ColumnWidth, Drag, Dropped, FrameRequest, Gap, Item, Key, LIST_WINDOW, ListEdit, ListEvent,
+    MAX_LIST_ITEMS, MIN_TIMER_MS, MenuItem, PANEL_MENU, Paint, PanelReply, Pointer, Shape, Span, TextStyle, Timer, Tone, Topic, UiEventKind, UiInput,
+    Widget,
 };
 
 pub trait Panel: Send + 'static {
@@ -19,6 +20,9 @@ pub struct Ui<'a> {
     topics: Vec<Topic>,
     timers: Vec<Timer>,
     menu: Vec<MenuItem>,
+    next: Option<u64>,
+    off: bool,
+    announce: Option<String>,
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -30,7 +34,18 @@ fn hash(seed: u64, bytes: &[u8]) -> u64 {
 
 impl<'a> Ui<'a> {
     pub fn new(input: &'a UiInput) -> Self {
-        Ui { input, widgets: Vec::new(), seen: HashMap::new(), scope: FNV_OFFSET, topics: Vec::new(), timers: Vec::new(), menu: Vec::new() }
+        Ui {
+            input,
+            widgets: Vec::new(),
+            seen: HashMap::new(),
+            scope: FNV_OFFSET,
+            topics: Vec::new(),
+            timers: Vec::new(),
+            menu: Vec::new(),
+            next: None,
+            off: false,
+            announce: None,
+        }
     }
 
     pub fn finish(self) -> Vec<Widget> {
@@ -38,7 +53,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn reply(self) -> PanelReply {
-        PanelReply { widgets: self.widgets, topics: self.topics, timers: self.timers, menu: self.menu, legacy: false }
+        PanelReply { widgets: self.widgets, topics: self.topics, timers: self.timers, menu: self.menu, announce: self.announce, legacy: false }
     }
 
     pub fn available(&self) -> [f32; 2] {
@@ -85,6 +100,9 @@ impl<'a> Ui<'a> {
     }
 
     fn id(&mut self, key: &str) -> u64 {
+        if let Some(id) = self.next.take() {
+            return id;
+        }
         let base = hash(self.scope, key.as_bytes());
         let nth = self.seen.entry(base).or_insert(0);
         *nth += 1;
@@ -96,7 +114,62 @@ impl<'a> Ui<'a> {
     }
 
     fn events_of(&self, id: u64) -> impl DoubleEndedIterator<Item = &'a UiEventKind> + use<'a> {
-        self.input.events.iter().filter(move |e| e.id == id).map(|e| &e.kind)
+        let off = self.off;
+        self.input.events.iter().filter(move |e| !off && e.id == id).map(|e| &e.kind)
+    }
+
+    /// Builds `build` greyed out when `enabled` is false. Widgets inside keep their ids and take no events while
+    /// disabled, so a stale click on them does nothing.
+    pub fn enabled(&mut self, enabled: bool, build: impl FnOnce(&mut Ui<'a>)) {
+        let off = self.off || !enabled;
+        let outer = std::mem::replace(&mut self.off, off);
+        let children = self.nested_in(self.scope, build);
+        self.off = outer;
+        self.widgets.push(Widget::Enabled { enabled, children });
+    }
+
+    /// Gives the next widget the id of `key` instead of one made from its label, so its events still reach it when
+    /// the label changes.
+    pub fn next_id(&mut self, key: &str) {
+        self.next = None;
+        self.next = Some(self.id(key));
+    }
+
+    /// A button drawn as the main action (`Primary`) or a destructive one (`Danger`).
+    pub fn button_styled(&mut self, text: &str, style: ButtonStyle) -> bool {
+        let id = self.id(text);
+        self.widgets.push(Widget::Button { id, text: text.into(), enabled: true, style });
+        matches!(self.event(id), Some(UiEventKind::Click))
+    }
+
+    /// A message with a tone the app shows with its own colours and an icon.
+    pub fn notice(&mut self, tone: Tone, text: &str) {
+        self.widgets.push(Widget::Notice { tone, text: text.into() });
+    }
+
+    /// A link the app opens in the browser. Only `https://` addresses are links; anything else is shown as a label.
+    pub fn link(&mut self, text: &str, url: &str) {
+        if !url.starts_with("https://") {
+            return self.label(text);
+        }
+        let id = self.id(text);
+        self.widgets.push(Widget::Link { id, text: text.into(), url: url.into() });
+    }
+
+    /// A busy indicator with what is being done.
+    pub fn spinner(&mut self, text: &str) {
+        self.widgets.push(Widget::Spinner { text: text.into() });
+    }
+
+    /// A row whose children pack against its end, as for an `OK` button on the right.
+    pub fn row_end(&mut self, build: impl FnOnce(&mut Ui<'a>)) {
+        let children = self.nested("row", build);
+        self.widgets.push(Widget::Row { children, align: Align::End });
+    }
+
+    /// Text the app reads out to assistive tools and shows in its status line once, for a change away from focus.
+    pub fn announce(&mut self, text: &str) {
+        self.announce = Some(text.into());
     }
 
     fn styled(&mut self, text: &str, style: TextStyle) {
@@ -150,7 +223,7 @@ impl<'a> Ui<'a> {
 
     pub fn button_enabled(&mut self, text: &str, enabled: bool) -> bool {
         let id = self.id(text);
-        self.widgets.push(Widget::Button { id, text: text.into(), enabled });
+        self.widgets.push(Widget::Button { id, text: text.into(), enabled, style: ButtonStyle::Normal });
         enabled && matches!(self.event(id), Some(UiEventKind::Click))
     }
 
@@ -257,7 +330,7 @@ impl<'a> Ui<'a> {
 
     pub fn row(&mut self, build: impl FnOnce(&mut Ui<'a>)) {
         let children = self.nested("row", build);
-        self.widgets.push(Widget::Row { children });
+        self.widgets.push(Widget::Row { children, align: Align::Start });
     }
 
     pub fn column(&mut self, build: impl FnOnce(&mut Ui<'a>)) {
@@ -272,7 +345,17 @@ impl<'a> Ui<'a> {
 
     pub fn canvas(&mut self, key: &str, size: [f32; 2], draw: impl FnOnce(&mut Canvas)) {
         let id = self.id(key);
-        let mut canvas = Canvas { size, pointer: None, pointers: Vec::new(), keys: Vec::new(), context: None, opened: None, shapes: Vec::new() };
+        let mut canvas = Canvas {
+            size,
+            pointer: None,
+            pointers: Vec::new(),
+            keys: Vec::new(),
+            context: None,
+            opened: None,
+            shapes: Vec::new(),
+            hover: false,
+            name: None,
+        };
         for kind in self.events_of(id) {
             match kind {
                 UiEventKind::Pointer(pointer) => canvas.pointers.push(*pointer),
@@ -284,7 +367,7 @@ impl<'a> Ui<'a> {
         }
         canvas.pointer = canvas.pointers.last().copied();
         draw(&mut canvas);
-        self.widgets.push(Widget::Canvas { id, size, shapes: canvas.shapes });
+        self.widgets.push(Widget::Canvas { id, size, shapes: canvas.shapes, hover: canvas.hover, name: canvas.name });
     }
 
     pub fn image(&mut self, key: &str, size: [f32; 2]) -> bool {
@@ -664,9 +747,22 @@ pub struct Canvas {
     pub context: Option<Pointer>,
     pub opened: Option<Pointer>,
     shapes: Vec<Shape>,
+    hover: bool,
+    name: Option<String>,
 }
 
 impl Canvas {
+    /// Asks the app for pointer moves while no button is held. Without it the canvas gets presses, drags, releases,
+    /// keys and scrolls only.
+    pub fn hover(&mut self) {
+        self.hover = true;
+    }
+
+    /// What the drawing shows, read out by assistive tools.
+    pub fn describe(&mut self, text: &str) {
+        self.name = Some(text.into());
+    }
+
     pub fn line(&mut self, points: &[[f32; 2]], color: Paint, width: f32) {
         self.shapes.push(Shape::Line { points: points.to_vec(), color, width });
     }
@@ -734,7 +830,7 @@ mod tests {
                 ui.button("Apply");
             });
         });
-        let Widget::Row { children } = &first[1] else { panic!("row expected") };
+        let Widget::Row { children, .. } = &first[1] else { panic!("row expected") };
         let inner = id_of(&children[0]);
         assert_ne!(id_of(&first[0]), inner);
 
@@ -744,6 +840,75 @@ mod tests {
             ui.row(|ui| clicks.1 = ui.button("Apply"));
         });
         assert_eq!(clicks, (false, true));
+    }
+
+    #[test]
+    fn a_click_on_a_widget_inside_a_disabled_scope_does_nothing() {
+        let build = |enabled: bool, ui: &mut Ui| {
+            let mut amount = 0.5;
+            let mut acted = false;
+            ui.enabled(enabled, |ui| {
+                acted |= ui.button("Export");
+                acted |= ui.slider("Scale", &mut amount, 0.0..=1.0);
+            });
+            acted
+        };
+        let widgets = frame(vec![], |ui| {
+            build(true, ui);
+        });
+        let Widget::Enabled { children, .. } = &widgets[0] else { panic!("a scope") };
+        let (button, slider) = (id_of(&children[0]), id_of(&children[1]));
+        let stale = vec![UiEvent { id: button, kind: UiEventKind::Click }, UiEvent { id: slider, kind: UiEventKind::Number(0.9) }];
+        let mut acted = [false; 2];
+        let disabled = frame(stale.clone(), |ui| acted[0] = build(false, ui));
+        frame(stale, |ui| acted[1] = build(true, ui));
+        assert_eq!(acted, [false, true]);
+        let Widget::Enabled { enabled: false, children } = &disabled[0] else { panic!("a disabled scope") };
+        assert_eq!((id_of(&children[0]), id_of(&children[1])), (button, slider), "ids do not move when the scope is disabled");
+    }
+
+    #[test]
+    fn next_id_keeps_a_buttons_click_when_its_label_changes_in_the_same_call() {
+        let render = |frame_number: u32, ui: &mut Ui| {
+            ui.next_id("render");
+            let clicked = ui.button(&format!("Render frame {frame_number}"));
+            let plain = ui.button(&format!("Plain {frame_number}"));
+            (clicked, plain)
+        };
+        let widgets = frame(vec![], |ui| {
+            render(12, ui);
+        });
+        let clicks = vec![UiEvent { id: id_of(&widgets[0]), kind: UiEventKind::Click }, UiEvent { id: id_of(&widgets[1]), kind: UiEventKind::Click }];
+        let mut got = (false, false);
+        frame(clicks, |ui| got = render(13, ui));
+        assert_eq!(got, (true, false), "the keyed button keeps its click, the label-made id loses it");
+    }
+
+    #[test]
+    fn a_link_to_anything_but_https_is_a_label_and_an_announcement_reaches_the_reply() {
+        let input = UiInput::default();
+        let mut ui = Ui::new(&input);
+        ui.link("Help", "https://example.org/help");
+        ui.link("Run", "javascript:alert(1)");
+        ui.link("Local", "file:///etc/passwd");
+        ui.announce("Analysis done");
+        let reply = ui.reply();
+        assert!(matches!(&reply.widgets[0], Widget::Link { url, .. } if url == "https://example.org/help"));
+        assert!(reply.widgets[1..].iter().all(|widget| matches!(widget, Widget::Label { .. })));
+        assert_eq!(reply.announce.as_deref(), Some("Analysis done"));
+    }
+
+    #[test]
+    fn a_canvas_asks_for_hover_only_when_its_draw_calls_hover_and_carries_its_description() {
+        let widgets = frame(vec![], |ui| {
+            ui.canvas("plain", [10.0, 10.0], |_| {});
+            ui.canvas("graph", [10.0, 10.0], |canvas| {
+                canvas.hover();
+                canvas.describe("Node graph, 3 nodes");
+            });
+        });
+        assert!(matches!(&widgets[0], Widget::Canvas { hover: false, name: None, .. }));
+        assert!(matches!(&widgets[1], Widget::Canvas { hover: true, name: Some(name), .. } if name == "Node graph, 3 nodes"));
     }
 
     fn presets(ui: &mut Ui, names: &[&str]) -> Vec<String> {
@@ -766,7 +931,7 @@ mod tests {
         let shown = frame(vec![], |ui| {
             presets(ui, &["warm", "cool", "dusk"]);
         });
-        let Widget::Row { children } = &shown[2] else { panic!("row expected") };
+        let Widget::Row { children, .. } = &shown[2] else { panic!("row expected") };
         let dusk = id_of(&children[1]);
         let mut deleted = Vec::new();
         frame(vec![UiEvent { id: dusk, kind: UiEventKind::Click }], |ui| deleted = presets(ui, &["new", "warm", "cool", "dusk"]));

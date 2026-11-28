@@ -19,13 +19,13 @@ fn an_open_section_inside_a_row_stays_open_when_a_sibling_appears_above_the_row(
         id: 2,
         title: "More".into(),
         open: false,
-        children: vec![Widget::Button { id: 3, text: "Inside".into(), enabled: true }],
+        children: vec![Widget::Button { id: 3, text: "Inside".into(), enabled: true, style: Default::default() }],
     };
     let mut harness = Harness::new_ui_state(
         move |ui, widgets: &mut Vec<Widget>| {
             draw(ui, widgets, &theme(), "plugin.test.panel", &mut Bare::default());
         },
-        vec![Widget::Row { children: vec![section] }],
+        vec![Widget::Row { children: vec![section], align: Default::default() }],
     );
     harness.get_by_label("More").click();
     harness.run();
@@ -58,7 +58,7 @@ fn picking_a_panel_menu_item_sends_its_index_counting_separators_and_a_disabled_
 
 #[test]
 fn clicking_a_button_sends_a_click_with_its_id() {
-    let mut harness = harness(vec![Widget::Button { id: 42, text: "Count".into(), enabled: true }]);
+    let mut harness = harness(vec![Widget::Button { id: 42, text: "Count".into(), enabled: true, style: Default::default() }]);
     harness.get_by_label("Count").click();
     harness.run();
     assert_eq!(harness.state(), &vec![UiEvent { id: 42, kind: UiEventKind::Click }]);
@@ -100,7 +100,7 @@ fn dragging_a_number_with_a_range_stops_at_the_range_and_keeps_its_decimals() {
 #[test]
 fn enter_in_a_number_field_commits_the_value_and_tab_then_reaches_the_next_control() {
     let number = Widget::Number { id: 3, text: "Count".into(), value: 2.0, speed: 1.0, range: None, decimals: None };
-    let next = Widget::Button { id: 10, text: "Next".into(), enabled: true };
+    let next = Widget::Button { id: 10, text: "Next".into(), enabled: true, style: Default::default() };
     let mut harness = harness(vec![number, next]);
     harness.run();
     harness.get_by_role(egui::Role::SpinButton).click();
@@ -127,7 +127,7 @@ fn a_canvas_with_extreme_or_broken_coordinates_still_draws_in_bounded_time() {
         Shape::Rect { min: [-far, -far], max: [far, far], fill: Some(Paint::Surface), stroke: Some((Paint::Border, far)), radius: f32::NAN },
         Shape::Text { pos: [f32::NAN, 0.0], text: "x".into(), color: Paint::Text, size: f32::INFINITY },
     ];
-    let mut harness = harness(vec![Widget::Canvas { id: 7, size: [f32::INFINITY, f32::NAN], shapes }]);
+    let mut harness = harness(vec![Widget::Canvas { id: 7, size: [f32::INFINITY, f32::NAN], shapes, hover: true, name: None }]);
     harness.run();
     assert!(harness.state().iter().all(|event| event.id == 7));
 }
@@ -144,7 +144,7 @@ fn clicking_a_tab_inside_a_scroll_area_and_a_grid_sends_its_index() {
 
 #[test]
 fn a_collapsing_section_closed_by_default_hides_its_children_until_opened() {
-    let button = Widget::Button { id: 3, text: "Inside".into(), enabled: true };
+    let button = Widget::Button { id: 3, text: "Inside".into(), enabled: true, style: Default::default() };
     let mut harness = harness(vec![Widget::Collapsing { id: 2, title: "More".into(), open: false, children: vec![button] }]);
     harness.run();
     assert!(harness.query_by_label("Inside").is_none());
@@ -156,7 +156,7 @@ fn a_collapsing_section_closed_by_default_hides_its_children_until_opened() {
 
 #[test]
 fn dragging_on_a_canvas_sends_down_then_drags_then_up_with_the_held_modifiers() {
-    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![] }]);
+    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![], hover: true, name: None }]);
     harness.run();
     let rect = harness.get_by_label("Plug-in drawing").rect();
     harness.drag_at(rect.center());
@@ -186,8 +186,8 @@ fn canvas_events(harness: &Harness<'static, Vec<UiEvent>>) -> Vec<UiEventKind> {
 
 #[test]
 fn a_canvas_reached_with_tab_gets_arrow_keys_with_their_modifiers_and_keeps_the_focus() {
-    let button = Widget::Button { id: 10, text: "Before".into(), enabled: true };
-    let mut harness = harness(vec![button, Widget::Canvas { id: 11, size: [100.0, 60.0], shapes: vec![] }]);
+    let button = Widget::Button { id: 10, text: "Before".into(), enabled: true, style: Default::default() };
+    let mut harness = harness(vec![button, Widget::Canvas { id: 11, size: [100.0, 60.0], shapes: vec![], hover: true, name: None }]);
     harness.run();
     harness.key_press(egui::Key::Tab);
     harness.run();
@@ -211,7 +211,7 @@ fn a_canvas_reached_with_tab_gets_arrow_keys_with_their_modifiers_and_keeps_the_
 
 #[test]
 fn every_pointer_move_of_a_frame_reaches_the_canvas_in_order() {
-    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![] }]);
+    let mut harness = harness(vec![Widget::Canvas { id: 11, size: [100.0, 100.0], shapes: vec![], hover: true, name: None }]);
     harness.run();
     let origin = harness.get_by_label("Plug-in drawing").rect().min;
     harness.drag_at(origin + vec2(10.0, 10.0));
@@ -334,7 +334,7 @@ fn every_conformance_case_passes_on_the_egui_painter() {
 fn tab_enters_a_list_on_its_selected_row_with_real_focus_and_the_next_tab_leaves_the_list() {
     let items = (0..4).map(|row| craft_plugin::Item::new(&format!("file {row}"))).collect();
     let list = Widget::List { id: 4, columns: vec![], count: 4, first: 0, items, selected: vec![2], multi: false, rows: 4, edit: Default::default() };
-    let after = Widget::Button { id: 5, text: "After".into(), enabled: true };
+    let after = Widget::Button { id: 5, text: "After".into(), enabled: true, style: Default::default() };
     let mut harness = harness(vec![list, after]);
     harness.run();
     harness.key_press(egui::Key::Tab);
@@ -394,8 +394,8 @@ fn the_split_divider_moves_the_second_pane_by_keyboard_and_by_drag_and_stays_ins
     let split = Widget::Split {
         id: 4,
         axis: craft_plugin::Axis::Horizontal,
-        first: vec![Widget::Button { id: 1, text: "Left".into(), enabled: true }],
-        second: vec![Widget::Button { id: 2, text: "Right".into(), enabled: true }],
+        first: vec![Widget::Button { id: 1, text: "Left".into(), enabled: true, style: Default::default() }],
+        second: vec![Widget::Button { id: 2, text: "Right".into(), enabled: true, style: Default::default() }],
     };
     let mut harness = harness(vec![split]);
     harness.run();
@@ -422,8 +422,8 @@ fn the_split_divider_moves_the_second_pane_by_keyboard_and_by_drag_and_stays_ins
 fn focus_is_taken_once_per_call_so_tab_can_leave_until_the_plugin_asks_again() {
     let tree = |call| {
         vec![
-            Widget::Button { id: 1, text: "First".into(), enabled: true },
-            Widget::Button { id: 2, text: "Second".into(), enabled: true },
+            Widget::Button { id: 1, text: "First".into(), enabled: true, style: Default::default() },
+            Widget::Button { id: 2, text: "Second".into(), enabled: true, style: Default::default() },
             Widget::Focus { call },
         ]
     };
@@ -456,10 +456,11 @@ fn focus_is_taken_once_per_call_so_tab_can_leave_until_the_plugin_asks_again() {
 #[test]
 fn a_scroll_area_sized_in_rows_shows_that_many_rows_of_controls() {
     let top_of_after = |rows: u32| {
-        let buttons = (0..40).map(|row| Widget::Button { id: 10 + row, text: format!("row {row}"), enabled: true }).collect();
+        let buttons =
+            (0..40).map(|row| Widget::Button { id: 10 + row, text: format!("row {row}"), enabled: true, style: Default::default() }).collect();
         let mut harness = harness(vec![
             Widget::Scroll { id: 1, height: 0.0, rows: Some(rows), children: buttons },
-            Widget::Button { id: 2, text: "After".into(), enabled: true },
+            Widget::Button { id: 2, text: "After".into(), enabled: true, style: Default::default() },
         ]);
         harness.run();
         let (first, after) = (harness.get_by_label("row 0").rect(), harness.get_by_label("After").rect());
@@ -645,7 +646,7 @@ fn the_sorted_column_heading_tells_assistive_tools_its_order() {
 
 #[test]
 fn a_part_from_a_newer_plugin_says_in_place_that_it_needs_a_newer_app() {
-    let mut harness = harness(vec![Widget::Unknown, Widget::Button { id: 9, text: "After".into(), enabled: true }]);
+    let mut harness = harness(vec![Widget::Unknown, Widget::Button { id: 9, text: "After".into(), enabled: true, style: Default::default() }]);
     harness.run();
     let note = harness.get_all_by_value("This part needs a newer version of the app").next().map(|node| node.rect()).unwrap_or(egui::Rect::NAN);
     assert!(note.max.y <= harness.get_by_label("After").rect().min.y);
@@ -655,7 +656,7 @@ fn a_part_from_a_newer_plugin_says_in_place_that_it_needs_a_newer_app() {
 fn a_short_list_that_may_fill_the_panel_claims_only_its_rows_so_the_button_after_it_is_outside() {
     let items = (0..3).map(|row| craft_plugin::Item::new(&format!("file {row}"))).collect();
     let list = Widget::List { id: 4, columns: vec![], count: 3, first: 0, items, selected: vec![], multi: false, rows: 0, edit: Default::default() };
-    let mut harness = harness(vec![list, Widget::Button { id: 9, text: "After".into(), enabled: true }]);
+    let mut harness = harness(vec![list, Widget::Button { id: 9, text: "After".into(), enabled: true, style: Default::default() }]);
     harness.set_size(vec2(240.0, 400.0));
     harness.run();
     let (list, after) = (harness.get_by_label("List").rect(), harness.get_by_label("After").rect());

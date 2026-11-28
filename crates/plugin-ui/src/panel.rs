@@ -1,4 +1,6 @@
-use craft_plugin::{Drag, Dropped, Key, Modifiers, Paint, Pointer, PointerPhase, Shape, TextStyle, UiEvent, UiEventKind, Widget};
+use craft_plugin::{
+    Align, ButtonStyle, Drag, Dropped, Key, Modifiers, Paint, Pointer, PointerPhase, Shape, TextStyle, Tone, UiEvent, UiEventKind, Widget,
+};
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, vec2};
 
@@ -16,13 +18,13 @@ pub fn paint_icon<H: Host>(host: &mut H, painter: &egui::Painter, rect: Rect, na
 }
 
 pub fn draw<H: Host>(ui: &mut egui::Ui, widgets: &[Widget], theme: &Theme, scope: &str, host: &mut H) -> Vec<UiEvent> {
-    let mut renderer = Renderer { theme, host, scope, events: Vec::new(), last: None, labels: 0 };
+    let mut renderer = Renderer { theme, host, scope, events: Vec::new(), last: None, labels: 0, off: false };
     renderer.all(ui, widgets);
     renderer.events
 }
 
 pub fn draw_panel_menu<H: Host>(ui: &mut egui::Ui, items: &[craft_plugin::MenuItem], theme: &Theme, scope: &str, host: &mut H) -> Vec<UiEvent> {
-    let mut renderer = Renderer { theme, host, scope, events: Vec::new(), last: None, labels: 0 };
+    let mut renderer = Renderer { theme, host, scope, events: Vec::new(), last: None, labels: 0, off: false };
     let mut picked = None;
     renderer.menu_items(ui, craft_plugin::PANEL_MENU, items, 0, &mut picked);
     picked.map(|index| UiEvent { id: craft_plugin::PANEL_MENU, kind: UiEventKind::Number(f64::from(index)) }).into_iter().collect()
@@ -35,6 +37,7 @@ pub(crate) struct Renderer<'a, H> {
     events: Vec<UiEvent>,
     pub(crate) last: Option<egui::Response>,
     labels: u32,
+    off: bool,
 }
 
 fn plugin_id(widget: &Widget) -> Option<u64> {
@@ -61,7 +64,8 @@ fn plugin_id(widget: &Widget) -> Option<u64> {
         | Widget::Split { id, .. }
         | Widget::Curve { id, .. }
         | Widget::Gradient { id, .. }
-        | Widget::Frame { id, .. } => Some(*id),
+        | Widget::Frame { id, .. }
+        | Widget::Link { id, .. } => Some(*id),
         _ => None,
     }
 }
@@ -96,7 +100,9 @@ impl<H: Host> Renderer<'_, H> {
     }
 
     pub(crate) fn emit(&mut self, id: u64, kind: UiEventKind) {
-        self.events.push(UiEvent { id, kind });
+        if !self.off {
+            self.events.push(UiEvent { id, kind });
+        }
     }
 
     pub(crate) fn kept<T: Clone + Send + Sync + 'static>(&self, ui: &egui::Ui, id: u64) -> Option<T> {
@@ -142,8 +148,13 @@ impl<H: Host> Renderer<'_, H> {
                 let response = ui.label(self.text(text, *style));
                 self.label_registered(&response, text);
             }
-            Widget::Button { id, text, enabled } => {
-                let response = ui.add_enabled(*enabled, egui::Button::new(text));
+            Widget::Button { id, text, enabled, style } => {
+                let button = match style {
+                    ButtonStyle::Normal => egui::Button::new(text),
+                    ButtonStyle::Primary => egui::Button::new(RichText::new(text).color(self.theme.background)).fill(self.theme.accent),
+                    ButtonStyle::Danger => egui::Button::new(RichText::new(text).color(self.theme.error)).stroke(Stroke::new(1.0, self.theme.error)),
+                };
+                let response = ui.add_enabled(*enabled, button);
                 self.register(*id, &response, text);
                 if response.clicked() {
                     self.emit(*id, UiEventKind::Click);
@@ -212,8 +223,37 @@ impl<H: Host> Renderer<'_, H> {
                     self.emit_kept(ui, *id, color, UiEventKind::Color(color));
                 }
             }
-            Widget::Row { children } => {
+            Widget::Row { children, align: Align::Start } => {
                 ui.horizontal(|ui| self.all(ui, children));
+            }
+            Widget::Row { children, align: Align::End } => {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| children.iter().rev().for_each(|child| self.scoped(ui, child)));
+            }
+            Widget::Enabled { enabled, children } => {
+                let off = self.off || !enabled;
+                let outer = std::mem::replace(&mut self.off, off);
+                ui.add_enabled_ui(*enabled, |ui| self.all(ui, children));
+                self.off = outer;
+            }
+            Widget::Notice { tone, text } => self.notice(ui, *tone, text),
+            Widget::Link { id, text, url } => {
+                let response = ui.link(RichText::new(text).color(self.theme.accent));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), text));
+                self.register(*id, &response, text);
+                if response.clicked() && !self.off {
+                    self.host.open_url(url);
+                }
+            }
+            Widget::Spinner { text } => {
+                let response = ui
+                    .horizontal(|ui| {
+                        let spinner = ui.add(egui::Spinner::new().color(self.theme.accent));
+                        ui.label(self.text(text, TextStyle::Weak));
+                        spinner
+                    })
+                    .inner;
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, text));
+                self.label_registered(&response, text);
             }
             Widget::Column { children } => {
                 ui.vertical(|ui| self.all(ui, children));
@@ -225,7 +265,7 @@ impl<H: Host> Renderer<'_, H> {
                 ui.separator();
             }
             Widget::Space { size } => ui.add_space(extent(*size)),
-            Widget::Canvas { id, size, shapes } => self.canvas(ui, *id, *size, shapes),
+            Widget::Canvas { id, size, shapes, hover, name } => self.canvas(ui, *id, *size, shapes, *hover, name.as_deref()),
             Widget::Image { id, key, size } => self.image(ui, *id, key, *size),
             Widget::Scroll { id, height, rows, children } => {
                 let spacing = ui.spacing();
@@ -405,16 +445,40 @@ impl<H: Host> Renderer<'_, H> {
         }
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui, id: u64, size: [f32; 2], shapes: &[Shape]) {
+    fn notice(&mut self, ui: &mut egui::Ui, tone: Tone, text: &str) {
+        let t = self.theme;
+        let (glyph, color, word) = match tone {
+            Tone::Neutral => ("\u{2139}", t.text, "Note"),
+            Tone::Good => ("\u{2714}", t.good, "Done"),
+            Tone::Warn => ("\u{26a0}", t.warn, "Warning"),
+            Tone::Bad => ("\u{2716}", t.error, "Error"),
+        };
+        let name = format!("{}: {text}", self.host.tr(word));
+        let response = egui::Frame::new()
+            .inner_margin(6.0)
+            .corner_radius(4.0)
+            .stroke(Stroke::new(1.0, color))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(glyph).font(FontId::proportional(12.0)).color(color));
+                    ui.label(self.text(text, TextStyle::Body));
+                })
+            })
+            .response;
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, &name));
+        self.label_registered(&response, &name);
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui, id: u64, size: [f32; 2], shapes: &[Shape], hover: bool, name: Option<&str>) {
         let (rect, response) = ui.allocate_exact_size(vec2(extent(size[0]), extent(size[1])), Sense::click_and_drag());
-        let name = self.host.tr("Plug-in drawing");
+        let name = name.map_or_else(|| self.host.tr("Plug-in drawing"), str::to_string);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, &name));
         self.register(id, &response, "Canvas");
         let painter = ui.painter_at(rect);
         for shape in shapes {
             self.shape(&painter, rect.min, shape);
         }
-        for kind in pointers(ui, &response, rect) {
+        for kind in pointers(ui, &response, rect, hover) {
             self.emit(id, kind);
         }
         if response.clicked() || response.drag_started() {
@@ -497,7 +561,7 @@ fn keys(ui: &egui::Ui) -> Vec<Key> {
     })
 }
 
-fn pointers(ui: &egui::Ui, response: &egui::Response, rect: Rect) -> Vec<UiEventKind> {
+fn pointers(ui: &egui::Ui, response: &egui::Response, rect: Rect, hover: bool) -> Vec<UiEventKind> {
     let held_id = response.id.with("held");
     let mut held = ui.data(|data| data.get_temp::<bool>(held_id)).unwrap_or(false);
     let visible = rect.intersect(ui.clip_rect());
@@ -527,7 +591,9 @@ fn pointers(ui: &egui::Ui, response: &egui::Response, rect: Rect) -> Vec<UiEvent
                     out.push(UiEventKind::Context(make(*pos, PointerPhase::Down, egui::Vec2::ZERO)));
                 }
                 egui::Event::PointerMoved(pos) if held => out.push(UiEventKind::Pointer(make(*pos, PointerPhase::Drag, egui::Vec2::ZERO))),
-                egui::Event::PointerMoved(pos) if on(pos) => out.push(UiEventKind::Pointer(make(*pos, PointerPhase::Hover, egui::Vec2::ZERO))),
+                egui::Event::PointerMoved(pos) if hover && on(pos) => {
+                    out.push(UiEventKind::Pointer(make(*pos, PointerPhase::Hover, egui::Vec2::ZERO)))
+                }
                 _ => {}
             }
         }

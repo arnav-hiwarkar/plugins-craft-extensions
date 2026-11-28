@@ -33,6 +33,7 @@ pub struct Retained {
     pressed: Vec<String>,
     menu: Vec<MenuItem>,
     menus: Menus,
+    announcement: Option<String>,
     level: u32,
     size: [f32; 2],
     drawn: bool,
@@ -72,14 +73,15 @@ pub(crate) fn walk<'w>(widgets: &'w [Widget], visit: &mut impl FnMut(&'w Widget)
     for widget in widgets {
         visit(widget);
         match widget {
-            Widget::Row { children }
+            Widget::Row { children, .. }
             | Widget::Column { children }
             | Widget::Group { children, .. }
             | Widget::Scroll { children, .. }
             | Widget::Collapsing { children, .. }
             | Widget::Grid { children, .. }
             | Widget::DropTarget { children, .. }
-            | Widget::DragSource { children, .. } => walk(children, visit),
+            | Widget::DragSource { children, .. }
+            | Widget::Enabled { children, .. } => walk(children, visit),
             Widget::Split { first, second, .. } => {
                 walk(first, visit);
                 walk(second, visit);
@@ -196,6 +198,10 @@ impl Retained {
 
     pub fn with_level(level: u32) -> Self {
         Retained { level, ..Retained::default() }
+    }
+
+    pub fn take_announcement(&mut self) -> Option<String> {
+        self.announcement.take()
     }
 
     pub fn menu(&self) -> &[MenuItem] {
@@ -431,6 +437,9 @@ impl Retained {
         self.menus.redrawn(&reply.widgets, !self.events.is_empty());
         self.widgets = reply.widgets;
         self.menu = reply.menu;
+        if reply.announce.is_some() {
+            self.announcement = reply.announce;
+        }
         self.topics = reply.topics;
         self.legacy = reply.legacy;
         let mut wanted = reply.timers;
@@ -681,6 +690,20 @@ mod tests {
         panel.finish(reply(vec![], vec![]), ms(40));
         assert_eq!(MENU_WALKS.with(std::cell::Cell::get), walks + 1);
         assert!(events(&mut panel, 48).is_some_and(|events| events.contains(&UiEvent { id: 5, kind: UiEventKind::Number(1.0) })));
+    }
+
+    #[test]
+    fn an_announcement_is_taken_once_and_a_later_reply_without_one_keeps_it_until_taken() {
+        let mut panel = drawn(vec![], vec![]);
+        assert_eq!(panel.take_announcement(), None);
+        panel.invalidate();
+        panel.start(SIZE, ms(16));
+        panel.finish(Ok(PanelReply { announce: Some("Analysis done".into()), ..Default::default() }), ms(16));
+        panel.invalidate();
+        panel.start(SIZE, ms(32));
+        panel.finish(reply(vec![], vec![]), ms(32));
+        assert_eq!(panel.take_announcement().as_deref(), Some("Analysis done"));
+        assert_eq!(panel.take_announcement(), None);
     }
 
     #[test]

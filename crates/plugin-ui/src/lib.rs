@@ -71,6 +71,8 @@ pub trait Host {
         false
     }
 
+    fn open_url(&mut self, _url: &str) {}
+
     fn icon(&mut self, _painter: &egui::Painter, _rect: egui::Rect, _name: &str, _color: Color32) -> bool {
         false
     }

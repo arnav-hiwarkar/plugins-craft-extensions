@@ -61,15 +61,19 @@ impl Words {
             | Widget::Toggle { text, .. }
             | Widget::Curve { text, .. }
             | Widget::Gradient { text, .. }
-            | Widget::Name { text } => self.swap(text),
+            | Widget::Name { text }
+            | Widget::Notice { text, .. }
+            | Widget::Link { text, .. }
+            | Widget::Spinner { text } => self.swap(text),
             Widget::TextEdit { hint, .. } | Widget::TextArea { hint, .. } => self.swap(hint),
             Widget::Popup { text, options, .. } | Widget::Radio { text, options, .. } => {
                 self.swap(text);
                 self.swap_all(options);
             }
             Widget::Tabs { options, .. } => self.swap_all(options),
-            Widget::Row { children }
+            Widget::Row { children, .. }
             | Widget::Column { children }
+            | Widget::Enabled { children, .. }
             | Widget::Scroll { children, .. }
             | Widget::Grid { children, .. }
             | Widget::DropTarget { children, .. }
@@ -82,7 +86,12 @@ impl Words {
                 self.widgets(first);
                 self.widgets(second);
             }
-            Widget::Canvas { shapes, .. } => shapes.iter_mut().for_each(|shape| self.shape(shape)),
+            Widget::Canvas { shapes, name, .. } => {
+                if let Some(name) = name {
+                    self.swap(name);
+                }
+                shapes.iter_mut().for_each(|shape| self.shape(shape));
+            }
             Widget::List { columns, items, .. } => {
                 columns.iter_mut().for_each(|column| self.swap(&mut column.title));
                 items.iter_mut().for_each(|item| self.swap_all(&mut item.cells));
@@ -163,6 +172,9 @@ impl PanelReply {
     pub fn localise(&mut self, words: &Words) {
         words.widgets(&mut self.widgets);
         words.menu(&mut self.menu);
+        if let Some(announce) = &mut self.announce {
+            words.swap(announce);
+        }
     }
 }
 
@@ -209,6 +221,37 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_every_new_widget_canvas_name_and_announcement_is_translated() {
+        let canvas = Widget::Canvas { id: 6, size: [1.0, 1.0], shapes: vec![], hover: false, name: Some("@b".into()) };
+        let mut reply = PanelReply {
+            widgets: vec![Widget::Enabled {
+                enabled: false,
+                children: vec![
+                    Widget::Notice { tone: crate::wire::Tone::Warn, text: "@b".into() },
+                    Widget::Link { id: 5, text: "@b".into(), url: "https://example.org/@b".into() },
+                    Widget::Spinner { text: "@b".into() },
+                    canvas,
+                ],
+            }],
+            announce: Some("@b".into()),
+            ..Default::default()
+        };
+        reply.localise(&words());
+        let Widget::Enabled { children, .. } = &reply.widgets[0] else { panic!("a scope") };
+        let texts: Vec<&str> = children
+            .iter()
+            .filter_map(|widget| match widget {
+                Widget::Notice { text, .. } | Widget::Link { text, .. } | Widget::Spinner { text } => Some(text.as_str()),
+                Widget::Canvas { name, .. } => name.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Bee"; 4]);
+        assert!(matches!(&children[1], Widget::Link { url, .. } if url == "https://example.org/@b"), "a link's address is never translated");
+        assert_eq!(reply.announce.as_deref(), Some("Bee"));
+    }
+
+    #[test]
     fn a_marked_string_is_replaced_only_when_its_key_exists_and_args_fill_in_order() {
         let words = words();
         assert_eq!(words.text(&tr("a", &[&3, &"x"])).as_deref(), Some("x: 3"));
@@ -234,6 +277,7 @@ mod tests {
                         rows: 1,
                         edit: Default::default(),
                     }],
+                    align: Default::default(),
                 },
             ],
             menu: vec![MenuItem { text: "@b".into(), items: vec![MenuItem { text: "@b".into(), ..Default::default() }], ..Default::default() }],
@@ -243,7 +287,7 @@ mod tests {
         let Widget::Label { text, .. } = &reply.widgets[0] else { panic!("a label") };
         assert_eq!(text, "@ash", "a user's text that is not a known key stays");
         assert_eq!(reply.widgets[1], Widget::TextEdit { id: 1, value: "@a".into(), hint: "Bee".into() }, "a typed value is never translated");
-        let Widget::Row { children } = &reply.widgets[2] else { panic!("a row") };
+        let Widget::Row { children, .. } = &reply.widgets[2] else { panic!("a row") };
         let Widget::List { items, .. } = &children[0] else { panic!("a list") };
         assert_eq!(items[0].cells, ["Bee", "@ash"]);
         assert_eq!([reply.menu[0].text.as_str(), reply.menu[0].items[0].text.as_str()], ["Bee", "Bee"]);

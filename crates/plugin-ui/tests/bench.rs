@@ -37,7 +37,7 @@ fn count(widgets: &[Widget]) -> usize {
     widgets
         .iter()
         .map(|widget| match widget {
-            Widget::Row { children } | Widget::Group { children, .. } | Widget::Column { children } => 1 + count(children),
+            Widget::Row { children, .. } | Widget::Group { children, .. } | Widget::Column { children } => 1 + count(children),
             _ => 1,
         })
         .sum()

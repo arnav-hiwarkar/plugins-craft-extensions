@@ -302,7 +302,7 @@ fn shows_a_later_window(events: &[UiEvent]) -> bool {
 }
 
 fn button(id: u64, text: &str) -> Widget {
-    Widget::Button { id, text: text.into(), enabled: true }
+    Widget::Button { id, text: text.into(), enabled: true, style: Default::default() }
 }
 
 fn item(text: &str) -> MenuItem {
@@ -322,7 +322,7 @@ fn menu(id: u64, text: Option<&str>) -> Widget {
 }
 
 fn pad() -> Vec<Widget> {
-    vec![Widget::Canvas { id: 9, size: [20.0, 40.0], shapes: vec![] }]
+    vec![Widget::Canvas { id: 9, size: [20.0, 40.0], shapes: vec![], hover: true, name: None }]
 }
 
 fn at(phase: PointerPhase) -> Pointer {
@@ -451,7 +451,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "a part only a newer app knows leaves the parts around it working",
             size: [300.0, 120.0],
-            tree: vec![Widget::Row { children: vec![Widget::Unknown, button(15, "Apply")] }, Widget::Unknown],
+            tree: vec![Widget::Row { children: vec![Widget::Unknown, button(15, "Apply")], align: Default::default() }, Widget::Unknown],
             steps: vec![Step::Click("Apply")],
             expect: Expect::Events(vec![event(15, UiEventKind::Click)]),
         },
@@ -520,7 +520,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "a button click is one Click on its id",
             size: [200.0, 80.0],
-            tree: vec![Widget::Button { id: 9, text: "Apply".into(), enabled: true }],
+            tree: vec![Widget::Button { id: 9, text: "Apply".into(), enabled: true, style: Default::default() }],
             steps: vec![Step::Click("Apply")],
             expect: Expect::Events(vec![event(9, UiEventKind::Click)]),
         },
@@ -717,9 +717,10 @@ pub fn cases() -> Vec<Case> {
             size: [240.0, 22.0],
             tree: vec![Widget::Row {
                 children: vec![
-                    Widget::Button { id: 3, text: "Ping".into(), enabled: true },
+                    Widget::Button { id: 3, text: "Ping".into(), enabled: true, style: Default::default() },
                     Widget::Label { text: "0 pings".into(), style: TextStyle::Body },
                 ],
+                align: Default::default(),
             }],
             steps: vec![Step::Click("Ping")],
             expect: Expect::Events(vec![event(3, UiEventKind::Click)]),
@@ -732,6 +733,7 @@ pub fn cases() -> Vec<Case> {
                     Widget::Checkbox { id: 6, text: "Soft".into(), value: false },
                     Widget::Label { text: "hard stamp".into(), style: TextStyle::Body },
                 ],
+                align: Default::default(),
             }],
             steps: vec![Step::Click("Soft")],
             expect: Expect::Events(vec![event(6, UiEventKind::Bool(true))]),

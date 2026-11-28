@@ -1917,6 +1917,8 @@ pub struct PanelReply {
     pub timers: Vec<Timer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub menu: Vec<MenuItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce: Option<String>,
     #[serde(skip)]
     pub legacy: bool,
 }
@@ -1933,6 +1935,8 @@ enum PanelWire {
         timers: Vec<Timer>,
         #[serde(default)]
         menu: Vec<MenuItem>,
+        #[serde(default)]
+        announce: Option<String>,
     },
 }
 
@@ -1940,7 +1944,7 @@ impl From<PanelWire> for PanelReply {
     fn from(wire: PanelWire) -> Self {
         match wire {
             PanelWire::Legacy(widgets) => PanelReply { widgets, legacy: true, ..Default::default() },
-            PanelWire::Reply { widgets, topics, timers, menu } => PanelReply { widgets, topics, timers, menu, legacy: false },
+            PanelWire::Reply { widgets, topics, timers, menu, announce } => PanelReply { widgets, topics, timers, menu, announce, legacy: false },
         }
     }
 }
@@ -2074,6 +2078,8 @@ pub enum Widget {
         id: u64,
         text: String,
         enabled: bool,
+        #[serde(default, skip_serializing_if = "ButtonStyle::is_normal")]
+        style: ButtonStyle,
     },
     Checkbox {
         id: u64,
@@ -2115,6 +2121,8 @@ pub enum Widget {
     },
     Row {
         children: Vec<Widget>,
+        #[serde(default, skip_serializing_if = "Align::is_start")]
+        align: Align,
     },
     Column {
         children: Vec<Widget>,
@@ -2131,6 +2139,10 @@ pub enum Widget {
         id: u64,
         size: [f32; 2],
         shapes: Vec<Shape>,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        hover: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Image {
         id: u64,
@@ -2250,8 +2262,77 @@ pub enum Widget {
         request: FrameRequest,
         size: [f32; 2],
     },
+    Enabled {
+        enabled: bool,
+        children: Vec<Widget>,
+    },
+    Notice {
+        tone: Tone,
+        text: String,
+    },
+    Link {
+        id: u64,
+        text: String,
+        url: String,
+    },
+    Spinner {
+        text: String,
+    },
     #[serde(other)]
     Unknown,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// How a button weighs against the buttons around it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonStyle {
+    Primary,
+    Danger,
+    #[default]
+    #[serde(other)]
+    Normal,
+}
+
+impl ButtonStyle {
+    pub fn is_normal(&self) -> bool {
+        *self == ButtonStyle::Normal
+    }
+}
+
+/// Which edge a row packs its children against.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    End,
+    #[default]
+    #[serde(other)]
+    Start,
+}
+
+impl Align {
+    pub fn is_start(&self) -> bool {
+        *self == Align::Start
+    }
+}
+
+/// What a notice tells the user: plain information, success, a warning or a failure.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Good,
+    Warn,
+    Bad,
+    #[default]
+    #[serde(other)]
+    Neutral,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2496,7 +2577,13 @@ mod tests {
             vec![
                 Widget::Label { text: "Takes".into(), style: TextStyle::Body },
                 Widget::Unknown,
-                Widget::Row { children: vec![Widget::Gap { gap: Gap::Medium }, Widget::Button { id: 5, text: "Apply".into(), enabled: true }] },
+                Widget::Row {
+                    children: vec![
+                        Widget::Gap { gap: Gap::Medium },
+                        Widget::Button { id: 5, text: "Apply".into(), enabled: true, style: ButtonStyle::Normal }
+                    ],
+                    align: Default::default()
+                },
                 Widget::Split { id: 6, axis: Axis::Horizontal, first: vec![], second: vec![] },
                 Widget::List {
                     id: 7,
@@ -2515,6 +2602,63 @@ mod tests {
         let shapes: Vec<Shape> =
             serde_json::from_str(r#"[{"s":"arc","radius":3},{"s":"circle","center":[1,2],"radius":3,"fill":"accent","stroke":null}]"#).unwrap();
         assert_eq!(shapes, vec![Shape::Unknown, Shape::Circle { center: [1.0, 2.0], radius: 3.0, fill: Some(Paint::Accent), stroke: None }]);
+    }
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(tag = "w", rename_all = "snake_case")]
+    enum BeforeU3 {
+        Label {
+            text: String,
+            style: TextStyle,
+        },
+        Button {
+            id: u64,
+            text: String,
+            enabled: bool,
+        },
+        Row {
+            children: Vec<BeforeU3>,
+        },
+        Canvas {
+            id: u64,
+            size: [f32; 2],
+            shapes: Vec<Shape>,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+
+    #[test]
+    fn a_reply_with_the_new_widgets_loads_in_an_app_from_before_them_and_an_old_canvas_still_gets_hover() {
+        let new = vec![
+            Widget::Notice { tone: Tone::Warn, text: "Name needed".into() },
+            Widget::Row {
+                children: vec![Widget::Button { id: 4, text: "Export".into(), enabled: true, style: ButtonStyle::Primary }],
+                align: Align::End,
+            },
+            Widget::Enabled { enabled: false, children: vec![] },
+            Widget::Link { id: 5, text: "Help".into(), url: "https://example.org".into() },
+            Widget::Spinner { text: "Working".into() },
+            Widget::Canvas { id: 6, size: [1.0, 1.0], shapes: vec![], hover: false, name: Some("Graph".into()) },
+        ];
+        let old: Vec<BeforeU3> = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(
+            old,
+            vec![
+                BeforeU3::Unknown,
+                BeforeU3::Row { children: vec![BeforeU3::Button { id: 4, text: "Export".into(), enabled: true }] },
+                BeforeU3::Unknown,
+                BeforeU3::Unknown,
+                BeforeU3::Unknown,
+                BeforeU3::Canvas { id: 6, size: [1.0, 1.0], shapes: vec![] },
+            ]
+        );
+        let from_old_plugin: Widget = serde_json::from_str(r#"{"w":"canvas","id":6,"size":[1,1],"shapes":[]}"#).unwrap();
+        assert!(matches!(from_old_plugin, Widget::Canvas { hover: true, name: None, .. }));
+        let newer: Widget = serde_json::from_str(r#"{"w":"notice","tone":"celebrate","text":"Hi"}"#).unwrap();
+        assert_eq!(newer, Widget::Notice { tone: Tone::Neutral, text: "Hi".into() });
+        let reply: PanelReply = serde_json::from_str(r#"{"widgets":[],"announce":"Done"}"#).unwrap();
+        assert_eq!(reply.announce.as_deref(), Some("Done"));
     }
 
     #[test]
