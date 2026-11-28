@@ -15,7 +15,7 @@ pub fn draw_form<H: Host>(ui: &mut egui::Ui, form: &Form, values: &mut BTreeMap<
     egui::Grid::new((scope, "fields")).num_columns(2).show(ui, |ui| {
         for param in &form.fields {
             let current = |id: &str| values.get(id).cloned();
-            if !param.visible(current) {
+            if param.hidden || !param.visible(current) {
                 continue;
             }
             let enabled = param.enabled(current);
@@ -48,21 +48,25 @@ fn field<H: Host>(ui: &mut egui::Ui, kind: &ParamKind, value: &mut Value, host: 
         (ParamKind::Percent { .. }, Value::Number(n)) => ui.add(egui::DragValue::new(n).suffix("%")),
         (ParamKind::Angle { .. }, Value::Number(n)) => ui.add(egui::DragValue::new(n).suffix("°")),
         (ParamKind::Checkbox { .. }, Value::Bool(on)) => ui.checkbox(on, ""),
-        (ParamKind::Popup { options, .. }, Value::Number(n)) => {
-            let at = *n as usize;
-            let mut chosen = at;
-            let selected = options.get(at).cloned().unwrap_or_default();
+        (ParamKind::Choice { options, .. }, Value::Text(at)) => {
+            let mut chosen = at.clone();
+            let selected = options.iter().find(|option| option.id == *at).map(|option| option.label.clone()).unwrap_or_default();
             let mut response = host.combo_box(ui, id, "", selected, &mut |ui| {
-                for (index, option) in options.iter().enumerate() {
-                    if ui.selectable_label(index == chosen, option.as_str()).clicked() {
-                        chosen = index;
+                for option in options {
+                    if ui.selectable_label(option.id == chosen, option.label.as_str()).clicked() {
+                        chosen.clone_from(&option.id);
                     }
                 }
             });
-            if chosen != at {
-                *n = chosen as f64;
+            if chosen != *at {
+                *at = chosen;
                 response.mark_changed();
             }
+            response
+        }
+        (ParamKind::Int { min, max, .. }, Value::Number(n)) => {
+            let response = ui.add(egui::DragValue::new(n).range(*min as f64..=*max as f64).speed(0.1).fixed_decimals(0));
+            *n = n.round();
             response
         }
         (ParamKind::Point { .. } | ParamKind::Point3 { .. }, Value::List(items)) => {

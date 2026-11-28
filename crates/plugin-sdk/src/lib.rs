@@ -6,6 +6,7 @@ pub mod host;
 mod kernels;
 mod manifest;
 pub mod math;
+mod options;
 mod plugin;
 mod saved;
 pub mod typed;
@@ -18,6 +19,7 @@ pub use effect::{Aux, Cx, Effect, Frame, Image, Pass, Press, Rows};
 pub use gradient::{Gradient, MAX_GRADIENT_STOPS};
 pub use kernels::*;
 pub use manifest::{API, ContributedPreset, Contributes, Entry, MANIFEST_FILE, Manifest, ManifestError, Permission, RunMode, native_target};
+pub use options::Options;
 pub use plugin::{Error, Plugin, Result, Task};
 pub use saved::{ItemKind, MissingPolicy, PluginRef, Saved};
 pub use typed::{FromParam, LayerParam};
@@ -35,7 +37,7 @@ pub mod prelude {
         PointerPhase, Press, Rect, Result, Root, Rows, Scene, Space, Taps, Task, TaskState, TaskStatus, TextStyle, Tool, ToolEvent, ToolEventKind,
         Topic, Ui, Value,
     };
-    pub use crate::{log, params};
+    pub use crate::{Options, log, options, params};
     pub use serde_json::{self, json};
 }
 
