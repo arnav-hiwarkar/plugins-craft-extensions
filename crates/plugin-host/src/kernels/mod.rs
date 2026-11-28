@@ -111,6 +111,20 @@ pub(crate) fn stamp(mut p: Pixel, dab: &Dab, x: usize, y: usize) -> Pixel {
 
 pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
+/// Runs one host kernel on the CPU over `src` (and `aux`), both `size` pixels in rows, for tests
+/// that compare another backend with the CPU evaluator. `None` when an image is not `size`.
+#[cfg(feature = "testing")]
+pub fn run_on_cpu(kernel: &HostKernel, src: &[Pixel], aux: Option<&[Pixel]>, size: [u32; 2]) -> Option<Vec<Pixel>> {
+    let pixels = size[0] as usize * size[1] as usize;
+    if src.len() != pixels || aux.is_some_and(|aux| aux.len() != pixels) {
+        return None;
+    }
+    let mut out = vec![CLEAR; pixels];
+    let image = |pixels| Image { size, pixels };
+    run(kernel, image(src), aux.map(image), size, &mut out, &|| false);
+    Some(out)
+}
+
 pub(crate) fn run(kernel: &HostKernel, src: Image, aux: Option<Image>, size: [u32; 2], out: &mut [Pixel], stop: Stop) -> bool {
     let top = aux.unwrap_or(Image { size, pixels: &[] });
     let width = size[0] as usize;

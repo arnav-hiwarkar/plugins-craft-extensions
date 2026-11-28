@@ -1,3 +1,5 @@
+mod map;
+
 use std::sync::Arc;
 
 use craft_plugin::{Layout, Plan, PlanData, PlanImage, PlanPass};

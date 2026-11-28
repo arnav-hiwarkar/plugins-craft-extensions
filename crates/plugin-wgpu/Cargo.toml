@@ -19,5 +19,6 @@ log = { workspace = true }
 pollster = { workspace = true }
 
 [dev-dependencies]
+craft-plugin-host = { workspace = true, features = ["testing"] }
 craft-plugin = { workspace = true }
 pollster = { workspace = true }
