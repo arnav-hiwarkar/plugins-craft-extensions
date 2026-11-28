@@ -18,6 +18,7 @@ type Call = unsafe extern "C" fn(usize, *const u8, usize, *mut u8, usize, *mut [
 
 struct Guest {
     call: Call,
+    concurrent: bool,
     alloc: Alloc,
     free: Free,
     _library: Library,
@@ -38,8 +39,9 @@ impl Guest {
             let call = *library.get::<Call>(b"craft_plugin_call\0").map_err(failed)?;
             let alloc = *library.get::<Alloc>(b"craft_plugin_alloc\0").map_err(failed)?;
             let free = *library.get::<Free>(b"craft_plugin_free\0").map_err(failed)?;
+            let concurrent = library.get::<unsafe extern "C" fn() -> u32>(b"craft_plugin_concurrent\0").is_ok_and(|declared| declared() == 1);
             init(abi::host_call);
-            Ok(Self { call, alloc, free, _library: library })
+            Ok(Self { call, concurrent, alloc, free, _library: library })
         }
     }
 
@@ -100,7 +102,12 @@ impl Guest {
         }
     }
 
-    fn serve_lanes(&self, lanes: Vec<UnixStream>) -> io::Result<()> {
+    /// Serves every lane at once for a library that declares it may be entered concurrently, and only the first
+    /// lane otherwise, so a library built without the declaration is called one call at a time.
+    fn serve_lanes(&self, mut lanes: Vec<UnixStream>) -> io::Result<()> {
+        if !self.concurrent {
+            lanes.truncate(1);
+        }
         std::thread::scope(|scope| {
             let mut lanes = lanes.into_iter();
             let mut first = lanes.next().ok_or_else(|| wire::invalid("the helper has no lanes"))?;
@@ -193,7 +200,7 @@ pub(crate) fn run() -> io::Result<()> {
         .and_then(|warning| Guest::load(Path::new(entry)).map(|guest| (guest, warning)));
     match loaded {
         Ok((guest, warning)) => {
-            wire::write_message(&mut socket, Kind::Ready, &serde_json::to_vec(&warning)?, &[])?;
+            wire::write_message(&mut socket, Kind::Ready, &serde_json::to_vec(&(warning, guest.concurrent))?, &[])?;
             guest.serve_lanes(std::iter::once(socket).chain(more).collect())
         }
         Err(message) => {

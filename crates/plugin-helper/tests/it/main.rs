@@ -32,15 +32,16 @@ fn with_helper(case: &str, run: impl FnOnce()) {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn native_probe(into: &Path) -> String {
+fn native_probe(into: &Path, serial: bool) -> String {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native-probe");
-    let target = fixture.join("target");
+    let target = fixture.join(if serial { "target/serial" } else { "target" });
     std::fs::create_dir_all(&target).unwrap();
-    let lock = std::fs::File::create(target.join("probe-build.lock")).unwrap();
+    let lock = std::fs::File::create(fixture.join("target").join("probe-build.lock")).unwrap();
     lock.lock().unwrap();
     let success = Command::new(env!("CARGO"))
         .args(["build", "-p", "native-probe", "--quiet", "--manifest-path"])
         .arg(fixture.join("Cargo.toml"))
+        .args(serial.then_some(["--features", "serial"]).into_iter().flatten())
         .env("CARGO_TARGET_DIR", &target)
         .env("RUSTC", Path::new(env!("CARGO")).with_file_name("rustc"))
         .status()
@@ -59,10 +60,14 @@ struct Probe {
 
 impl Probe {
     fn start(work: Duration) -> Self {
+        Self::built(work, false)
+    }
+
+    fn built(work: Duration, serial: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let bundle = root.path().join("bundle");
         std::fs::create_dir(&bundle).unwrap();
-        let name = native_probe(&bundle);
+        let name = native_probe(&bundle, serial);
         let manifest = json!({
             "id": "test.native-helper", "name": "Native probe", "version": "1.0.0",
             "entry": {"native": {native_target(): name}}, "permissions": ["files.write"]
@@ -178,6 +183,18 @@ fn cancelling_a_native_call_leaves_the_calls_beside_it_running() {
         let mut pixels = vec![[0.25, 0.5, 0.75, 1.0]; 64];
         probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
         assert_eq!(pixels, vec![[0.75, 0.5, 0.25, 1.0]; 64], "the drained lane serves the next call");
+    });
+}
+
+#[test]
+fn a_native_library_without_the_concurrency_declaration_gets_one_call_at_a_time() {
+    with_helper("a_native_library_without_the_concurrency_declaration_gets_one_call_at_a_time", || {
+        let probe = Probe::built(Duration::from_secs(4), true);
+        let met = std::thread::scope(|scope| {
+            let calls = [scope.spawn(|| probe.command("meet")), scope.spawn(|| probe.command("meet"))];
+            calls.map(|call| call.join().unwrap())
+        });
+        assert_eq!(met.iter().filter(|call| call.is_ok()).count(), 1, "the second call starts only after the first ended alone: {met:?}");
     });
 }
 

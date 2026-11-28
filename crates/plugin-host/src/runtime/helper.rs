@@ -192,8 +192,11 @@ impl Helper {
         let mut lease = self.acquire(cancelled, deadline, cx.on_task_thread)?;
         let result = (|| {
             if let Some(start) = lease.start {
-                let (child, lanes) = self.spawn()?;
-                let warning = ready(&lanes[0], deadline, cancelled)?;
+                let (child, mut lanes) = self.spawn()?;
+                let (warning, concurrent) = ready(&lanes[0], deadline, cancelled)?;
+                if !concurrent {
+                    lanes.truncate(1);
+                }
                 if let Some(warning) = warning {
                     cx.plugin.journal.push(craft_plugin::LogLevel::Warn, warning);
                 }
@@ -452,7 +455,7 @@ fn drain(life: &Life, lane: Lane, deadline: Instant) {
     life.available.notify_all();
 }
 
-fn ready(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<Option<String>, PluginError> {
+fn ready(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Option<String>, bool), PluginError> {
     next_message(socket, deadline, cancelled).map_err(call_error)?;
     let mut socket = Timed { socket, deadline };
     let header = received(wire::read_header(&mut socket).map_err(call_error)?);

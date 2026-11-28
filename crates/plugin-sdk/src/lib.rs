@@ -55,9 +55,13 @@ macro_rules! log {
     };
 }
 
+/// Exports the plugin `make` builds. A native build also declares that the app may call it from several threads
+/// at once, which the SDK's `Send + Sync` plugin allows. `export!(make, serial)` leaves that declaration out, for a
+/// library around code that is not safe to enter twice at once: the app then makes one call at a time, as it does
+/// for every library built before the declaration existed.
 #[macro_export]
 macro_rules! export {
-    ($make:expr) => {
+    ($make:expr, serial) => {
         static CRAFT_PLUGIN: std::sync::OnceLock<$crate::Plugin> = std::sync::OnceLock::new();
 
         #[unsafe(no_mangle)]
@@ -96,6 +100,15 @@ macro_rules! export {
         #[unsafe(no_mangle)]
         pub extern "C" fn craft_plugin_init(host: $crate::abi::HostFn) {
             $crate::abi::set_host(host)
+        }
+    };
+    ($make:expr) => {
+        $crate::export!($make, serial);
+
+        #[cfg(not(target_family = "wasm"))]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn craft_plugin_concurrent() -> u32 {
+            1
         }
     };
 }

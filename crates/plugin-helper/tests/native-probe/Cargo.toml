@@ -9,5 +9,8 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+serial = []
+
 [dependencies]
 craft-plugin = { path = "../../../plugin-sdk" }

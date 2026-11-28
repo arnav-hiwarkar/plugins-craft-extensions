@@ -79,4 +79,7 @@ fn make() -> Plugin {
         })
 }
 
+#[cfg(not(feature = "serial"))]
 craft_plugin::export!(make);
+#[cfg(feature = "serial")]
+craft_plugin::export!(make, serial);
