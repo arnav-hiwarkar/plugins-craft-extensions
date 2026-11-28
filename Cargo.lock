@@ -376,6 +376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-plugin-adapter"
+version = "0.1.0"
+dependencies = [
+ "craft-plugin",
+ "craft-plugin-host",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-plugin-helper"
 version = "0.1.0"
 dependencies = [
