@@ -506,9 +506,9 @@ impl Plugin {
                 };
                 Call::Render { effect: effect.into(), cx: cx.clone(), frame }
             };
-            let (mut output, _) = frames::take((bottom - top) * width);
-            output.copy_from_slice(&pixels[top * width..bottom * width]);
-            let drawn = output
+            let (mut kept, _) = frames::take((bottom - top) * width);
+            kept.copy_from_slice(&pixels[top * width..bottom * width]);
+            let drawn = pixels[top * width..bottom * width]
                 .par_chunks_mut(even_rows * width)
                 .enumerate()
                 .map(|(band, rows)| {
@@ -523,11 +523,14 @@ impl Plugin {
             let drawn = match drawn {
                 Ok(drawn) => drawn,
                 Err(error) => {
-                    frames::give_used(output);
+                    pixels[top * width..bottom * width].copy_from_slice(&kept);
+                    frames::give_used(kept);
                     return Err(error);
                 }
             };
-            frames::give_used(std::mem::replace(pixels, output));
+            frames::give_used(kept);
+            pixels.truncate(bottom * width);
+            pixels.drain(..top * width);
             let unknown = 0..pixels.len();
             return Ok(cropped(pixels, area, &drawn, unknown));
         }
