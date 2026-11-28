@@ -345,7 +345,7 @@ fn held_line(words: Words, held: &Held) -> String {
 }
 
 fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
-    let focused = egui::Id::new("craft-ext-manager consent focus");
+    let focused = egui::Id::unique("craft-ext-manager consent focus");
     let Some(c) = model.consent() else {
         ctx.data_mut(|data| data.remove_temp::<(String, String)>(focused));
         return;
