@@ -401,6 +401,16 @@ struct Release {
     origins: Vec<Origin>,
 }
 
+impl Release {
+    fn record(&mut self, origins: &[Origin]) {
+        for origin in origins {
+            if !self.origins.contains(origin) {
+                self.origins.push(origin.clone());
+            }
+        }
+    }
+}
+
 /// A quarantine of one app's approval of one digest.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Quarantined {
@@ -521,24 +531,17 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// A single-app plugin folder: bundles, `store.json` and its lock all in `root`.
-    /// It knows no app version, so it refuses every release that names app versions.
-    pub fn open(root: &Path) -> Registry {
+    /// A single-app plugin folder for `app` at its version: bundles, `store.json` and its lock all in `root`.
+    pub fn open(root: &Path, app: &App) -> Registry {
         let paths = Paths { root: root.to_path_buf(), meta: root.to_path_buf(), app: String::new(), apps: None, runs: root.join(RUNS_DIR) };
-        Registry::with(paths, App::unversioned(""))
+        Registry::with(paths, app.clone())
     }
 
-    /// The suite store as app `app_id`: bundles in `<suite>/plugins/<id>/<digest>/`, metadata in
-    /// `<suite>/store.json`, this app's run markers in `<suite>/apps/<app_id>/.runs/`. It knows no app version,
-    /// so install, update, approval and loading refuse every release that names app versions; apps use
-    /// [`Registry::for_app_at`].
-    pub fn for_app(suite_root: &Path, app_id: &str) -> Registry {
-        Registry::in_suite(suite_root, App::unversioned(app_id))
-    }
-
-    /// Like [`Registry::for_app`] for `app` at its version: install, update, approval and loading refuse a
-    /// release it cannot run, and the store remembers the version so other apps' changes never move it onto one.
-    pub fn for_app_at(suite_root: &Path, app: &App) -> Registry {
+    /// The suite store as `app` at its version: bundles in `<suite>/plugins/<id>/<digest>/`, metadata in
+    /// `<suite>/store.json`, this app's run markers in `<suite>/apps/<app id>/.runs/`. Install, update, approval
+    /// and loading refuse a release it cannot run, and the store remembers the version so other apps' changes
+    /// never move it onto one.
+    pub fn for_app(suite_root: &Path, app: &App) -> Registry {
         Registry::in_suite(suite_root, app.clone())
     }
 
@@ -679,7 +682,7 @@ impl Registry {
         }
         self.mark_created()?;
         let result = change(self, &mut store)?;
-        if self.app.is_versioned() && !self.app.id.is_empty() {
+        if self.app.is_versioned() && self.paths.apps.is_some() {
             store.seen.insert(self.app.id.clone(), self.app.clone());
         }
         let doomed = self.doomed(&mut store);
@@ -1019,7 +1022,7 @@ impl Registry {
     /// App `app` as this registry knows it: itself (never what another process recorded for it), an app the
     /// caller named, or the version it last recorded.
     fn target(&self, store: &Store, app: &str) -> Option<App> {
-        if app == self.app.id {
+        if app == self.paths.app {
             return Some(self.app.clone());
         }
         self.known.iter().find(|known| known.id == app).cloned().or_else(|| store.seen.get(app).cloned())
@@ -1107,9 +1110,16 @@ impl Registry {
     }
 
     /// One bundle per installed plugin, the version this app loads (see [`Registry::bundle`]), sorted by id.
+    /// An unreadable store lists nothing; [`Registry::try_bundles`] tells it apart from an empty one.
     pub fn bundles(&self) -> Vec<Result<Bundle, BundleError>> {
-        let store = self.snapshot();
-        store.plugins.keys().map(|id| self.loaded_in(&store, id).ok_or_else(|| BundleError::NotInstalled(id.clone()))).collect()
+        self.try_bundles().unwrap_or_default()
+    }
+
+    /// Like [`Registry::bundles`], but a missing, unreadable or invalid `store.json` is an error, never an
+    /// empty list.
+    pub fn try_bundles(&self) -> Result<Vec<Result<Bundle, BundleError>>, BundleError> {
+        let store = self.read_store()?;
+        Ok(store.plugins.keys().map(|id| self.loaded_in(&store, id).ok_or_else(|| BundleError::NotInstalled(id.clone()))).collect())
     }
 
     pub fn consent(&self, id: &str) -> Option<&Consent> {
@@ -1202,6 +1212,46 @@ impl Registry {
         self.install_from(source, Origin::file(), check, Commit::Install).map(|(bundle, _)| bundle)
     }
 
+    /// Copies the release of `id` that `from`'s app loads into this registry with every origin `from`
+    /// recorded for it, so its archive digest and catalogue origin keep revocations and updates applying.
+    /// The copy must hash to the digest `from` published it under, and this registry's revocations and apps
+    /// are checked against those origins. Importing bytes this registry already has as the current release
+    /// checks its copy and only adds the origins; a different current release of `id` is refused. Enables
+    /// nothing.
+    pub fn import_release(&mut self, from: &Registry, id: &str) -> Result<Bundle, BundleError> {
+        let source = from.read_store()?;
+        let shown = from.loaded_in(&source, id).ok_or_else(|| BundleError::NotInstalled(id.to_string()))?;
+        let (_, digest) = from.verified(&shown.dir)?;
+        let recorded = source.origins(id, &digest);
+        let origins = if recorded.is_empty() { vec![Origin::file()] } else { recorded };
+        let tmp = self.paths.root.join(TMP_DIR);
+        let staging = tmp.join(unique());
+        let imported = self.change(|this, store| {
+            if let Some(plugin) = store.plugins.get_mut(id) {
+                if plugin.current != digest {
+                    return Err(BundleError::Rejected(format!("this store already has a different plug-in `{id}`")));
+                }
+                let (bundle, _) = this.verified(&this.folder(id, &digest))?;
+                this.refuse_revoked(&bundle.manifest, &origins, Severity::BlockNew).map_err(|r| BundleError::Refused(id.to_string(), r))?;
+                if let Some(release) = plugin.versions.get_mut(&digest) {
+                    release.record(&origins);
+                }
+                return Ok((bundle.shown_in(&plugin.installation), Vec::new()));
+            }
+            let unchanged = |staged: &Bundle| match staged.digest() {
+                Ok(found) if found == digest => Ok(()),
+                Ok(found) => Err(format!("the plug-in `{id}` changed while it was copied ({digest:.12}, found {found:.12})")),
+                Err(error) => Err(error.to_string()),
+            };
+            this.publish(store, &shown.dir, &staging, &origins, unchanged, Commit::Install)
+        });
+        if imported.is_err() {
+            let _ = remove_any(&staging);
+        }
+        let _ = std::fs::remove_dir(&tmp);
+        imported.map(|(bundle, _)| bundle)
+    }
+
     /// Installs a release archive downloaded from the catalogue, recording its archive sha256 and
     /// vendor so revocations by digest or vendor apply. Enables nothing.
     pub fn install_from_store(&mut self, archive: &Path, origin: Origin) -> Result<Bundle, BundleError> {
@@ -1229,7 +1279,7 @@ impl Registry {
     ) -> Result<(Bundle, Vec<String>), BundleError> {
         let tmp = self.paths.root.join(TMP_DIR);
         let staging = tmp.join(unique());
-        let installed = self.change(|this, store| this.publish(store, source, &staging, &origin, check, commit));
+        let installed = self.change(|this, store| this.publish(store, source, &staging, std::slice::from_ref(&origin), check, commit));
         if installed.is_err() {
             let _ = remove_any(&staging);
         }
@@ -1239,13 +1289,13 @@ impl Registry {
 
     /// Unpacks or copies `source` into `staging`, checks and hashes those bytes, publishes them by one
     /// rename to `<id>/<digest>/` (bytes already installed are not published twice), then records the
-    /// release, its origin and the new current digest in `store`, which the caller writes.
+    /// release, its origins and the new current digest in `store`, which the caller writes.
     fn publish(
         &self,
         store: &mut Store,
         source: &Path,
         staging: &Path,
-        origin: &Origin,
+        origins: &[Origin],
         check: impl FnOnce(&Bundle) -> Result<(), String>,
         commit: Commit,
     ) -> Result<(Bundle, Vec<String>), BundleError> {
@@ -1279,13 +1329,13 @@ impl Registry {
             }
         }
         let id = manifest.id.clone();
-        self.refuse_revoked(manifest, std::slice::from_ref(origin), Severity::BlockNew).map_err(|r| BundleError::Refused(id.clone(), r))?;
+        self.refuse_revoked(manifest, origins, Severity::BlockNew).map_err(|r| BundleError::Refused(id.clone(), r))?;
         self.refuse_unrunnable(manifest).map_err(|r| BundleError::Refused(id.clone(), r))?;
         if let Commit::Update { installation } = commit {
             refuse_stale_update(store, manifest, installation)?;
         }
         let current_origins = store.plugins.get(&id).map(|plugin| store.origins(&id, &plugin.current)).unwrap_or_default();
-        if origin.source == Source::File && current_origins.iter().any(|o| o.source == Source::Store) {
+        if origins.iter().all(|o| o.source == Source::File) && current_origins.iter().any(|o| o.source == Source::Store) {
             return Err(BundleError::WouldReplaceStorePackage(id));
         }
         check(&bundle).map_err(BundleError::Rejected)?;
@@ -1321,9 +1371,7 @@ impl Registry {
         });
         let installation = plugin.installation.clone();
         let release = plugin.versions.entry(digest.clone()).or_insert_with(|| Release { version, origins: Vec::new() });
-        if !release.origins.contains(origin) {
-            release.origins.push(origin.clone());
-        }
+        release.record(origins);
         plugin.current = digest.clone();
         let installed = Bundle::open(&target)?.shown_in(&installation);
         let moved = match commit {

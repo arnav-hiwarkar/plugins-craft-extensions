@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use craft_ext_core::catalogue::{Revocation, Severity};
+use craft_ext_core::version::Version;
 use craft_ext_market::SNAPSHOT;
+use craft_ext_store::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -148,7 +150,13 @@ pub enum PluginStatus {
 pub struct AppId {
     pub id: &'static str,
     pub name: &'static str,
-    pub version: &'static str,
+    pub version: Version,
+}
+
+impl AppId {
+    fn store(&self) -> App {
+        App::new(self.id, self.name, &self.version.to_string())
+    }
 }
 
 pub trait AppAdapter: EffectRegistry<Loaded = Loaded> + Send + Sync + 'static {
@@ -325,7 +333,7 @@ impl State {
             },
         };
         let named = app.app();
-        if !bundle.manifest.supports(named.id, named.version) {
+        if !bundle.manifest.supports(named.id, &named.version.to_string()) {
             return PluginStatus::Failed(format!("this plug-in does not support {} {}", named.name, named.version));
         }
         if bundle.manifest.is_data_only() {
@@ -431,10 +439,10 @@ impl State {
     fn refresh_store(&mut self, name: &AppId) {
         self.generation = self.registry.generation();
         let Some(suite) = &self.suite else {
-            self.registry = Registry::open(self.registry.root());
+            self.registry = Registry::open(self.registry.root(), &name.store());
             return;
         };
-        self.registry = Registry::for_app(suite, name.id);
+        self.registry = Registry::for_app(suite, &name.store());
         let modified = catalogue_modified(suite);
         if modified != self.catalogue_modified {
             self.revocations = (self.read_revocations)(suite);
@@ -568,20 +576,21 @@ impl<A: AppAdapter> Lifecycle<A> {
     pub fn open(app: A, options: Options) -> Lifecycle<A> {
         let name = app.app();
         let (mut registry, suite) = match options.store {
-            StoreAt::Private(root) => (Registry::open(&root), None),
+            StoreAt::Private(root) => (Registry::open(&root, &name.store()), None),
             StoreAt::Suite { root, legacy } => {
                 if let Some(legacy) = legacy
                     && let Err(error) = migrate::migrate(&name, &legacy, &root, options.revocations)
                 {
                     log::warn!("the old plug-in store was not migrated: {error}");
                 }
-                (Registry::for_app(&root, name.id), Some(root))
+                (Registry::for_app(&root, &name.store()), Some(root))
             }
         };
         if let Err(error) = migrate::recover(&mut registry, &name) {
             log::warn!("the last run's plug-in marker was not read: {error}");
         }
-        let run_registry = suite.as_deref().map_or_else(|| Registry::open(registry.root()), |root| Registry::for_app(root, name.id));
+        let run_registry =
+            suite.as_deref().map_or_else(|| Registry::open(registry.root(), &name.store()), |root| Registry::for_app(root, &name.store()));
         let mut state = State {
             registry,
             run_registry,

@@ -120,7 +120,7 @@ impl StoreBackend {
             .apps
             .iter()
             .map(|app| {
-                let mut registry = Registry::for_app_at(&self.suite, app);
+                let mut registry = Registry::for_app(&self.suite, app);
                 registry.know_apps(&self.apps);
                 registry.set_revocations(self.revocations.clone());
                 (app.id.clone(), registry)

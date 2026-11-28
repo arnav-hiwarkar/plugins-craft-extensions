@@ -74,7 +74,7 @@ impl<'a> Args<'a> {
     fn registry(&self) -> Result<Registry, String> {
         let app = self.app()?;
         let suite = self.suite()?;
-        let mut registry = Registry::for_app_at(&suite, &app);
+        let mut registry = Registry::for_app(&suite, &app);
         match catalogue(self, &suite).cached() {
             Ok(index) => registry.set_revocations(index.revocations),
             Err(MarketError::NoCache) => {}
