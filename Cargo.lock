@@ -380,6 +380,7 @@ name = "craft-plugin-adapter"
 version = "0.1.0"
 dependencies = [
  "craft-plugin",
+ "craft-plugin-host",
  "serde",
  "serde_json",
 ]
