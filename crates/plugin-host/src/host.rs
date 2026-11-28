@@ -4,9 +4,11 @@ use std::sync::atomic::AtomicBool;
 
 use craft_plugin::doc::{DocEdit, DocInfo, DocMade, DocRead};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use craft_plugin::{
-    AudioRequest, Channel, EffectSpec, Form, FrameRequest, LayerPlacement, MaskPath, ParamsAt, Permission, PickFile, Pixel, Place, Read, Scene,
+    AudioRequest, Channel, EffectSpec, Form, FrameRequest, LayerPlacement, MaskPath, ParamsAt, Permission, PickFile, Pixel, Place, RasterCx, Read,
+    Scene,
 };
 use serde_json::Value;
 
@@ -117,6 +119,20 @@ pub trait RasterHost {
     fn finish(&mut self, written: &mut [Pixel]);
     /// Whether `finish` may change pixels outside the rows a band reported drawing; a host whose `finish` does nothing returns false.
     fn finish_writes(&self) -> bool;
+}
+
+/// The key a frame of `spec` rendered with `cx` is cached under: the effect, its version and context, and what the app
+/// says about each declared read, so a change to anything the effect reads changes the key.
+pub fn cache_key(spec: &EffectSpec, cx: &RasterCx, host: &mut dyn RasterHost) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    spec.id.hash(&mut hasher);
+    spec.version.hash(&mut hasher);
+    serde_json::to_vec(cx).unwrap_or_default().hash(&mut hasher);
+    for read in &spec.reads {
+        read.hash(&mut hasher);
+        host.read_key(read).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The time-reads profile: other layers, frames and parameters at other times, and audio.
@@ -280,5 +296,67 @@ impl CallHost<'_> {
             CallHost::Core(_) => Err("only a rendering effect reads the scene".into()),
             CallHost::Raster(host) => host.scene().ok_or_else(|| APP_ERROR.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_plugin::{Channel, EffectSpec, MaskPath, Pixel, RasterCx, Read};
+
+    use super::{AuxPlanes, Pixels, RasterHost, cache_key};
+
+    struct Revisions {
+        spec: EffectSpec,
+        masks: u64,
+    }
+
+    impl RasterHost for Revisions {
+        fn effect(&self) -> &EffectSpec {
+            &self.spec
+        }
+
+        fn layer(&mut self, _param: &str) -> Option<Pixels> {
+            None
+        }
+
+        fn masks(&mut self) -> Vec<MaskPath> {
+            Vec::new()
+        }
+
+        fn mask_coverage(&mut self, _mask: Option<u32>, _rows: Option<[u32; 2]>, _size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String> {
+            Ok(None)
+        }
+
+        fn aux(&mut self, _channels: &[Channel], _rows: Option<[u32; 2]>, _size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
+            Ok(None)
+        }
+
+        fn read_key(&mut self, read: &Read) -> u64 {
+            if *read == Read::Masks { self.masks } else { 0 }
+        }
+
+        fn finish(&mut self, _written: &mut [Pixel]) {}
+
+        fn finish_writes(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_declared_read_changes_the_cache_key() {
+        let cx = RasterCx { size: [4, 4], scale: 1.0, ..Default::default() };
+        let key = |spec: &EffectSpec, masks: u64| {
+            let mut host = Revisions { spec: spec.clone(), masks };
+            cache_key(spec, &cx, &mut host)
+        };
+        let reading = EffectSpec::new("cut", "Cut", "Test").reads_masks();
+        assert_eq!(key(&reading, 1), key(&reading, 1));
+        assert_ne!(key(&reading, 1), key(&reading, 2), "a new mask revision is a new key for an effect that reads masks");
+        let plain = EffectSpec::new("cut", "Cut", "Test");
+        assert_eq!(key(&plain, 1), key(&plain, 2), "an undeclared read changes nothing");
+        assert_ne!(key(&plain, 1), key(&EffectSpec { version: 2, ..plain.clone() }, 1));
+        let wider = RasterCx { size: [8, 4], ..cx.clone() };
+        let mut host = Revisions { spec: plain.clone(), masks: 1 };
+        assert_ne!(cache_key(&plain, &wider, &mut host), key(&plain, 1));
     }
 }

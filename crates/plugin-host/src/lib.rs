@@ -34,12 +34,12 @@ pub use craft_plugin::{
     AppCap, AudioRequest, Blend, Call, Camera, Channel, CommandSpec, ContributedPreset, Contributions, ControlsReply, Cull, Draw, EffectSpec, Entry,
     Focus, Form, FrameDesc, FrameRequest, Gradient, HookKind, HookReply, ItemKind, LayerPlacement, Layout, Light, LightKind, Manifest, MaskPath,
     MissingPolicy, PanelReply, PanelSpec, Param, ParamKind, ParamsAt, Permission, PickFile, Pixel, Place, Plan, PlanData, PlanImage, PlanPass,
-    PluginRef, RasterCx, Rect, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget, applied_padding,
-    default_curves_text,
+    PluginRef, RasterCx, Read, Rect, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget,
+    applied_padding, default_curves_text,
 };
 pub use host::{
     Access, Answer, AuxPlanes, CallHost, CoreCallHost, CoreHost, DocHost, Headless, MAX_FRAME_SCALE, Origin, Pixels, RasterCallHost, RasterHost,
-    Samples, SceneHost, Ticket, TimeReadsHost, check_frame,
+    Samples, SceneHost, Ticket, TimeReadsHost, cache_key, check_frame,
 };
 pub use images::{MAX_IMAGE_SIDE, PluginImage};
 pub use journal::{LogLine, LogPage};
