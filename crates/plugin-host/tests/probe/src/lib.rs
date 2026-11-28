@@ -1747,7 +1747,7 @@ fn make() -> Plugin {
             let args = task.args();
             let layer = args["layer"].as_str().map(String::from);
             let request = craft_plugin::FrameRequest {
-                comp: args["comp"].as_str().map(String::from),
+                scope: args["scope"].as_u64().map(craft_plugin::NodeRef),
                 layer,
                 time: args["time"].as_f64().unwrap_or(0.0),
                 scale: args["scale"].as_f64().unwrap_or(1.0),
@@ -1761,7 +1761,7 @@ fn make() -> Plugin {
         .task("audio", "Read Audio", |task: &Task| {
             let args = task.args();
             let layer = args["layer"].as_str().map(String::from);
-            let request = craft_plugin::AudioRequest { layer, start: 0.0, duration: args["duration"].as_f64().unwrap_or(0.5), rate: 8000, comp: None };
+            let request = craft_plugin::AudioRequest { layer, start: 0.0, duration: args["duration"].as_f64().unwrap_or(0.5), rate: 8000, scope: None };
             let audio = host::audio(request)?;
             let peak = audio.samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
             Ok(json!({"channels": audio.channels, "rate": audio.rate, "len": audio.samples.len(), "peak": peak}))
@@ -1996,8 +1996,8 @@ struct Preview {
 impl Panel for Preview {
     fn ui(&mut self, ui: &mut Ui) {
         ui.text_edit("comp", &mut self.comp, "Composition");
-        let comp = Some(self.comp.clone()).filter(|comp| !comp.is_empty());
-        if ui.frame("view", craft_plugin::FrameRequest { comp, time: 0.0, scale: 0.25, ..Default::default() }, [160.0, 90.0]) {
+        let scope = self.comp.trim().parse().ok().map(craft_plugin::NodeRef);
+        if ui.frame("view", craft_plugin::FrameRequest { scope, time: 0.0, scale: 0.25, ..Default::default() }, [160.0, 90.0]) {
             self.clicks += 1;
         }
         ui.label(&format!("{} clicks", self.clicks));

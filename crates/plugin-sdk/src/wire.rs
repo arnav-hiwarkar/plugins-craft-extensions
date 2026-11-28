@@ -1704,8 +1704,9 @@ pub struct TaskState {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct FrameRequest {
+    /// The node, such as a composition, to render; the app's current one when absent.
     #[serde(default)]
-    pub comp: Option<String>,
+    pub scope: Option<NodeRef>,
     #[serde(default)]
     pub layer: Option<String>,
     pub time: f64,
@@ -1723,8 +1724,9 @@ pub struct AudioRequest {
     pub start: f64,
     pub duration: f64,
     pub rate: u32,
+    /// The node, such as a composition, to hear; the app's current one when absent.
     #[serde(default)]
-    pub comp: Option<crate::doc::CompId>,
+    pub scope: Option<NodeRef>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -2869,6 +2871,20 @@ mod tests {
             too_many.source_at(i as f64);
         }
         assert!(too_many.validate(dci).unwrap_err().contains("at most 4 source frames"));
+    }
+
+    #[test]
+    fn a_command_frame_and_audio_name_app_nodes_by_opaque_numbers() {
+        let invoke = Invoke { scope: Some(NodeRef(7)), selected: vec![NodeRef(1), NodeRef(2)] };
+        let call = Call::Core(CoreCall::Command { command: "go".into(), invoke: invoke.clone() });
+        let wire = serde_json::to_value(&call).unwrap_or_default();
+        assert_eq!(wire, serde_json::json!({"profile": "core", "call": "command", "command": "go", "invoke": {"scope": 7, "selected": [1, 2]}}));
+        let bare: Call = serde_json::from_value(serde_json::json!({"profile": "core", "call": "command", "command": "go"})).unwrap();
+        assert!(matches!(bare, Call::Core(CoreCall::Command { invoke, .. }) if invoke == Invoke::default()));
+        let frame = FrameRequest { scope: Some(NodeRef(7)), time: 1.0, scale: 1.0, ..Default::default() };
+        assert_eq!(serde_json::to_value(&frame).unwrap_or_default()["scope"], 7);
+        let audio = AudioRequest { scope: Some(NodeRef(7)), ..Default::default() };
+        assert_eq!(serde_json::to_value(&audio).unwrap_or_default()["scope"], 7);
     }
 
     #[test]

@@ -17,9 +17,8 @@ pub fn check_frame(request: &FrameRequest) -> Result<(), String> {
     if request.source && request.layer.is_none() {
         return Err("a source frame names its layer".into());
     }
-    let numeric = |name: &Option<String>| name.as_ref().is_none_or(|name| name.parse::<u64>().is_ok());
-    if request.ids && !(numeric(&request.comp) && numeric(&request.layer)) {
-        return Err("a frame asked for by ids names its composition and layer by number".into());
+    if request.ids && !request.layer.as_ref().is_none_or(|name| name.parse::<u64>().is_ok()) {
+        return Err("a frame asked for by ids names its layer by number".into());
     }
     Ok(())
 }

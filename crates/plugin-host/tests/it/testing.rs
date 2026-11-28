@@ -425,13 +425,13 @@ fn the_preview_panel_asks_the_app_for_a_frame_widget_and_never_reads_pixels_itse
     let mut panel = plugin.panel("preview").unwrap();
     let frame = |panel: &craft_plugin_host::testing::PanelTest| {
         panel.widgets().iter().find_map(|widget| match widget {
-            craft_plugin::Widget::Frame { request, size, .. } => Some((request.comp.clone(), request.time, request.scale, *size)),
+            craft_plugin::Widget::Frame { request, size, .. } => Some((request.scope, request.time, request.scale, *size)),
             _ => None,
         })
     };
     assert_eq!(frame(&panel), Some((None, 0.0, 0.25, [160.0, 90.0])));
-    panel.send("Composition", UiEventKind::Text("Shot 2".into())).unwrap();
-    assert_eq!(frame(&panel), Some((Some("Shot 2".into()), 0.0, 0.25, [160.0, 90.0])));
+    panel.send("Composition", UiEventKind::Text("2".into())).unwrap();
+    assert_eq!(frame(&panel), Some((Some(craft_plugin::NodeRef(2)), 0.0, 0.25, [160.0, 90.0])));
     panel.click_frame(0).unwrap();
     panel.click_frame(0).unwrap();
     assert!(panel.texts().contains(&"2 clicks".to_string()), "{:?}", panel.texts());
