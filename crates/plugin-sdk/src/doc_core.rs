@@ -150,7 +150,9 @@ pub enum Unit {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PropType {
-    Number { unit: Unit },
+    Number {
+        unit: Unit,
+    },
     Int,
     Bool,
     Text,
@@ -159,6 +161,7 @@ pub enum PropType {
     Transform,
     Path,
     Enum(Vec<String>),
+    /// A node of this kind, or of one of several kinds written `comp|footage`.
     Ref(String),
     List(Box<PropType>),
     Struct(Vec<PropSpec>),

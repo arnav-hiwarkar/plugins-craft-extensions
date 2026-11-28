@@ -444,3 +444,142 @@ mod lowering {
         );
     }
 }
+
+mod project {
+    use craft_plugin::doc::BezierPath;
+    use craft_plugin::doc::LayerKind;
+    use craft_plugin::doc_core::{DocEdit, DocInfo, DocMade, DocOp, DocRead, DocValue, NodeRef, PropPath, Ref, motion};
+    use craft_plugin_host::doc_check::check_edit;
+    use craft_plugin_host::testing::FakeDoc;
+
+    /// Checks `edit` against the fake document's motion schema, then applies it, as the kit and an app would.
+    fn applied(fake: &mut FakeDoc, edit: &DocEdit) -> Result<Vec<DocMade>, String> {
+        let checked = check_edit(&fake.schema, "test.project", edit, |node| fake.kind_of(node))?;
+        fake.apply_edit(&checked, |_, _| Ok(serde_json::Value::Null))
+    }
+
+    fn create(kind: &str, parent: impl Into<Ref>, props: Vec<(&str, DocValue)>) -> DocOp {
+        DocOp::Create {
+            kind: kind.into(),
+            parent: parent.into(),
+            index: None,
+            props: props.into_iter().map(|(name, value)| (name.into(), value)).collect(),
+        }
+    }
+
+    fn text(text: &str) -> DocValue {
+        DocValue::Text(text.into())
+    }
+
+    fn one(fake: &FakeDoc, read: DocRead) -> DocInfo {
+        fake.read(&[read]).unwrap().remove(0)
+    }
+
+    fn root(fake: &FakeDoc) -> NodeRef {
+        let DocInfo::Node(Some(root)) = one(fake, DocRead::Root) else { panic!("a project") };
+        root.node
+    }
+
+    fn children(fake: &FakeDoc, node: NodeRef) -> Vec<(NodeRef, String)> {
+        let DocInfo::Nodes(nodes) = one(fake, DocRead::Children { node }) else { panic!("nodes") };
+        nodes.into_iter().map(|info| (info.node, info.kind)).collect()
+    }
+
+    fn value(fake: &FakeDoc, node: NodeRef, prop: &str) -> Option<DocValue> {
+        let DocInfo::Values(mut values) = one(fake, DocRead::Get { node, props: vec![PropPath::from(prop)], at: None }) else { panic!("values") };
+        values.remove(0)
+    }
+
+    fn made(made: &[DocMade], step: usize) -> NodeRef {
+        let Some(DocMade::Node(node)) = made.get(step) else { panic!("step {step} made {made:?}") };
+        *node
+    }
+
+    #[test]
+    fn a_deep_duplicate_and_source_swap_is_one_undo_step() {
+        let mut fake = FakeDoc::new();
+        let (project, main) = (root(&fake), NodeRef(fake.comp.id.0));
+        let layer = |name: &str, parent: Ref, source: Option<Ref>| {
+            let mut props = vec![("name", text(name)), ("kind", DocValue::Enum("footage".into()))];
+            props.extend(source.map(|source| ("source", DocValue::Node(Some(source)))));
+            create(motion::LAYER, parent, props)
+        };
+        let mut setup = DocEdit::new("Set Up");
+        let inner = setup.step(create(motion::COMP, project, vec![("name", text("Inner"))]));
+        setup.step(layer("Plate", inner, None));
+        setup.step(layer("Nested", main.into(), Some(inner)));
+        let set_up = applied(&mut fake, &setup).unwrap();
+        let (inner, nested) = (made(&set_up, 0), made(&set_up, 2));
+
+        let mut swap = DocEdit::new("Swap Source");
+        let copy = swap.step(DocOp::Duplicate { node: inner.into(), deep: true });
+        swap.step(DocOp::Set { node: nested.into(), prop: "source".into(), value: DocValue::Node(Some(copy)) });
+        let swapped = applied(&mut fake, &swap).unwrap();
+        let copy = made(&swapped, 0);
+
+        assert_eq!(fake.undo_steps(), ["Set Up", "Swap Source"], "the duplicate and the swap are one undo step");
+        assert_eq!(value(&fake, nested, "source"), Some(DocValue::Node(Some(Ref::Node(copy)))));
+        assert_eq!(value(&fake, copy, "name"), Some(text("Inner copy")));
+        let (inside, copied) = (fake.layers_in(inner), fake.layers_in(copy));
+        assert_eq!((inside.len(), copied.len(), copied[0].name.as_str()), (1, 1, "Plate"));
+        assert_ne!(inside[0].id, copied[0].id, "a deep duplicate makes new layers");
+    }
+
+    #[test]
+    fn precompose_moves_the_layers_and_returns_the_new_comp() {
+        let mut fake = FakeDoc::new();
+        let (project, main) = (root(&fake), NodeRef(fake.comp.id.0));
+        let (a, b) = (fake.add_layer("A", LayerKind::Null), fake.add_layer("B", LayerKind::Null));
+        let mut edit = DocEdit::new("Precompose");
+        let pre = edit.step(create(motion::COMP, project, vec![("name", text("Pre-comp 1"))]));
+        for layer in [a, b] {
+            edit.step(DocOp::Move { node: NodeRef(layer.0).into(), parent: pre, index: None });
+        }
+        edit.step(create(
+            motion::LAYER,
+            main,
+            vec![("name", text("Pre-comp 1")), ("kind", DocValue::Enum("footage".into())), ("source", DocValue::Node(Some(pre)))],
+        ));
+        let done = applied(&mut fake, &edit).unwrap();
+        let (pre, standing) = (made(&done, 0), made(&done, 3));
+        assert_eq!(children(&fake, pre), [(NodeRef(a.0), motion::LAYER.to_string()), (NodeRef(b.0), motion::LAYER.to_string())]);
+        assert_eq!(children(&fake, main), [(standing, motion::LAYER.to_string())]);
+        assert_eq!(value(&fake, standing, "source"), Some(DocValue::Node(Some(Ref::Node(pre)))));
+        assert!(children(&fake, project).contains(&(pre, motion::COMP.to_string())));
+        assert_eq!(fake.undo_steps(), ["Precompose"]);
+
+        let mut into_a_folder = DocEdit::new("File It");
+        let folder = into_a_folder.step(create(motion::FOLDER, project, vec![("name", text("Shots"))]));
+        into_a_folder.step(DocOp::Move { node: pre.into(), parent: folder, index: None });
+        let filed = applied(&mut fake, &into_a_folder).unwrap();
+        assert_eq!(children(&fake, made(&filed, 0)), [(pre, motion::COMP.to_string())]);
+        let wrong =
+            DocEdit { label: "Wrong".into(), ops: vec![DocOp::Move { node: NodeRef(a.0).into(), parent: made(&filed, 0).into(), index: None }] };
+        assert!(applied(&mut fake, &wrong).is_err(), "a layer moves into a comp, not a folder");
+    }
+
+    #[test]
+    fn set_shapes_round_trips_a_shape_tree_read() {
+        let mut fake = FakeDoc::new();
+        let shape = NodeRef(fake.add_layer("Shape", LayerKind::Shape).0);
+        let outline = BezierPath { vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], closed: true, ..BezierPath::default() };
+        let mut edit = DocEdit::new("Draw");
+        let group = edit.step(create(motion::SHAPE_GROUP, shape, vec![("name", text("Group 1"))]));
+        edit.step(create(motion::SHAPE_PATH, group, vec![("name", text("Path 1")), ("path", DocValue::Path(outline.clone()))]));
+        edit.step(create(motion::SHAPE_FILL, group, vec![("name", text("Fill 1")), ("color", DocValue::Color([1.0, 0.5, 0.0, 1.0]))]));
+        let drawn = applied(&mut fake, &edit).unwrap();
+        let group = made(&drawn, 0);
+        assert_eq!(children(&fake, shape), [(group, motion::SHAPE_GROUP.to_string())]);
+        let inside = children(&fake, group);
+        assert_eq!(inside.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>(), [motion::SHAPE_PATH, motion::SHAPE_FILL]);
+        assert_eq!(value(&fake, inside[0].0, "path"), Some(DocValue::Path(outline)));
+        assert_eq!(value(&fake, inside[1].0, "color"), Some(DocValue::Color([1.0, 0.5, 0.0, 1.0])));
+
+        let mut recolour = DocEdit::new("Recolour");
+        recolour.step(DocOp::Set { node: inside[1].0.into(), prop: "color".into(), value: DocValue::Color([0.0, 0.0, 1.0, 1.0]) });
+        applied(&mut fake, &recolour).unwrap();
+        assert_eq!(value(&fake, inside[1].0, "color"), Some(DocValue::Color([0.0, 0.0, 1.0, 1.0])));
+        let refused = DocEdit { label: "Odd".into(), ops: vec![create(motion::SHAPE_FILL, inside[0].0, vec![])] };
+        assert!(applied(&mut fake, &refused).unwrap_err().contains("cannot hold"), "a path holds no fill");
+    }
+}

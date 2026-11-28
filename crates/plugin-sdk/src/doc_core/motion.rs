@@ -21,6 +21,13 @@ pub const EFFECT: &str = "effect";
 pub const MASK: &str = "mask";
 pub const MARKER: &str = "marker";
 pub const EXPRESSION: &str = "expression";
+pub const FOLDER: &str = "folder";
+pub const FOOTAGE: &str = "footage";
+pub const SHAPE_GROUP: &str = "shape-group";
+pub const SHAPE_PATH: &str = "shape-path";
+pub const SHAPE_FILL: &str = "shape-fill";
+pub const SHAPE_STROKE: &str = "shape-stroke";
+const SHAPES: [&str; 4] = [SHAPE_GROUP, SHAPE_PATH, SHAPE_FILL, SHAPE_STROKE];
 
 const COMP_PROPS: [&str; 6] = ["name", "size", "pixel_aspect", "frame_rate", "duration", "work_area"];
 const LAYER_PROPS: [&str; 7] = ["name", "index", "kind", "span", "parent", "selected", "three_d"];
@@ -36,7 +43,7 @@ fn mode_name(mode: MaskMode) -> String {
 /// The kinds, properties and ops this family reads and writes. An app claims the family by listing it in
 /// [`Schema::families`]; [`Schema::covers`] checks the claim.
 pub fn family() -> Vec<KindSpec> {
-    use OpKind::{Create, Delete, Set, SetKeys};
+    use OpKind::{Create, Delete, Duplicate, Move, Set, SetKeys};
     let number = |unit| PropType::Number { unit };
     let spec = |name: &str, props: Vec<PropSpec>, holds: &[&str], ops: &[OpKind]| KindSpec {
         name: name.into(),
@@ -45,14 +52,24 @@ pub fn family() -> Vec<KindSpec> {
         ops: ops.iter().copied().collect(),
     };
     let comp = vec![
-        PropSpec::new("name", PropType::Text),
-        PropSpec::new("size", PropType::Point(2)),
+        PropSpec::new("name", PropType::Text).writable(),
+        PropSpec::new("size", PropType::Point(2)).writable(),
         PropSpec::new("pixel_aspect", number(Unit::Plain)),
-        PropSpec::new("frame_rate", number(Unit::Plain)),
-        PropSpec::new("duration", number(Unit::Seconds)),
+        PropSpec::new("frame_rate", number(Unit::Plain)).writable(),
+        PropSpec::new("duration", number(Unit::Seconds)).writable(),
         PropSpec::new("work_area", PropType::Point(2)),
         PropSpec::new("time", number(Unit::Seconds)),
+        PropSpec::new("background", PropType::Color).writable(),
     ];
+    let file = PropType::Struct(vec![
+        PropSpec::new("path", PropType::Text).writable(),
+        PropSpec::new("digest", PropType::Bytes).writable(),
+        PropSpec::new("size", PropType::Int).writable(),
+    ]);
+    let footage =
+        vec![PropSpec::new("name", PropType::Text).writable(), PropSpec::new("file", file).writable(), PropSpec::new("missing", PropType::Bool)];
+    let shape = |more: Vec<PropSpec>| [vec![PropSpec::new("name", PropType::Text).writable()], more].concat();
+    let shape_ops = [Create, Move, Set, Delete];
     let layer = vec![
         PropSpec::new("name", PropType::Text).writable(),
         PropSpec::new("index", PropType::Int),
@@ -64,6 +81,7 @@ pub fn family() -> Vec<KindSpec> {
         PropSpec::new("solid_colour", PropType::Color).writable(),
         PropSpec::new("solid_size", PropType::Point(2)).writable(),
         PropSpec::new("footage", PropType::Int).writable(),
+        PropSpec::new("source", PropType::Ref(format!("{COMP}|{FOOTAGE}"))).writable(),
     ];
     let mask = vec![
         PropSpec::new("name", PropType::Text).writable(),
@@ -82,8 +100,13 @@ pub fn family() -> Vec<KindSpec> {
         PropSpec::new("comment", PropType::Text).writable(),
     ];
     vec![
-        spec(COMP, comp, &[LAYER, MARKER], &[]),
-        spec(LAYER, layer, &[EFFECT, MASK, MARKER, EXPRESSION], &[Create, Delete, Set, SetKeys]),
+        spec(COMP, comp, &[LAYER, MARKER], &[Create, Duplicate, Move, Set]),
+        spec(
+            LAYER,
+            layer,
+            &[EFFECT, MASK, MARKER, EXPRESSION, SHAPE_GROUP, SHAPE_PATH, SHAPE_FILL, SHAPE_STROKE],
+            &[Create, Delete, Move, Set, SetKeys],
+        ),
         spec(
             EFFECT,
             vec![PropSpec::new("effect", PropType::Text).writable(), PropSpec::new("uid", PropType::Int)],
@@ -93,7 +116,21 @@ pub fn family() -> Vec<KindSpec> {
         spec(MASK, mask, &[], &[Create, Set]),
         spec(MARKER, marker, &[], &[Create]),
         spec(EXPRESSION, expression, &[], &[Create, Delete, Set]),
-        spec(PROJECT, vec![PropSpec::new("path", PropType::Text)], &[COMP], &[]),
+        spec(PROJECT, vec![PropSpec::new("path", PropType::Text)], &[COMP, FOLDER, FOOTAGE], &[]),
+        spec(FOLDER, vec![PropSpec::new("name", PropType::Text).writable()], &[COMP, FOLDER, FOOTAGE], &[Create, Move, Delete]),
+        spec(FOOTAGE, footage, &[], &[Create, Move, Set]),
+        spec(SHAPE_GROUP, shape(Vec::new()), &SHAPES, &shape_ops),
+        spec(SHAPE_PATH, shape(vec![PropSpec::new("path", PropType::Path).writable().animatable()]), &[], &shape_ops),
+        spec(SHAPE_FILL, shape(vec![PropSpec::new("color", PropType::Color).writable().animatable()]), &[], &shape_ops),
+        spec(
+            SHAPE_STROKE,
+            shape(vec![
+                PropSpec::new("color", PropType::Color).writable().animatable(),
+                PropSpec::new("width", number(Unit::Pixels)).writable().animatable(),
+            ]),
+            &[],
+            &shape_ops,
+        ),
     ]
 }
 

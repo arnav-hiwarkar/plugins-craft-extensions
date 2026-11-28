@@ -22,6 +22,18 @@ struct FakeLayer {
     masks: Vec<(u64, MaskPath)>,
     markers: Vec<(u64, Marker)>,
     expressions: BTreeMap<PropPath, u64>,
+    comp: u64,
+    source: Option<u64>,
+}
+
+/// A node the fake document keeps only as its kind and properties: a comp besides the first, a folder, footage or a
+/// shape item.
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    id: u64,
+    kind: String,
+    parent: u64,
+    props: BTreeMap<String, core::DocValue>,
 }
 
 /// An in-memory document with one comp, so a plugin's commands and tasks can read and edit it in tests without the app.
@@ -35,6 +47,7 @@ pub struct FakeDoc {
     pub schema: Schema,
     project: u64,
     layers: Vec<FakeLayer>,
+    items: Vec<Item>,
     markers: Vec<(u64, Marker)>,
     undo: Vec<String>,
     next: u64,
@@ -70,6 +83,7 @@ enum Target {
     Mask(LayerId, u64),
     Marker(Option<LayerId>, u64),
     Expression(LayerId, PropPath),
+    Item(u64),
 }
 
 fn old_path(path: &core::PropPath) -> PropPath {
@@ -119,6 +133,7 @@ impl FakeDoc {
             schema,
             project: 1,
             layers: Vec::new(),
+            items: Vec::new(),
             markers: Vec::new(),
             undo: Vec::new(),
             next: 3,
@@ -136,6 +151,11 @@ impl FakeDoc {
     }
 
     fn push_layer(&mut self, name: &str, kind: &str) -> LayerId {
+        let comp = self.comp.id.0;
+        self.push_layer_in(comp, name, kind)
+    }
+
+    fn push_layer_in(&mut self, comp: u64, name: &str, kind: &str) -> LayerId {
         let id = LayerId(self.fresh());
         let info = LayerInfo {
             id,
@@ -147,7 +167,8 @@ impl FakeDoc {
             selected: false,
             three_d: false,
         };
-        let layer = FakeLayer { info, props: BTreeMap::new(), masks: Vec::new(), markers: Vec::new(), expressions: BTreeMap::new() };
+        let layer =
+            FakeLayer { info, props: BTreeMap::new(), masks: Vec::new(), markers: Vec::new(), expressions: BTreeMap::new(), comp, source: None };
         self.layers.push(layer);
         id
     }
@@ -163,6 +184,11 @@ impl FakeDoc {
 
     pub fn layers(&self) -> Vec<LayerInfo> {
         self.layers.iter().map(|layer| layer.info.clone()).collect()
+    }
+
+    /// The layers of the comp `comp`, the first comp or one made by an edit.
+    pub fn layers_in(&self, comp: NodeRef) -> Vec<LayerInfo> {
+        self.layers.iter().filter(|layer| layer.comp == comp.0).map(|layer| layer.info.clone()).collect()
     }
 
     pub fn prop(&self, layer: LayerId, path: &PropPath) -> Option<&FakeProp> {
@@ -207,6 +233,9 @@ impl FakeDoc {
         if number == self.comp.id.0 {
             return Ok(Target::Comp);
         }
+        if self.items.iter().any(|item| item.id == number) {
+            return Ok(Target::Item(number));
+        }
         if let Some((id, _)) = self.markers.iter().find(|(id, _)| *id == number) {
             return Ok(Target::Marker(None, *id));
         }
@@ -231,8 +260,16 @@ impl FakeDoc {
         Err(format!("node {number} is not in the document"))
     }
 
-    fn kind(target: &Target) -> &'static str {
+    fn kind(&self, target: &Target) -> String {
+        if let Target::Item(id) = target {
+            return self.items.iter().find(|item| item.id == *id).map(|item| item.kind.clone()).unwrap_or_default();
+        }
+        Self::fixed_kind(target).to_string()
+    }
+
+    fn fixed_kind(target: &Target) -> &'static str {
         match target {
+            Target::Item(_) => "",
             Target::Project => motion::PROJECT,
             Target::Comp => motion::COMP,
             Target::Layer(_) => motion::LAYER,
@@ -245,7 +282,7 @@ impl FakeDoc {
 
     /// The kind of `node`, for the kit's schema checks.
     pub fn kind_of(&self, node: NodeRef) -> Option<String> {
-        self.target(node).ok().map(|target| Self::kind(&target).to_string())
+        self.target(node).ok().map(|target| self.kind(&target))
     }
 
     fn info(&self, node: NodeRef) -> Option<NodeInfo> {
@@ -258,8 +295,9 @@ impl FakeDoc {
 
     fn children(&self, target: &Target) -> Result<Vec<u64>, String> {
         Ok(match target {
-            Target::Project => vec![self.comp.id.0],
-            Target::Comp => self.layers.iter().map(|layer| layer.info.id.0).chain(self.markers.iter().map(|(id, _)| *id)).collect(),
+            Target::Project => [self.comp.id.0].into_iter().chain(self.items_under(self.project)).collect(),
+            Target::Comp => self.layers_of(self.comp.id.0).chain(self.markers.iter().map(|(id, _)| *id)).collect(),
+            Target::Item(id) => self.items_under(*id).chain(self.layers_of(*id)).collect(),
             Target::Layer(id) => {
                 let layer = self.layer(*id)?;
                 let effects = Self::effects(layer).map(|(_, prop)| prop.uid);
@@ -267,7 +305,7 @@ impl FakeDoc {
                 let markers = layer.markers.iter().map(|(marker, _)| *marker);
                 let expressions =
                     layer.expressions.iter().filter(|(path, _)| !path.0.iter().any(|seg| matches!(seg, PropSeg::Uid(_)))).map(|(_, id)| *id);
-                effects.chain(masks).chain(markers).chain(expressions).collect()
+                effects.chain(masks).chain(markers).chain(expressions).chain(self.items_under(id.0)).collect()
             }
             Target::Effect(id, effect) => {
                 let layer = self.layer(*id)?;
@@ -286,7 +324,9 @@ impl FakeDoc {
         Ok(match target {
             Target::Project => None,
             Target::Comp => Some(self.project),
-            Target::Layer(_) | Target::Marker(None, _) => Some(self.comp.id.0),
+            Target::Item(id) => self.items.iter().find(|item| item.id == *id).map(|item| item.parent),
+            Target::Layer(id) => Some(self.layer(*id)?.comp),
+            Target::Marker(None, _) => Some(self.comp.id.0),
             Target::Effect(layer, _) | Target::Mask(layer, _) | Target::Marker(Some(layer), _) => Some(layer.0),
             Target::Expression(layer, path) => {
                 let found = self.layer(*layer)?;
@@ -294,6 +334,14 @@ impl FakeDoc {
                 Some(effect.map_or(layer.0, |(_, prop)| prop.uid))
             }
         })
+    }
+
+    fn items_under(&self, parent: u64) -> impl Iterator<Item = u64> + '_ {
+        self.items.iter().filter(move |item| item.parent == parent).map(|item| item.id)
+    }
+
+    fn layers_of(&self, comp: u64) -> impl Iterator<Item = u64> + '_ {
+        self.layers.iter().filter(move |layer| layer.comp == comp).map(|layer| layer.info.id.0)
     }
 
     fn props_struct(layer: &FakeLayer, under: &PropPath) -> BTreeMap<String, core::DocValue> {
@@ -320,6 +368,7 @@ impl FakeDoc {
         let pair = |pair: [f64; 2]| Some(core::DocValue::Point(pair.to_vec()));
         Ok(match target {
             Target::Project => None,
+            Target::Item(id) => self.items.iter().find(|item| item.id == *id).and_then(|item| item.props.get(&name).cloned()),
             Target::Comp => match name.as_str() {
                 "name" => text(&self.comp.name),
                 "size" => pair(self.comp.size.map(f64::from)),
@@ -341,6 +390,7 @@ impl FakeDoc {
                     "parent" => Some(node_value(info.parent.map(|parent| NodeRef(parent.0)))),
                     "selected" => Some(core::DocValue::Bool(self.selection.layers.contains(id))),
                     "three_d" => Some(core::DocValue::Bool(info.three_d)),
+                    "source" => Some(node_value(layer.source.map(NodeRef))),
                     _ => layer.props.get(&old_path(prop)).and_then(|found| found.value.as_ref()).map(motion::value),
                 }
             }
@@ -523,8 +573,43 @@ impl FakeDoc {
             Some(core::DocValue::Number(number)) => Ok(*number),
             _ => Err(format!("a new {kind} needs `{name}`")),
         };
+        let source = match prop("source") {
+            Some(core::DocValue::Node(Some(core::Ref::Node(node)))) => Some(node.0),
+            _ => None,
+        };
         match (kind, parent) {
-            (motion::LAYER, Target::Comp) => Ok(NodeRef(self.push_layer(&text("name")?, &text("kind")?).0)),
+            (motion::LAYER, comp @ (Target::Comp | Target::Item(_))) => {
+                let comp = match comp {
+                    Target::Item(id) if self.kind(&Target::Item(id)) == motion::COMP => id,
+                    Target::Item(_) => return Err("a layer goes in a comp".into()),
+                    _ => self.comp.id.0,
+                };
+                let layer = self.push_layer_in(comp, &text("name")?, &text("kind")?);
+                self.layer_mut(layer)?.source = source;
+                Ok(NodeRef(layer.0))
+            }
+            (
+                motion::COMP
+                | motion::FOLDER
+                | motion::FOOTAGE
+                | motion::SHAPE_GROUP
+                | motion::SHAPE_PATH
+                | motion::SHAPE_FILL
+                | motion::SHAPE_STROKE,
+                under,
+            ) => {
+                let parent = match under {
+                    Target::Project => self.project,
+                    Target::Comp => self.comp.id.0,
+                    Target::Layer(layer) => layer.0,
+                    Target::Item(id) => id,
+                    _ => return Err(format!("the fake document cannot make a {kind} there")),
+                };
+                let props = props.iter().map(|(path, value)| Ok((motion::prop_text(path)?, value.clone()))).collect::<Result<_, String>>()?;
+                let id = self.fresh();
+                self.items.push(Item { id, kind: kind.into(), parent, props });
+                Ok(NodeRef(id))
+            }
             (motion::EFFECT, Target::Layer(layer)) => Ok(NodeRef(self.add_effect(layer, &text("effect")?)?.0)),
             (motion::MASK, Target::Layer(layer)) => {
                 let mut mask = MaskPath::default();
@@ -560,6 +645,40 @@ impl FakeDoc {
         }
     }
 
+    fn duplicate(&mut self, target: Target, deep: bool) -> Result<NodeRef, String> {
+        let (comp, mut props) = match target {
+            Target::Comp => {
+                let info = &self.comp;
+                let props = BTreeMap::from([
+                    ("name".to_string(), core::DocValue::Text(info.name.clone())),
+                    ("size".to_string(), core::DocValue::Point(info.size.map(f64::from).to_vec())),
+                    ("frame_rate".to_string(), core::DocValue::Number(info.frame_rate)),
+                    ("duration".to_string(), core::DocValue::Number(info.duration)),
+                ]);
+                (info.id.0, props)
+            }
+            Target::Item(id) if self.kind(&Target::Item(id)) == motion::COMP => {
+                let item = self.items.iter().find(|item| item.id == id).ok_or(format!("no node {id}"))?;
+                (id, item.props.clone())
+            }
+            _ => return Err("the fake document duplicates comps only".into()),
+        };
+        if let Some(core::DocValue::Text(name)) = props.get_mut("name") {
+            name.push_str(" copy");
+        }
+        let copy = self.fresh();
+        self.items.push(Item { id: copy, kind: motion::COMP.into(), parent: self.project, props });
+        if deep {
+            let layers: Vec<FakeLayer> = self.layers.iter().filter(|layer| layer.comp == comp).cloned().collect();
+            for mut layer in layers {
+                layer.info.id = LayerId(self.fresh());
+                layer.comp = copy;
+                self.layers.push(layer);
+            }
+        }
+        Ok(NodeRef(copy))
+    }
+
     fn apply(
         &mut self,
         op: &core::DocOp,
@@ -570,7 +689,30 @@ impl FakeDoc {
         match op {
             core::DocOp::Create { kind, parent, props, .. } => {
                 let parent = found(self, parent)?;
-                return self.create(kind, parent, props).map(core::DocMade::Node);
+                let resolve = |value: &core::DocValue| match value {
+                    core::DocValue::Node(Some(node)) => Self::node(made, node).map(|node| core::DocValue::Node(Some(core::Ref::Node(node)))),
+                    other => Ok(other.clone()),
+                };
+                let props = props.iter().map(|(path, value)| Ok((path.clone(), resolve(value)?))).collect::<Result<Vec<_>, String>>()?;
+                return self.create(kind, parent, &props).map(core::DocMade::Node);
+            }
+            core::DocOp::Duplicate { node, deep } => return self.duplicate(found(self, node)?, *deep).map(core::DocMade::Node),
+            core::DocOp::Move { node, parent, .. } => {
+                let parent = Self::node(made, parent)?.0;
+                match found(self, node)? {
+                    Target::Layer(layer) => {
+                        let into_a_comp = parent == self.comp.id.0 || self.kind_of(NodeRef(parent)).as_deref() == Some(motion::COMP);
+                        if !into_a_comp {
+                            return Err("a layer moves into a comp".into());
+                        }
+                        self.layer_mut(layer)?.comp = parent;
+                    }
+                    Target::Item(id) => {
+                        let item = self.items.iter_mut().find(|item| item.id == id).ok_or(format!("no node {id}"))?;
+                        item.parent = parent;
+                    }
+                    _ => return Err("the fake document moves layers and project items only".into()),
+                }
             }
             core::DocOp::Set { node, prop, value } => match (found(self, node)?, motion::prop_text(prop)?.as_str(), value) {
                 (Target::Layer(layer), "name", core::DocValue::Text(name)) => self.layer_mut(layer)?.info.name = name.clone(),
@@ -597,6 +739,14 @@ impl FakeDoc {
                     motion::write_mask(mask, name, value)?;
                 }
                 (Target::Expression(layer, path), "text", core::DocValue::Text(text)) => self.prop_at(layer, path)?.expression = Some(text.clone()),
+                (Target::Layer(layer), "source", core::DocValue::Node(source)) => {
+                    let source = source.as_ref().map(|source| Self::node(made, source)).transpose()?;
+                    self.layer_mut(layer)?.source = source.map(|source| source.0);
+                }
+                (Target::Item(id), name, value) => {
+                    let item = self.items.iter_mut().find(|item| item.id == id).ok_or(format!("no node {id}"))?;
+                    item.props.insert(name.to_string(), value.clone());
+                }
                 (target, _, value) => {
                     let value = motion::motion_value(value).ok_or("the fake document keeps motion values only")?;
                     self.written(target, prop)?.value = Some(value);
@@ -639,6 +789,7 @@ impl FakeDoc {
                         }
                     }
                 }
+                Target::Item(id) => self.items.retain(|item| item.id != id),
                 Target::Expression(layer, path) => {
                     self.prop_at(layer, path.clone())?.expression = None;
                     self.layer_mut(layer)?.expressions.remove(&path);

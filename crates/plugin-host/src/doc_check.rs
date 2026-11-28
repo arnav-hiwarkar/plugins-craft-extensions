@@ -94,7 +94,10 @@ impl<'a, K: Fn(NodeRef) -> Option<String>> Check<'a, K> {
             | (PropType::Ref(_), DocValue::Node(None)) => true,
             (PropType::Point(size), DocValue::Point(point)) => point.len() == usize::from(*size),
             (PropType::Enum(options), DocValue::Enum(chosen)) => options.contains(chosen),
-            (PropType::Ref(kind), DocValue::Node(Some(node))) => self.node(node)?.name == *kind,
+            (PropType::Ref(kind), DocValue::Node(Some(node))) => {
+                let found = &self.node(node)?.name;
+                kind.split('|').any(|one| one == found)
+            }
             (PropType::List(item), DocValue::List(values)) => return values.iter().try_for_each(|value| self.fits(item, value)),
             (PropType::Struct(fields), DocValue::Struct(values)) => {
                 return values.iter().try_for_each(|(name, value)| {
