@@ -1053,3 +1053,45 @@ fn map_ops_follow_the_lane_rules_the_gpu_must_match() {
     assert_eq!(run_map(Map::build(|m| m.src().lut(ramp(m)))), [[0.0, 1.0, 0.0, 1.0], [0.25, 0.75, 0.5, 1.0]], "lane 0, clamped, linear");
     assert_eq!(run_map(Map::build(|m| m.src().clamp(0.0, 1.0).fract())), [[0.0, 0.0, 0.0, 0.0], [0.25, 0.0, 0.0, 0.5]]);
 }
+
+fn one_step(plan: &Plan) -> super::GpuStep {
+    match lower(plan, SIZE).0.as_slice() {
+        [Lowered::Host(step)] => step.clone(),
+        other => panic!("one host step: {other:?}"),
+    }
+}
+
+#[test]
+fn a_map_lowers_to_one_pointwise_step_and_a_param_change_builds_no_new_wgsl() {
+    let plan = |levels: f32, table: Vec<Pixel>| {
+        let map = Map::build(|m| {
+            let t = m.table(table);
+            let p = m.src();
+            ((p * levels + 0.5).floor() / levels).mix(p.lut(t), m.splat(levels / 100.0)).rgb_with_alpha_of(p)
+        });
+        Plan::new().pass(PlanPass::map(PlanImage::Source, PlanImage::Output, map))
+    };
+    let first = one_step(&plan(4.0, vec![[0.0; 4], [1.0; 4]]));
+    assert_eq!(first.entry, "craft_pointwise");
+    let builds = crate::Counters::snapshot().wgsl_builds;
+    let second = one_step(&plan(7.0, vec![[0.0; 4], [0.2; 4], [0.9; 4]]));
+    assert_eq!(crate::Counters::snapshot().wgsl_builds, builds, "new constants and a longer table build no WGSL");
+    assert_eq!((second.wgsl == first.wgsl, second.key == first.key), (true, true));
+    assert_ne!(second.data, first.data);
+}
+
+#[test]
+fn map_wgsl_defines_div_by_zero_and_negative_sqrt_like_the_cpu() {
+    let map = Map::build(|m| {
+        let p = m.src();
+        (p / p.swizzle([1, 0, 2, 3])).sqrt() + (m.splat(1.0) / p).sqrt()
+    });
+    let guarded: Vec<usize> =
+        map.code.iter().enumerate().filter(|(_, op)| matches!(op, craft_plugin::Op::Div(..) | craft_plugin::Op::Sqrt(_))).map(|(i, _)| i).collect();
+    assert_eq!(guarded.len(), 4);
+    let step = one_step(&Plan::new().pass(PlanPass::map(PlanImage::Source, PlanImage::Output, map)));
+    for i in guarded {
+        let line = step.wgsl.lines().find(|line| line.trim_start().starts_with(&format!("let m0_{i} = "))).unwrap_or_default();
+        assert!(line.contains("select("), "op {i} has no guard: {line:?}\n{}", step.wgsl);
+    }
+}

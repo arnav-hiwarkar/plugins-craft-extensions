@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::sync::{Mutex, PoisonError};
 
-use craft_plugin::{BlendMode, Encoding, Filter, HostKernel, Measure, Negatives, Plan, PlanImage, PlanPass, Taps};
+use craft_plugin::{BlendMode, Encoding, Filter, HostKernel, Map, Measure, Negatives, Op as MapOp, Plan, PlanImage, PlanPass, Taps};
 
 use super::flow::{FlowOp, Slot, flow_steps};
 use super::fuse::{Fused, Op, Ref, Step, live_after, steps};
@@ -234,6 +234,10 @@ fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> 
                     Form::HslRange
                 }
                 HostKernel::LightAlpha => Form::LightAlpha,
+                HostKernel::Map(map) => {
+                    map_data(map, &mut data);
+                    Form::Map(map.code.clone())
+                }
                 HostKernel::Blur { .. }
                 | HostKernel::Resample { .. }
                 | HostKernel::Convolve { .. }
@@ -243,8 +247,7 @@ fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> 
                 | HostKernel::DirectionalBlur { .. }
                 | HostKernel::Bilateral { .. }
                 | HostKernel::Splat { .. }
-                | HostKernel::Flow { .. }
-                | HostKernel::Map(_) => Form::Keep,
+                | HostKernel::Flow { .. } => Form::Keep,
             };
             Piece { form, src: op.src, aux: op.aux, at }
         })
@@ -263,7 +266,7 @@ fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Form {
     Blend(BlendMode),
     Curves,
@@ -276,10 +279,11 @@ enum Form {
     Noise,
     HslRange,
     LightAlpha,
+    Map(Vec<MapOp>),
     Keep,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Piece {
     form: Form,
     src: Ref,
@@ -339,8 +343,8 @@ fn source(shape: &Shape) -> String {
     }
     for (k, piece) in shape.ops.iter().enumerate() {
         let (v, t, at) = (value(piece.src), piece.aux.map_or_else(|| "vec4<f32>(0.0)".to_string(), value), piece.at);
-        let expr = match piece.form {
-            Form::Blend(mode) => format!("craft_amount({v}, {}, craft_data({at}u))", blended(mode, &v, &t)),
+        let expr = match &piece.form {
+            Form::Blend(mode) => format!("craft_amount({v}, {}, craft_data({at}u))", blended(*mode, &v, &t)),
             Form::Curves => format!("craft_curves({at}u, {v})"),
             Form::Matrix => format!("craft_matrix({at}u, {v})"),
             Form::ToLinear => format!("craft_linear({v})"),
@@ -360,12 +364,106 @@ fn source(shape: &Shape) -> String {
             Form::Noise => format!("craft_noise({at}u, id.xy)"),
             Form::HslRange => format!("craft_hsl_range({at}u, {v})"),
             Form::LightAlpha => format!("craft_light_alpha({v})"),
+            Form::Map(code) => map_source(&mut wgsl, code, k, &v, &t, at),
             Form::Keep => v,
         };
         let _ = writeln!(wgsl, "    let v{k} = {expr};");
     }
     let _ = writeln!(wgsl, "    store(id.xy, v{});\n}}", shape.ops.len() - 1);
     wgsl
+}
+
+fn map_data(map: &Map, data: &mut Vec<f32>) {
+    let header = data.len() + 1 + 4 * map.consts.len();
+    data.push(header as f32);
+    data.extend(map.consts.iter().flatten());
+    let mut next = header + map.tables.len();
+    for table in &map.tables {
+        data.push(next as f32);
+        next += 1 + 4 * table.len();
+    }
+    for table in &map.tables {
+        data.push(table.len() as f32);
+        data.extend(table.iter().flatten());
+    }
+}
+
+fn map_source(wgsl: &mut String, code: &[MapOp], k: usize, src: &str, aux: &str, at: usize) -> String {
+    let reg = |r: u16| format!("m{k}_{r}");
+    let zero = "vec4<f32>(0.0)";
+    for (i, op) in code.iter().enumerate() {
+        let expr = match *op {
+            MapOp::Src => src.to_string(),
+            MapOp::Aux => aux.to_string(),
+            MapOp::Pos => "vec4<f32>(vec2<f32>(p) + 0.5, 0.0, 0.0)".to_string(),
+            MapOp::Const(c) => {
+                let first = at + 1 + 4 * usize::from(c);
+                format!("vec4<f32>(craft_data({first}u), craft_data({}u), craft_data({}u), craft_data({}u))", first + 1, first + 2, first + 3)
+            }
+            MapOp::Add(a, b) => format!("{} + {}", reg(a), reg(b)),
+            MapOp::Sub(a, b) => format!("{} - {}", reg(a), reg(b)),
+            MapOp::Mul(a, b) => format!("{} * {}", reg(a), reg(b)),
+            MapOp::Div(a, b) => {
+                let (a, b) = (reg(a), reg(b));
+                format!("select({a} / {b}, {zero}, {b} == {zero})")
+            }
+            MapOp::Min(a, b) => format!("min({}, {})", reg(a), reg(b)),
+            MapOp::Max(a, b) => format!("max({}, {})", reg(a), reg(b)),
+            MapOp::Pow(a, b) => {
+                let (a, b) = (reg(a), reg(b));
+                let base = format!("select({zero}, {a}, {a} >= {zero})");
+                format!("select(select(pow({base}, {b}), {zero}, {base} == {zero}), vec4<f32>(1.0), {b} == {zero})")
+            }
+            MapOp::Step(e, x) => format!("select({zero}, vec4<f32>(1.0), {} >= {})", reg(x), reg(e)),
+            MapOp::Floor(a) => format!("floor({})", reg(a)),
+            MapOp::Fract(a) => {
+                let a = reg(a);
+                format!("{a} - floor({a})")
+            }
+            MapOp::Abs(a) => format!("abs({})", reg(a)),
+            MapOp::Sqrt(a) => {
+                let a = reg(a);
+                format!("sqrt(select({zero}, {a}, {a} >= {zero}))")
+            }
+            MapOp::Exp(a) => format!("exp({})", reg(a)),
+            MapOp::Sin(a) => format!("sin({})", reg(a)),
+            MapOp::Cos(a) => format!("cos({})", reg(a)),
+            MapOp::Clamp(v, lo, hi) => format!("min(max({}, {}), {})", reg(v), reg(lo), reg(hi)),
+            MapOp::Mix(a, b, t) => {
+                let a = reg(a);
+                format!("{a} + ({} - {a}) * {}", reg(b), reg(t))
+            }
+            MapOp::Dot3(a, b) => format!("vec4<f32>(dot({}.xyz, {}.xyz))", reg(a), reg(b)),
+            MapOp::Length2(a) => {
+                let a = reg(a);
+                format!("vec4<f32>(sqrt(dot({a}.xy, {a}.xy)))")
+            }
+            MapOp::Swizzle(a, picks) => {
+                let a = reg(a);
+                let lane = |pick: u8| match pick {
+                    0..=3 => format!("{a}[{pick}]"),
+                    5 => "1.0".to_string(),
+                    _ => "0.0".to_string(),
+                };
+                format!("vec4<f32>({}, {}, {}, {})", lane(picks[0]), lane(picks[1]), lane(picks[2]), lane(picks[3]))
+            }
+            MapOp::Merge(a, b, mask) => {
+                let [x, y, z, w] = [0, 1, 2, 3].map(|c| mask >> c & 1 == 1);
+                format!("select({}, {}, vec4<bool>({x}, {y}, {z}, {w}))", reg(a), reg(b))
+            }
+            MapOp::Lut(a, table) => {
+                let _ = writeln!(wgsl, "    let m{k}_{i}t = u32(craft_data(u32(craft_data({at}u)) + {table}u));");
+                let curve = |c: u8| format!("craft_curve(m{k}_{i}t + 1u, u32(craft_data(m{k}_{i}t)), {c}u, {}.x)", reg(a));
+                format!("vec4<f32>({}, {}, {}, {})", curve(0), curve(1), curve(2), curve(3))
+            }
+            MapOp::Sample(r) => {
+                let _ = writeln!(wgsl, "    let m{k}_{i}q = floor(vec2<f32>(p) + 0.5 + {}.xy);", reg(r));
+                format!("select({zero}, texel(src, vec2<i32>(m{k}_{i}q)), all(abs(m{k}_{i}q) < vec2<f32>(16777216.0)))")
+            }
+        };
+        let _ = writeln!(wgsl, "    let m{k}_{i} = {expr};");
+    }
+    code.len().checked_sub(1).map_or_else(|| zero.to_string(), |last| format!("m{k}_{last}"))
 }
 
 fn value(r: Ref) -> String {
