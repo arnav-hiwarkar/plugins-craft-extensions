@@ -52,7 +52,7 @@ impl From<serde_json::Error> for Error {
 
 type CommandFn = Box<dyn Fn(&Invoke) -> Result<()> + Send + Sync>;
 type TaskFn = Box<dyn Fn(&Task) -> Result<serde_json::Value> + Send + Sync>;
-type HookFn = Box<dyn Fn(&str) -> Result<HookReply> + Send + Sync>;
+type HookFn = Box<dyn Fn(&str, &[String]) -> Result<HookReply> + Send + Sync>;
 
 pub struct Task {
     args: serde_json::Value,
@@ -164,8 +164,13 @@ impl Plugin {
         self
     }
 
-    /// Asks the plugin before the app saves or exports to a path. Declaring the same kind twice keeps the last one.
-    pub fn hook(mut self, kind: HookKind, run: impl Fn(&str) -> Result<HookReply> + Send + Sync + 'static) -> Self {
+    /// Asks the plugin at a moment of the app, with the project or export path. Declaring the same kind twice keeps the last one.
+    pub fn hook(self, kind: HookKind, run: impl Fn(&str) -> Result<HookReply> + Send + Sync + 'static) -> Self {
+        self.hook_files(kind, move |path, _| run(path))
+    }
+
+    /// [`Plugin::hook`] that also reads the files the moment names, such as the outputs of [`HookKind::AfterRender`].
+    pub fn hook_files(mut self, kind: HookKind, run: impl Fn(&str, &[String]) -> Result<HookReply> + Send + Sync + 'static) -> Self {
         self.hooks.retain(|(declared, _)| *declared != kind);
         self.hooks.push((kind, Box::new(run)));
         self.last = Last::Nothing;
@@ -390,9 +395,9 @@ impl Plugin {
                 self.find_effect(&effect)?.migrate(from, &mut values);
                 json(&values)
             }
-            Call::Core(CoreCall::Hook { kind, path }) => {
+            Call::Core(CoreCall::Hook { kind, path, files }) => {
                 let (_, run) = self.hooks.iter().find(|(declared, _)| *declared == kind).ok_or_else(|| Error(format!("no hook {kind:?}")))?;
-                json(&run(&path)?)
+                json(&run(&path, &files)?)
             }
             Call::Core(CoreCall::Tool { tool, event }) => {
                 let (_, state) = self.tools.iter().find(|(spec, _)| spec.id == tool).ok_or_else(|| Error(format!("no tool `{tool}`")))?;
@@ -734,14 +739,15 @@ mod tests {
         });
         assert_eq!(plugin.contributions().hooks, [HookKind::BeforeExport]);
         let ask = |kind, path: &str| {
-            let call = Call::Core(CoreCall::Hook { kind, path: path.into() });
+            let call = Call::Core(CoreCall::Hook { kind, path: path.into(), files: Vec::new() });
             String::from_utf8(plugin.dispatch(&serde_json::to_vec(&call).unwrap_or_default(), &mut [])).unwrap_or_default()
         };
         assert_eq!(ask(HookKind::BeforeExport, "/out/a.mov"), r#"{"ok":{"reply":"continue"}}"#);
         assert_eq!(ask(HookKind::BeforeExport, "/out/a.gif"), r#"{"ok":{"reason":"GIF drops the alpha this comp needs","reply":"veto"}}"#);
         assert_eq!(ask(HookKind::BeforeSave, "/p.ec"), r#"{"err":"no hook BeforeSave"}"#);
         assert_eq!(
-            serde_json::to_string(&Call::Core(CoreCall::Hook { kind: HookKind::BeforeSave, path: "/p.ec".into() })).unwrap_or_default(),
+            serde_json::to_string(&Call::Core(CoreCall::Hook { kind: HookKind::BeforeSave, path: "/p.ec".into(), files: Vec::new() }))
+                .unwrap_or_default(),
             r#"{"profile":"core","call":"hook","kind":"before_save","path":"/p.ec"}"#
         );
     }

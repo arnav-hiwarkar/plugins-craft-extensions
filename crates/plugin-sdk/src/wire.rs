@@ -62,6 +62,9 @@ pub enum CoreCall {
     Hook {
         kind: HookKind,
         path: String,
+        /// The files an [`HookKind::AfterRender`] wrote; empty for the other kinds.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
 }
 
@@ -98,6 +101,9 @@ pub struct Invoke {
 pub enum HookKind {
     BeforeSave,
     BeforeExport,
+    AfterOpen,
+    BeforeClose,
+    AfterRender,
 }
 
 /// A plugin's answer to [`CoreCall::Hook`]. A veto stops an export; a save always goes ahead and shows the reason.

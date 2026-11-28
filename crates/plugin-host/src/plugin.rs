@@ -181,6 +181,7 @@ pub(crate) enum Instance {
     Main,
     Tool,
     Pooled,
+    Hook,
 }
 
 pub(crate) enum Io<'a> {
@@ -369,10 +370,16 @@ impl Plugin {
 
     /// Asks the plugin before a save or export to `path`. A plugin that did not declare `kind` is not called.
     pub fn hook(&self, host: &mut dyn Host, kind: HookKind, path: &str) -> Result<HookReply, PluginError> {
+        self.hook_files(host, kind, path, &[])
+    }
+
+    /// [`Plugin::hook`] naming the files the moment made, such as the outputs of [`HookKind::AfterRender`]. Each hook
+    /// call runs on a fresh instance of its own, so it never waits on a panel or command call and keeps no state.
+    pub fn hook_files(&self, host: &mut dyn Host, kind: HookKind, path: &str, files: &[String]) -> Result<HookReply, PluginError> {
         if !self.contributions.hooks.contains(&kind) {
             return Ok(HookReply::Continue);
         }
-        self.call(&Call::Core(CoreCall::Hook { kind, path: path.into() }), None, host)
+        self.call(&Call::Core(CoreCall::Hook { kind, path: path.into(), files: files.to_vec() }), None, host)
     }
 
     /// Whether `effect` declares that it changes nothing at these param values, so its input can be used as is.
@@ -992,7 +999,7 @@ fn what(call: &Call) -> String {
         Call::Core(CoreCall::Tool { tool, .. }) => format!("tool `{tool}`"),
         Call::Raster(RasterCall::Button { effect, param, .. }) => format!("button `{param}` of effect `{effect}`"),
         Call::Core(CoreCall::Migrate { effect, from, .. }) => format!("migration of effect `{effect}` from state version {from}"),
-        Call::Core(CoreCall::Hook { kind, path }) => format!("{kind:?} hook for `{path}`"),
+        Call::Core(CoreCall::Hook { kind, path, .. }) => format!("{kind:?} hook for `{path}`"),
     }
 }
 
@@ -1008,8 +1015,8 @@ fn origin(call: &Call, level: u32) -> (Origin, Instance) {
         | Call::Core(CoreCall::Controls { .. })
         | Call::Core(CoreCall::Command { .. })
         | Call::Raster(RasterCall::Button { .. })
-        | Call::Core(CoreCall::Migrate { .. })
-        | Call::Core(CoreCall::Hook { .. }) => (Origin::Interactive, Instance::Main),
+        | Call::Core(CoreCall::Migrate { .. }) => (Origin::Interactive, Instance::Main),
+        Call::Core(CoreCall::Hook { .. }) => (Origin::Interactive, Instance::Hook),
         Call::Core(CoreCall::Tool { .. }) => (Origin::Interactive, Instance::Tool),
         Call::Raster(RasterCall::Overlay { .. }) | Call::Raster(RasterCall::Drag { .. }) => (Origin::Interactive, Instance::Pooled),
         Call::Raster(RasterCall::Layout { .. })

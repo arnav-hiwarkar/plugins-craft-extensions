@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use craft_plugin::math;
 use craft_plugin::prelude::*;
-use craft_plugin::{ListEvent, ListOptions};
+use craft_plugin::{HookKind, HookReply, ListEvent, ListOptions};
 use serde_json::json;
 
 struct Invert;
@@ -1524,8 +1524,23 @@ impl Effect for Lookout {
     }
 }
 
+static HEARD: AtomicU32 = AtomicU32::new(0);
+
+fn heard(kind: HookKind) -> impl Fn(&str, &[String]) -> Result<HookReply> {
+    move |path, files| {
+        let count = HEARD.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(HookReply::Veto { reason: format!("{kind:?} {path} {files:?} heard {count}") })
+    }
+}
+
 fn make() -> Plugin {
-    Plugin::new()
+    let hooks = [HookKind::BeforeSave, HookKind::BeforeExport, HookKind::AfterOpen, HookKind::BeforeClose, HookKind::AfterRender];
+    let plugin = hooks.into_iter().fold(Plugin::new(), |plugin, kind| plugin.hook_files(kind, heard(kind)));
+    plugin
+        .command("hear", "Hear", || {
+            HEARD.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
         .effect(Invert)
         .effect(Tinted)
         .effect(Renamed)

@@ -291,6 +291,7 @@ impl Engine {
             }
             #[cfg(feature = "testing")]
             Kind::Static(plugin) => Ok(test_guest(plugin, request, io, &mut cx)),
+            Kind::Wasm { module, .. } if instance == Instance::Hook => module.instantiate()?.call(request, io, &mut cx, budget, cancel),
             Kind::Wasm { module, main, tool, .. } if instance != Instance::Pooled => {
                 let kept = if instance == Instance::Tool { tool } else { main };
                 let mut slot = kept.lock().map_err(|_| PluginError::Trap("an earlier call panicked".into()))?;

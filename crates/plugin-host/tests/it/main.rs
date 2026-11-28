@@ -1696,6 +1696,36 @@ fn an_effect_with_a_parameter_id_ten_thousand_groups_deep_is_refused_at_load_wit
     );
 }
 
+#[test]
+fn a_hook_receives_its_kind_and_path() {
+    use craft_plugin::{HookKind, HookReply};
+    each_kind(|kind| {
+        let loaded = load(kind, &[]);
+        let mut host = Recorder::default();
+        command(&loaded, "hear", &mut host).unwrap();
+        command(&loaded, "hear", &mut host).unwrap();
+        let said = |reply: Result<HookReply, PluginError>| match reply {
+            Ok(HookReply::Veto { reason }) => reason,
+            other => format!("{other:?}"),
+        };
+        for (hook, path) in [
+            (HookKind::BeforeSave, "/p.ec"),
+            (HookKind::BeforeExport, "/out/a.mov"),
+            (HookKind::AfterOpen, "/p.ec"),
+            (HookKind::BeforeClose, "/p.ec"),
+        ] {
+            let reason = said(loaded.plugin.hook(&mut host, hook, path));
+            assert!(reason.starts_with(&format!("{hook:?} {path} [] heard")), "{kind:?}: {reason}");
+        }
+        let files = ["/out/a.0001.exr".to_string(), "/out/a.0002.exr".to_string()];
+        let reason = said(loaded.plugin.hook_files(&mut host, HookKind::AfterRender, "/p.ec", &files));
+        assert!(reason.starts_with(r#"AfterRender /p.ec ["/out/a.0001.exr", "/out/a.0002.exr"] heard"#), "{kind:?}: {reason}");
+        if kind == Kind::Wasm {
+            assert!(reason.ends_with("heard 1"), "a hook runs on a fresh instance that never saw the commands: {reason}");
+        }
+    });
+}
+
 struct SlidersOnly;
 
 impl craft_plugin_host::Offer for SlidersOnly {
