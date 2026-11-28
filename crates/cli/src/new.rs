@@ -59,6 +59,9 @@ fn plugin() -> Plugin {
 craft_plugin::export!(plugin);
 "#;
 
+/// The start of every id `craft-ext new` writes; the author replaces it with their own.
+pub(crate) const PLACEHOLDER_ID: &str = "com.example.";
+
 pub(crate) fn run(name: &str) -> Result<()> {
     if name.len() > 40
         || !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -72,7 +75,7 @@ pub(crate) fn run(name: &str) -> Result<()> {
     let title = name.split('-').map(|word| word[..1].to_ascii_uppercase() + &word[1..]).collect::<Vec<_>>().join(" ");
     let manifest = serde_json::json!({
         "api": API,
-        "id": format!("com.example.{name}"),
+        "id": format!("{PLACEHOLDER_ID}{name}"),
         "name": title,
         "version": "0.1.0",
         "description": "Tints the layer.",
