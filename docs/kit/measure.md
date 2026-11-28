@@ -17,10 +17,20 @@ call counts need the `testing` feature, because naming a call parses its request
 | `pixels_to_plugin`, `pixels_from_plugin` | `runtime::pixels`: pixels staged into plugin memory and copied back out |
 | `bytes_to_plugin`, `bytes_from_plugin` | the above as bytes, plus call requests and replies, host-call requests, replies and their data |
 | `plan_steps`, `fused_passes`, `host_kernel_passes`, `plugin_passes` | `Plugin::run_passes`: steps the CPU plan runner ran and what each was |
-| `gpu_steps`, `wgsl_builds` | `kernels::lower`: host GPU steps a plan lowered to and WGSL sources generated |
+| `gpu_steps`, `wgsl_builds` | `kernels::lower`: host GPU steps a plan lowered to, and WGSL sources generated because the shader memo had no entry for a fused step's shape |
 | `instantiations` | `WasmModule::instantiate` |
 | `module_loads`, `module_compiles` | `WasmModule::load`; a compile means the compiled cache had no entry |
 | `helper_spawns` | `Helper::spawn` (native plugins) |
+
+Lowering keeps a fused step's WGSL apart from its numbers. The text depends only on the step's
+shape: its kernel sequence, blend and transfer variants, input references, data offsets and
+resampled input. Parameters, time and frame size travel in `f`, `u` and `data`, which the app
+already binds as the pass uniforms and data buffer. `lower` keeps the 64 most recently used shapes,
+so a warm frame builds no WGSL. `GpuStep::key` is an FNV-1a fingerprint of `GpuStep::wgsl` and `GpuStep::entry`, equal
+whenever both are; library kernels get a distinct key per entry point. An app may look its
+pipelines up by it, but must compare `wgsl` and `entry` before reusing one, since a 64-bit
+digest can collide.
+`GpuStep::wgsl` stays a `String`, so existing callers compile unchanged.
 
 The host does not see GPU uploads, downloads or dispatches: the app runs the lowered steps. Those
 counts belong to the app's GPU crate (study S3).

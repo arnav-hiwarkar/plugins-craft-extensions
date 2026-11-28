@@ -556,8 +556,12 @@ fn craft_pointwise(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     assert_eq!(screen.data, [1.0, 3.0, 2.0, 0.0, 0.25, 2.0, 0.5]);
     let other_numbers = step(&plan(0.75, BlendMode::Screen, vec![0.0, 0.5, 1.0]));
-    assert_eq!((other_numbers.wgsl == screen.wgsl, other_numbers.data[6]), (true, 0.75));
-    assert!(step(&plan(0.5, BlendMode::Multiply, vec![0.0, 0.25, 2.0])).wgsl.contains("craft_amount(v0, v0 * i0, craft_data(6u))"));
+    assert_eq!((other_numbers.wgsl == screen.wgsl, other_numbers.key == screen.key, other_numbers.data[6]), (true, true, 0.75));
+    assert_ne!(other_numbers.data, screen.data);
+    let multiply = step(&plan(0.5, BlendMode::Multiply, vec![0.0, 0.25, 2.0]));
+    assert!(multiply.wgsl.contains("craft_amount(v0, v0 * i0, craft_data(6u))"));
+    assert_ne!(multiply.key, screen.key);
+    assert_eq!(step(&plan(0.5, BlendMode::Screen, vec![0.0, 0.25, 2.0])), screen);
 }
 
 fn grey(values: &[f32]) -> Vec<Pixel> {

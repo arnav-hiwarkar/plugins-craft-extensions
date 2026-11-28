@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::sync::{Mutex, PoisonError};
 
 use craft_plugin::{BlendMode, Encoding, Filter, HostKernel, Measure, Negatives, Plan, PlanImage, PlanPass, Taps};
 
@@ -22,6 +23,10 @@ pub struct GpuStep {
     pub u: Vec<u32>,
     pub data: Vec<f32>,
     pub wgsl: String,
+    /// Fingerprint of `wgsl` and `entry` (FNV-1a), stable across frames for the same step. An app may
+    /// look pipelines up by it, but must still compare `wgsl` and `entry` before reusing one: a 64-bit
+    /// digest can collide. Library kernels (empty `wgsl`) get a distinct key per entry point.
+    pub key: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +62,7 @@ pub fn lower(plan: &Plan, frame: [u32; 2]) -> (Vec<Lowered<'_>>, Vec<[u32; 2]>) 
                 };
                 let (src, out) = (StepImage::Plan(pass.src), StepImage::Plan(pass.out));
                 let aux = pass.aux.map(StepImage::Plan);
-                let step = |entry, f, u, data| GpuStep { entry, src, aux, out, f, u, data, wgsl: String::new() };
+                let step = |entry, f, u, data| GpuStep { entry, src, aux, out, f, u, data, wgsl: String::new(), key: fingerprint("", entry) };
                 let mut two_steps = |[across, down]: [GpuStep; 2]| {
                     let out_size = size(pass.out);
                     let temp = StepImage::Temp(temps.iter().position(|known| *known == out_size).unwrap_or_else(|| {
@@ -147,6 +152,7 @@ pub fn lower(plan: &Plan, frame: [u32; 2]) -> (Vec<Lowered<'_>>, Vec<[u32; 2]>) 
                                     u,
                                     data: Vec::new(),
                                     wgsl: String::new(),
+                                    key: fingerprint("", entry),
                                 }
                             })
                             .collect()
@@ -166,12 +172,8 @@ pub fn lower(plan: &Plan, frame: [u32; 2]) -> (Vec<Lowered<'_>>, Vec<[u32; 2]>) 
             }
         }
     }
-    let (steps, builds) = lowered.iter().fold((0u64, 0u64), |(steps, builds), step| match step {
-        Lowered::Host(step) => (steps + 1, builds + u64::from(!step.wgsl.is_empty())),
-        _ => (steps, builds),
-    });
-    crate::measure::add(|live| &live.gpu_steps, steps);
-    crate::measure::add(|live| &live.wgsl_builds, builds);
+    let steps = lowered.iter().filter(|step| matches!(step, Lowered::Host(_))).count();
+    crate::measure::add(|live| &live.gpu_steps, steps as u64);
     (lowered, temps)
 }
 
@@ -191,79 +193,62 @@ fn resampled_input(plan: &Plan, resample: &PlanPass, fused: &Fused, size: impl F
 }
 
 fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> GpuStep {
-    let mut wgsl = String::from("@compute @workgroup_size(16, 16)\nfn craft_pointwise(@builtin(global_invocation_id) id: vec3<u32>) {\n");
-    wgsl.push_str("    if (!inside_out(id.xy)) { return; }\n    let p = vec2<i32>(id.xy);\n");
-    for (slot, texture) in ["src", "aux"].into_iter().enumerate().take(fused.inputs.len()) {
-        let _ = match resampled {
-            Some((at, filter)) if at == slot => {
-                let bicubic = filter == Filter::Bicubic;
-                writeln!(wgsl, "    let i{slot} = craft_resampled({texture}, p, vec2<f32>(pass_f(0u), pass_f(1u)), {bicubic});")
-            }
-            _ => writeln!(wgsl, "    let i{slot} = texel({texture}, p);"),
-        };
-    }
     let mut data = Vec::new();
-    for (k, op) in fused.ops.iter().enumerate() {
-        let (v, t) = (value(op.src), op.aux.map_or_else(|| "vec4<f32>(0.0)".to_string(), value));
-        let at = data.len();
-        let expr = match op.kernel {
-            HostKernel::Blend { mode, amount } => {
-                data.push(*amount);
-                format!("craft_amount({v}, {}, craft_data({at}u))", blended(*mode, &v, &t))
-            }
-            HostKernel::Curves { table } => {
-                data.push(table.len() as f32);
-                data.extend(table.iter().flatten());
-                format!("craft_curves({at}u, {v})")
-            }
-            HostKernel::Matrix { rows } => {
-                data.extend(rows.iter().flatten());
-                format!("craft_matrix({at}u, {v})")
-            }
-            HostKernel::ToLinear => format!("craft_linear({v})"),
-            HostKernel::ToSrgb => format!("craft_srgb({v})"),
-            HostKernel::Transfer { to, negatives } => {
-                let (curve, slope) = match to {
-                    Encoding::Linear => ("craft_linear", "1.0 / 12.92"),
-                    Encoding::Srgb => ("craft_srgb", "12.92"),
-                };
-                match negatives {
-                    Negatives::Mirror => format!("{curve}({v})"),
-                    Negatives::Linear => format!("craft_linear_below_zero({v}, {curve}({v}), {slope})"),
+    let ops = fused
+        .ops
+        .iter()
+        .map(|op| {
+            let at = data.len();
+            let form = match op.kernel {
+                HostKernel::Blend { mode, amount } => {
+                    data.push(*amount);
+                    Form::Blend(*mode)
                 }
-            }
-            HostKernel::BrightnessCurve { measure, curve, range } => {
-                data.extend([f32::from(*measure == Measure::Luma), curve.len() as f32, *range].into_iter().chain(curve.iter().copied()));
-                format!("craft_brightness_curve({at}u, {v})")
-            }
-            HostKernel::Dither { seed, origin } => {
-                data.extend([*seed, origin[0] as u32, origin[1] as u32].into_iter().flat_map(halves));
-                format!("craft_dither({at}u, {v}, id.xy)")
-            }
-            HostKernel::Noise { scale, octaves, seed, origin } => {
-                data.extend([1.0 / scale, *octaves as f32]);
-                data.extend([*seed, origin[0] as u32, origin[1] as u32].into_iter().flat_map(halves));
-                format!("craft_noise({at}u, id.xy)")
-            }
-            HostKernel::HslRange { hue, saturation, lightness, softness } => {
-                data.extend(hue.iter().chain(saturation).chain(lightness).chain([softness]));
-                format!("craft_hsl_range({at}u, {v})")
-            }
-            HostKernel::LightAlpha => format!("craft_light_alpha({v})"),
-            HostKernel::Blur { .. }
-            | HostKernel::Resample { .. }
-            | HostKernel::Convolve { .. }
-            | HostKernel::Warp { .. }
-            | HostKernel::Dilate { .. }
-            | HostKernel::Erode { .. }
-            | HostKernel::DirectionalBlur { .. }
-            | HostKernel::Bilateral { .. }
-            | HostKernel::Splat { .. }
-            | HostKernel::Flow { .. } => v,
-        };
-        let _ = writeln!(wgsl, "    let v{k} = {expr};");
-    }
-    let _ = writeln!(wgsl, "    store(id.xy, v{});\n}}", fused.ops.len() - 1);
+                HostKernel::Curves { table } => {
+                    data.push(table.len() as f32);
+                    data.extend(table.iter().flatten());
+                    Form::Curves
+                }
+                HostKernel::Matrix { rows } => {
+                    data.extend(rows.iter().flatten());
+                    Form::Matrix
+                }
+                HostKernel::ToLinear => Form::ToLinear,
+                HostKernel::ToSrgb => Form::ToSrgb,
+                HostKernel::Transfer { to, negatives } => Form::Transfer(*to, *negatives),
+                HostKernel::BrightnessCurve { measure, curve, range } => {
+                    data.extend([f32::from(*measure == Measure::Luma), curve.len() as f32, *range].into_iter().chain(curve.iter().copied()));
+                    Form::BrightnessCurve
+                }
+                HostKernel::Dither { seed, origin } => {
+                    data.extend([*seed, origin[0] as u32, origin[1] as u32].into_iter().flat_map(halves));
+                    Form::Dither
+                }
+                HostKernel::Noise { scale, octaves, seed, origin } => {
+                    data.extend([1.0 / scale, *octaves as f32]);
+                    data.extend([*seed, origin[0] as u32, origin[1] as u32].into_iter().flat_map(halves));
+                    Form::Noise
+                }
+                HostKernel::HslRange { hue, saturation, lightness, softness } => {
+                    data.extend(hue.iter().chain(saturation).chain(lightness).chain([softness]));
+                    Form::HslRange
+                }
+                HostKernel::LightAlpha => Form::LightAlpha,
+                HostKernel::Blur { .. }
+                | HostKernel::Resample { .. }
+                | HostKernel::Convolve { .. }
+                | HostKernel::Warp { .. }
+                | HostKernel::Dilate { .. }
+                | HostKernel::Erode { .. }
+                | HostKernel::DirectionalBlur { .. }
+                | HostKernel::Bilateral { .. }
+                | HostKernel::Splat { .. }
+                | HostKernel::Flow { .. } => Form::Keep,
+            };
+            Piece { form, src: op.src, aux: op.aux, at }
+        })
+        .collect();
+    let (wgsl, key) = shader(Shape { inputs: fused.inputs.len(), resampled, ops });
     GpuStep {
         entry: "craft_pointwise",
         src: StepImage::Plan(fused.inputs[0]),
@@ -273,7 +258,113 @@ fn pointwise(fused: &Fused, resampled: Option<(usize, Filter)>, f: Vec<f32>) -> 
         u: Vec::new(),
         data,
         wgsl,
+        key,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Blend(BlendMode),
+    Curves,
+    Matrix,
+    ToLinear,
+    ToSrgb,
+    Transfer(Encoding, Negatives),
+    BrightnessCurve,
+    Dither,
+    Noise,
+    HslRange,
+    LightAlpha,
+    Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    form: Form,
+    src: Ref,
+    aux: Option<Ref>,
+    at: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    inputs: usize,
+    resampled: Option<(usize, Filter)>,
+    ops: Vec<Piece>,
+}
+
+struct Kept {
+    shape: Shape,
+    wgsl: String,
+    key: u64,
+    used: u64,
+}
+
+const KEPT_SHADERS: usize = 64;
+
+static SHADERS: Mutex<(u64, Vec<Kept>)> = Mutex::new((0, Vec::new()));
+
+fn shader(shape: Shape) -> (String, u64) {
+    let mut kept = SHADERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (clock, shaders) = &mut *kept;
+    *clock += 1;
+    if let Some(found) = shaders.iter_mut().find(|kept| kept.shape == shape) {
+        found.used = *clock;
+        return (found.wgsl.clone(), found.key);
+    }
+    crate::measure::add(|live| &live.wgsl_builds, 1);
+    let wgsl = source(&shape);
+    let key = fingerprint(&wgsl, "craft_pointwise");
+    if shaders.len() >= KEPT_SHADERS
+        && let Some(oldest) = shaders.iter().enumerate().min_by_key(|(_, kept)| kept.used).map(|(at, _)| at)
+    {
+        shaders.swap_remove(oldest);
+    }
+    shaders.push(Kept { shape, wgsl: wgsl.clone(), key, used: *clock });
+    (wgsl, key)
+}
+
+fn source(shape: &Shape) -> String {
+    let mut wgsl = String::from("@compute @workgroup_size(16, 16)\nfn craft_pointwise(@builtin(global_invocation_id) id: vec3<u32>) {\n");
+    wgsl.push_str("    if (!inside_out(id.xy)) { return; }\n    let p = vec2<i32>(id.xy);\n");
+    for (slot, texture) in ["src", "aux"].into_iter().enumerate().take(shape.inputs) {
+        let _ = match shape.resampled {
+            Some((at, filter)) if at == slot => {
+                let bicubic = filter == Filter::Bicubic;
+                writeln!(wgsl, "    let i{slot} = craft_resampled({texture}, p, vec2<f32>(pass_f(0u), pass_f(1u)), {bicubic});")
+            }
+            _ => writeln!(wgsl, "    let i{slot} = texel({texture}, p);"),
+        };
+    }
+    for (k, piece) in shape.ops.iter().enumerate() {
+        let (v, t, at) = (value(piece.src), piece.aux.map_or_else(|| "vec4<f32>(0.0)".to_string(), value), piece.at);
+        let expr = match piece.form {
+            Form::Blend(mode) => format!("craft_amount({v}, {}, craft_data({at}u))", blended(mode, &v, &t)),
+            Form::Curves => format!("craft_curves({at}u, {v})"),
+            Form::Matrix => format!("craft_matrix({at}u, {v})"),
+            Form::ToLinear => format!("craft_linear({v})"),
+            Form::ToSrgb => format!("craft_srgb({v})"),
+            Form::Transfer(to, negatives) => {
+                let (curve, slope) = match to {
+                    Encoding::Linear => ("craft_linear", "1.0 / 12.92"),
+                    Encoding::Srgb => ("craft_srgb", "12.92"),
+                };
+                match negatives {
+                    Negatives::Mirror => format!("{curve}({v})"),
+                    Negatives::Linear => format!("craft_linear_below_zero({v}, {curve}({v}), {slope})"),
+                }
+            }
+            Form::BrightnessCurve => format!("craft_brightness_curve({at}u, {v})"),
+            Form::Dither => format!("craft_dither({at}u, {v}, id.xy)"),
+            Form::Noise => format!("craft_noise({at}u, id.xy)"),
+            Form::HslRange => format!("craft_hsl_range({at}u, {v})"),
+            Form::LightAlpha => format!("craft_light_alpha({v})"),
+            Form::Keep => v,
+        };
+        let _ = writeln!(wgsl, "    let v{k} = {expr};");
+    }
+    let _ = writeln!(wgsl, "    store(id.xy, v{});\n}}", shape.ops.len() - 1);
+    wgsl
 }
 
 fn value(r: Ref) -> String {
@@ -300,4 +391,11 @@ fn blended(mode: BlendMode, b: &str, t: &str) -> String {
 
 fn halves(value: u32) -> [f32; 2] {
     [(value & 0xffff) as f32, (value >> 16) as f32]
+}
+
+fn fingerprint(wgsl: &str, entry: &str) -> u64 {
+    wgsl.bytes()
+        .chain([0xff])
+        .chain(entry.bytes())
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
 }

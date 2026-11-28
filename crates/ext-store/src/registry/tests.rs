@@ -59,6 +59,25 @@ fn a_plugin_installs_once_and_each_app_enables_it_on_its_own() {
 }
 
 #[test]
+fn migration_only_imports_consent_when_the_current_store_has_no_choice() {
+    let suite = TempDir::new().unwrap();
+    let (mut installer, mut other_app) = apps(suite.path());
+    let installed = installer.install(bundle("1.0.0", &["clipboard"]).path()).unwrap();
+    let shown = installed.folder_digest().unwrap();
+    let mut migration = Registry::for_app(suite.path(), "effectcraft");
+    assert!(migration.consent(GLOW).is_none());
+
+    installer.disable(GLOW).unwrap();
+    migration.import_consent_if_absent(&installed, &shown, Some(RunMode::Sandboxed)).unwrap();
+    assert_eq!(migration.grants(&installed), Err(Refusal::Disabled));
+
+    other_app.import_consent_if_absent(&installed, &shown, Some(RunMode::Sandboxed)).unwrap();
+    assert_eq!(other_app.grants(&installed), Ok(BTreeSet::from([Permission::Clipboard])));
+    other_app.import_consent_if_absent(&installed, &shown, None).unwrap();
+    assert_eq!(other_app.grants(&installed), Ok(BTreeSet::from([Permission::Clipboard])));
+}
+
+#[test]
 fn an_update_asking_for_more_waits_for_consent_in_every_app() {
     let suite = TempDir::new().unwrap();
     let (mut ec, mut pc) = apps(suite.path());

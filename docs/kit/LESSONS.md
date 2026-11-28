@@ -1,0 +1,21 @@
+# Lessons (one line each: what happened -> what prevents it)
+
+- `while pgrep -f "<pattern>"` matched its own command line and hung an agent 45 min -> rule 18; watchdog kills such loops after 15 min.
+- One cargo lock serialised five agents for an hour -> two cargo slots at -j 3; heavy test runs moved to CI.
+- Worktrees sharing one target dir picked up another worktree's artifacts (bogus E0063) -> one CARGO_TARGET_DIR per worktree for EffectCraft.
+- `bin/cargo` moved the probe plugin's build into the shared target, 8 host tests failed with "No such file" -> tests that build fixtures set their own CARGO_TARGET_DIR.
+- macOS sandbox-exec helper aborted at start (needs read of `/`; temp paths resolve to /private/var) -> run macOS-only tests on macOS (CI macos-latest or the Mac) before calling a sandbox done.
+- The ChatGPT quota ran out mid-unit and killed two agents -> keep work committed often; continue from the worktree with another model.
+- Agents waiting on cargo looked "stopped" to the owner -> heartbeat every 30 min and a short status on each check.
+- The full craft-plugin-host suite takes ~18-20 min on archbox -> filtered runs while working; full suite once per landing, on CI.
+- A hung test (FIFO write stall) held CI test jobs for 60 min -> nextest slow-timeout terminates a test after 5 min in every repo.
+- EffectCraft tests leaked ~1,100 temp plugin stores into archbox /tmp (tmpfs) -> agents set TMPDIR to a build-1127/tmp folder; leak root cause sent to test-ec.
+- Band-edge tests expected 4 bands but bands follow the core count (3 on macOS runners) -> tests that depend on band splits run in a fixed-size rayon pool.
+- The launcher fork had GitHub Actions disabled, so ci/ pushes ran nothing -> check `gh api repos/<fork>/actions/permissions` when adding a repo to the CI loop; enable it and keep only the CI workflow active.
+- Tests that changed a plugin's bundle after load broke once native plugins ran from a verified snapshot -> test fixtures put mutable inputs in the plugin's data folder, never in its bundle.
+- A buffer-reuse speedup passed the bench (same digests) but broke a native pass contract and cold/warm state parity -> bench digests don't cover every contract; every buffer/instance reuse change gets a Sol high review before it lands (loop step 4 caught it).
+- Three reviews found races in mutable plugin folders -> when fixes keep failing on one premise, change the premise: bundles are immutable, named by digest.
+- The Sol quota ran out a second time (03:40, back 05:59) -> check whether a stopped agent already pushed before re-delegating; until reset, new work goes to Claude (Mac or archbox).
+- EffectCraft's UI job runner was shut down mid-suite twice after the rejoin added upstream's GPU-backed tests (memory) -> RUST_TEST_THREADS=2 for that job; when a runner dies at the same test twice, suspect memory before the test.
+- Intent files plus per-app state plus per-folder metadata needed replay logic that kept racing -> put all metadata in one atomically written file; publish immutable content first, metadata last.
+- Five agents' full CI runs queued behind GitHub's ~20-job account limit -> runs name their jobs while iterating (rule 19); full set once before landing.

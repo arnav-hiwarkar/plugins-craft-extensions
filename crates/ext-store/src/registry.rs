@@ -471,6 +471,12 @@ enum Run {
     Ids(Vec<String>),
 }
 
+enum ApprovalChoice {
+    Keep,
+    Choose(bool),
+    Import(Option<RunMode>),
+}
+
 /// The installed plugins and one app's consents.
 pub struct Registry {
     paths: Paths,
@@ -1251,19 +1257,23 @@ impl Registry {
 
     /// Enables `bundle` in this app with exactly the permissions it asks for, bound to its digest folder.
     pub fn approve(&mut self, bundle: &Bundle) -> Result<(), BundleError> {
-        self.approve_expecting(bundle, None, None)
+        self.approve_expecting(bundle, None, ApprovalChoice::Keep)
     }
 
     /// Like [`Registry::approve`], refused with [`Refusal::Changed`] unless the files on disk have
     /// `expected`, the bundle digest the person was shown.
     pub fn approve_digest(&mut self, bundle: &Bundle, expected: &str) -> Result<(), BundleError> {
-        self.approve_expecting(bundle, Some(expected), None)
+        self.approve_expecting(bundle, Some(expected), ApprovalChoice::Keep)
     }
 
     /// Like [`Registry::approve_digest`], with the full-access choice for a plugin that has both builds
     /// written in the same change, bound to the same digest.
     pub fn approve_choosing(&mut self, bundle: &Bundle, expected: &str, unsandboxed: bool) -> Result<(), BundleError> {
-        self.approve_expecting(bundle, Some(expected), Some(unsandboxed))
+        self.approve_expecting(bundle, Some(expected), ApprovalChoice::Choose(unsandboxed))
+    }
+
+    pub fn import_consent_if_absent(&mut self, bundle: &Bundle, expected: &str, mode: Option<RunMode>) -> Result<(), BundleError> {
+        self.approve_expecting(bundle, Some(expected), ApprovalChoice::Import(mode))
     }
 
     /// Reads a digest folder of this registry, refused unless its files hash to the name it was published under.
@@ -1280,7 +1290,7 @@ impl Registry {
     /// Approval checks, in the same snapshot it writes, that the plugin is still installed, in the installation
     /// `shown` was read from, and that the digest is a recorded version of it: a sheet shown before an
     /// uninstall finds nothing to approve, even after the same bytes are installed again.
-    fn approve_expecting(&mut self, shown: &Bundle, expected: Option<&str>, choice: Option<bool>) -> Result<(), BundleError> {
+    fn approve_expecting(&mut self, shown: &Bundle, expected: Option<&str>, choice: ApprovalChoice) -> Result<(), BundleError> {
         self.change(|this, store| {
             let (bundle, digest) = this.verified(&shown.dir)?;
             let manifest = &bundle.manifest;
@@ -1299,12 +1309,24 @@ impl Registry {
                 let why = format!("its plugin.json changed, found {digest:.12}");
                 return Err(BundleError::Refused(id, Refusal::Changed(why)));
             }
+            let app = this.paths.app.clone();
+            let consents = store.apps.entry(app.clone()).or_default();
+            if matches!(choice, ApprovalChoice::Import(_)) && consents.contains_key(&id) {
+                return Ok(());
+            }
+            let choice = match choice {
+                ApprovalChoice::Keep => None,
+                ApprovalChoice::Choose(unsandboxed) => Some(unsandboxed),
+                ApprovalChoice::Import(Some(mode)) => Some(mode == RunMode::Unsandboxed),
+                ApprovalChoice::Import(None) => {
+                    consents.insert(id, Consent::default());
+                    return Ok(());
+                }
+            };
             if choice == Some(true) && !manifest.can_choose_unsandboxed() && !needs_native(manifest) {
                 return Err(BundleError::NoNativeBuild(id));
             }
             this.refuse_revoked(manifest, &release.origins, Severity::BlockNew).map_err(|r| BundleError::Refused(id.clone(), r))?;
-            let app = this.paths.app.clone();
-            let consents = store.apps.entry(app.clone()).or_default();
             let kept = consents.get(&id).and_then(|consent| consent.unsandboxed.clone()).filter(|version| version == &manifest.version);
             let chosen = match choice {
                 Some(full) => full.then(|| manifest.version.clone()),
