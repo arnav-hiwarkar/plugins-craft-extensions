@@ -125,34 +125,32 @@ locale takes a plugin reload.
 
 ## Parameter supervision and display text
 
-Declare either capability on an effect parameter with `Param::supervises()` or
-`Param::format()`. In `params!`, use `#[supervises]` and `#[format]` on the
-corresponding fields. Both flags default to false.
+Declare either capability on an effect parameter with `Param::supervises()` or `Param::format()`. In `params!`, put
+`#[supervises]` or `#[format]` before the field. Both flags default to false and are refused on buttons and layers,
+which hold no value.
 
-After Effects lets an effect react to a supervised control edit and update
-related controls. OpenFX tells an effect when an instance parameter changes and
-lets it update values or control properties during the edit. CLAP gives plugins
-dedicated callbacks for converting between a parameter's value and its display
-text.
+The host sends `Call::ParamChanged { effect, instance, param, values }` to `Effect::param_changed(instance, param,
+values)` for a supervising `param`. `values` holds the edited value and the current values of the effect's other
+parameters; `instance` tells effect instances apart. Return `Vec<ParamChange>` with any of `Set`, `Show`, `Hide`,
+`Enable`, `Disable` and `Range`. `craft_plugin_host::Plugin::param_changed` checks the reply before the app sees it
+and refuses the whole reply when any change is wrong:
 
-The Kit sends `Call::ParamChanged { effect, param, values }` to
-`Effect::param_changed` after a user edit. `values` includes the edited value
-and the current values of the effect's other parameters. Return
-`Vec<ParamChange>` with any combination of `Set`, `Show`, `Hide`, `Enable`,
-`Disable`, or `Range`. A range replaces a slider's bounds with finite,
-ordered endpoints. The host validates the reply before applying it. It groups
-the changes with the triggering edit and skips supervision for dependent
-writes, playback, and undo or redo.
+- every change names a parameter of the same effect, and `Set` never names the supervising parameter;
+- `Set` values are fitted to the parameter like any other value, so a slider clamps (13 on a 0..10 slider is 10) and
+  NaN or infinity is refused for every numeric kind;
+- `Range` applies to sliders only. It must be finite, ordered and inside the declared range. The host keeps it as
+  that instance's active bounds until a later `Range` for the same parameter replaces it; to restore the declared
+  bounds, send them as a `Range`. A `Set` in the same or a later reply, and a parsed value for that instance, are
+  clamped to the active bounds.
 
-`Call::FormatValue { effect, param, value }` returns a string from
-`Effect::format_value`, such as `"3 px"`. The callback should depend only on
-the effect, parameter and value, since the host caches the result by those
-inputs. `Call::ParseValue { effect, param, text }` returns a `Value` from
-`Effect::parse_value`. Return an error when the text is invalid.
+`Call::FormatValue { effect, param, value }` returns display text from `Effect::format_value`, such as `"3 px"`.
+Make it depend only on the effect, parameter and value: `Plugin::format_value` caches successful text by those
+inputs. It returns `None` when the parameter does not declare `format`, or when the plugin fails or times out; a
+failure is not cached, so the next call asks again.
 
-Hosts use `craft_plugin_host::Plugin` methods with the same names. These
-methods check the opt-in flags and use the interactive call deadline.
-`format_value` returns `None` for the standard display when the formatter
-fails or times out. `parse_value` returns `Ok(None)` when no parser is
-declared. The host fits a successful parsed value to the active bounds
-before committing the edit.
+`Call::ParseValue { effect, param, text }` returns a `Value` from `Effect::parse_value`; return an error for text
+you cannot read. `Plugin::parse_value(effect, instance, param, text)` returns `Ok(None)` when the parameter does
+not declare `format`, and otherwise the parsed value fitted to the parameter and to the instance's active bounds.
+
+All three use the interactive call deadline. The kit only answers these calls; when to ask (which edits supervise,
+how the changes join the app's undo history, where formatted text shows) is up to the app.
