@@ -2,6 +2,8 @@
 
 use crate::backend::*;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// In-memory store with a scripted catalogue.
 #[derive(Debug, Default)]
@@ -13,6 +15,8 @@ pub struct FakeBackend {
     pub texts: BTreeMap<(String, TextKind), String>,
     /// The age the scripted catalogue reports, as if it were a saved copy.
     pub saved_age: Option<u64>,
+    /// The store generation reported; shared, so a test can change the store while a runner owns it.
+    pub generation: Arc<AtomicU64>,
 }
 
 impl FakeBackend {
@@ -56,6 +60,10 @@ impl FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     fn installed(&mut self) -> Vec<Plugin> {
         let mut out = self.plugins.clone();
         for p in &mut out {
