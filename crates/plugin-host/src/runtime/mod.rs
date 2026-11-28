@@ -25,6 +25,7 @@ pub(crate) use crate::cache::Staged;
 use crate::cache::{BUDGET, Cache};
 use crate::host::{CallHost, CoreCallHost, Headless, Origin};
 use crate::images::{IMAGE_BUDGET, Images, PluginImage};
+use crate::plugin::Dispatch;
 use crate::plugin::{Instance, Io, Limits, PluginError, Scope};
 use crate::registry::Bundle;
 
@@ -253,10 +254,10 @@ impl Engine {
         host: CallHost<'_>,
         (origin, instance): (Origin, Instance),
         budget: Duration,
-        Scope { cancel, memo }: Scope,
+        Scope { cancel, memo, dispatch }: Scope,
     ) -> Result<Vec<u8>, PluginError> {
         crate::measure::plugin_call(request);
-        let reply = self.answer(request, io, host, (origin, instance), budget, Scope { cancel, memo });
+        let reply = self.answer(request, io, host, (origin, instance), budget, Scope { cancel, memo, dispatch });
         if let Ok(reply) = &reply {
             crate::measure::add(|live| &live.bytes_from_plugin, reply.len() as u64);
         }
@@ -270,7 +271,7 @@ impl Engine {
         host: CallHost<'_>,
         (origin, instance): (Origin, Instance),
         budget: Duration,
-        Scope { cancel, memo }: Scope,
+        Scope { cancel, memo, dispatch }: Scope,
     ) -> Result<Vec<u8>, PluginError> {
         let mut cx = HostCx {
             host,
@@ -282,6 +283,7 @@ impl Engine {
             paused: Duration::ZERO,
             deadline: None,
             memo,
+            dispatch,
         };
         match &self.kind {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -359,6 +361,7 @@ impl Engine {
             paused: Duration::ZERO,
             deadline: None,
             memo: None,
+            dispatch: Dispatch::Blocking,
         };
         let reply = match &self.kind {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -413,6 +416,7 @@ impl Engine {
                 paused: Duration::ZERO,
                 deadline: None,
                 memo: None,
+                dispatch: Dispatch::Blocking,
             };
             let answer = serve::guarded(&mut cx, &forwarded.request, &forwarded.bulk);
             let _ = forwarded.reply.send(answer);

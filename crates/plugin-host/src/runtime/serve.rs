@@ -16,8 +16,11 @@ use serde_json::{Value, json};
 use super::tasks::{Slot, Tasks};
 use super::{Engine, gate};
 use crate::cache::{Cache, Staged};
+use serde::de::DeserializeOwned;
+
 use crate::host::{Answer, CallHost, Origin, Pixels};
 use crate::images::Images;
+use crate::plugin::Dispatch;
 
 pub(crate) struct Identity {
     pub id: String,
@@ -145,6 +148,7 @@ pub(crate) struct HostCx<'a, 'h> {
     pub paused: Duration,
     pub deadline: Option<Instant>,
     pub memo: Option<&'a Staged>,
+    pub dispatch: Dispatch<'a>,
 }
 
 pub(crate) enum Bulk {
@@ -316,8 +320,10 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             plain(Value::Null)
         }
         HostCall::Core(CoreHostCall::Command { id, params }) => {
-            answered("a command", cx.host.core().command(&id, params)).map(|value| (value, Bulk::None))
+            let answer = cx.host.core().command(&id, params);
+            answered(cx, "a command", answer)
         }
+        .map(|value| (value, Bulk::None)),
         HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.raster()?.layer(&param)),
         HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.time()?.layer_at(&param, time)),
         HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.time()?.source(time)),
@@ -417,7 +423,8 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         }
         HostCall::Core(CoreHostCall::PickFile { request }) => {
             let started = Instant::now();
-            let chosen = answered("a file dialog", cx.host.core().pick_file(&request));
+            let answer = cx.host.core().pick_file(&request);
+            let chosen = answered(cx, "a file dialog", answer);
             cx.paused += started.elapsed();
             let chosen = chosen?;
             if let Some(path) = &chosen {
@@ -431,7 +438,8 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
                 form.localise(words);
             }
             let started = Instant::now();
-            let answer = answered("a form", cx.host.core().form(&form));
+            let answer = cx.host.core().form(&form);
+            let answer = answered(cx, "a form", answer);
             cx.paused += started.elapsed();
             plain(json!(answer?.map(|values| form.answer(values)).transpose()?))
         }
@@ -470,12 +478,21 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
     }
 }
 
-/// A `Later` answer outside a lane: this run cannot wait for a window.
-fn answered<T>(call: &str, answer: Answer<T>) -> Result<T, String> {
-    match answer {
-        Answer::Now(value) => Ok(value),
-        Answer::Refused(why) => Err(why),
-        Answer::Later(_) => Err(format!("{call} needs a window, and this run has none")),
+/// The app's answer now, or, on a lane, later: the lane thread waits for its ticket. Off a lane this run has no window.
+fn answered<T: DeserializeOwned>(cx: &mut HostCx, call: &str, answer: Answer<T>) -> Result<T, String> {
+    match (answer, cx.dispatch) {
+        (Answer::Now(value), _) => Ok(value),
+        (Answer::Refused(why), _) => Err(why),
+        (Answer::Later(ticket), Dispatch::Lane(tickets)) => {
+            let started = Instant::now();
+            let closed = cx.host.core_ref().project_closed();
+            let tasks = &cx.plugin.tasks;
+            let gone = || tasks.stopped() || closed.as_ref().is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire));
+            let reply = tickets.wait(ticket, &gone);
+            cx.paused += started.elapsed();
+            serde_json::from_value(reply?).map_err(|e| format!("the app answered {call} with something else: {e}"))
+        }
+        (Answer::Later(_), Dispatch::Blocking) => Err(format!("{call} needs a window, and this run has none")),
     }
 }
 

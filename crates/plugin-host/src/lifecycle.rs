@@ -289,6 +289,7 @@ struct State {
 pub struct Lifecycle<A: AppAdapter> {
     app: A,
     state: Mutex<State>,
+    tickets: crate::Tickets,
 }
 
 fn load(app: &dyn AppAdapter, registry: &Registry, bundle: &Bundle, digest: &str, grants: BTreeSet<Permission>) -> Result<Arc<Loaded>, String> {
@@ -672,7 +673,18 @@ impl<A: AppAdapter> Lifecycle<A> {
             changed: Changed::default(),
         };
         state.reload(&app, &name);
-        Lifecycle { app, state: Mutex::new(state) }
+        Lifecycle { app, state: Mutex::new(state), tickets: crate::Tickets::default() }
+    }
+
+    /// The table the app issues [`crate::Ticket`]s from when it answers a host call later; lanes wait on it through
+    /// [`Plugin::call_on_lane`].
+    pub fn tickets(&self) -> &crate::Tickets {
+        &self.tickets
+    }
+
+    /// Answers a host call the app answered `Later`; the plugin waiting on `ticket` goes on with `reply`.
+    pub fn answer(&self, ticket: crate::Ticket, reply: Result<Value, String>) {
+        self.tickets.answer(ticket, reply);
     }
 
     pub fn app(&self) -> &A {

@@ -15,6 +15,7 @@ mod mask;
 mod measure;
 mod panel;
 mod plugin;
+mod tickets;
 use craft_ext_store as registry;
 #[cfg(not(target_family = "wasm"))]
 mod runtime;
@@ -50,6 +51,7 @@ pub use panel::{MAX_BACKLOG, Retained};
 #[doc(hidden)]
 pub use plugin::pooled_generator_buffers;
 pub use plugin::{Limits, Memo, Plugin, PluginError, validate};
+pub use tickets::Tickets;
 
 pub mod ui {
     pub use craft_plugin::{

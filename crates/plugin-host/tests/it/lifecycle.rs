@@ -713,3 +713,144 @@ fn a_second_lifecycle_in_one_process_is_independent() {
     assert!(!kept.stopped());
     assert_eq!(second.app().count(&format!("unregister {id}")), 0);
 }
+
+struct AsksLater {
+    tickets: craft_plugin_host::Tickets,
+    issued: std::sync::mpsc::Sender<craft_plugin_host::Ticket>,
+}
+
+impl craft_plugin_host::CoreHost for AsksLater {
+    fn access(&self, command: &str, params: &Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Headless.access(command, params)
+    }
+
+    fn command(&mut self, id: &str, params: Value) -> craft_plugin_host::Answer<Value> {
+        craft_plugin_host::Headless.command(id, params)
+    }
+
+    fn notify(&mut self, _message: &str) {}
+
+    fn pick_file(&mut self, request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<PathBuf>> {
+        craft_plugin_host::Headless.pick_file(request)
+    }
+
+    fn form(&mut self, _form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<BTreeMap<String, craft_plugin::Value>>> {
+        let ticket = self.tickets.issue();
+        let _ = self.issued.send(ticket);
+        craft_plugin_host::Answer::Later(ticket)
+    }
+
+    fn command_state(&mut self, command: &str, enabled: bool, checked: Option<bool>) -> Result<(), String> {
+        craft_plugin_host::Headless.command_state(command, enabled, checked)
+    }
+
+    fn panel(&mut self, panel: &str, instance: Option<&str>, open: bool) -> Result<(), String> {
+        craft_plugin_host::Headless.panel(panel, instance, open)
+    }
+
+    fn project_closed(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        craft_plugin_host::Headless.clipboard()
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> Result<(), String> {
+        craft_plugin_host::Headless.set_clipboard(text)
+    }
+
+    fn data(&mut self, plugin: &str, place: craft_plugin::Place, key: &str) -> Result<Option<Vec<u8>>, String> {
+        craft_plugin_host::Headless.data(plugin, place, key)
+    }
+
+    fn set_data(&mut self, plugin: &str, place: craft_plugin::Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String> {
+        craft_plugin_host::Headless.set_data(plugin, place, key, value)
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for AsksLater {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        None
+    }
+}
+
+fn running_probe(root: &Path, id: &str) -> Lifecycle<App> {
+    let suite = root.join("suite");
+    let mut registry = Registry::for_app(&suite, &store_app());
+    let installed = registry.install(&probe_bundle(root, id, "1.0.0", json!({"wasm": "probe.wasm"}))).unwrap();
+    registry.approve(&installed).unwrap();
+    drop(registry);
+    Lifecycle::open(App::default(), options(StoreAt::Suite { root: suite, legacy: None }, no_revocations))
+}
+
+/// Runs the probe's `ask` command on a lane whose form the app answers later, and hands `meanwhile` the waiting plugin and
+/// the lifecycle, which must answer the ticket.
+fn ask_later(
+    id: &str,
+    meanwhile: impl FnOnce(&Lifecycle<App>, &Loaded, craft_plugin_host::Ticket),
+) -> (Result<(), craft_plugin_host::PluginError>, String) {
+    let root = tempfile::tempdir().unwrap();
+    let plugins = running_probe(root.path(), id);
+    let loaded = plugins.get(id).unwrap();
+    let (issued, ticket) = std::sync::mpsc::channel();
+    let mut host = AsksLater { tickets: plugins.tickets().clone(), issued };
+    let ask = craft_plugin::Call::Core(craft_plugin::CoreCall::Command { command: "ask".into(), invoke: Default::default() });
+    let tickets = plugins.tickets().clone();
+    let asked = std::thread::scope(|scope| {
+        let lane = scope.spawn(|| loaded.plugin.call_on_lane::<()>(&ask, None, craft_plugin_host::CallHost::Core(&mut host), &tickets));
+        meanwhile(&plugins, &loaded, ticket.recv().unwrap());
+        lane.join().unwrap()
+    });
+    let answer = loaded.data_dir.join("form.json");
+    let written = fs::read_to_string(&answer).unwrap_or_default();
+    (asked, written)
+}
+
+#[test]
+fn a_form_answered_on_a_later_frame_resumes_the_plugin() {
+    let values = json!({"radius": 20.0, "soft": true, "mode": "best", "label": "later"});
+    let answered = values.clone();
+    let (asked, written) = ask_later("test.form-later", move |plugins, _, ticket| {
+        for _ in 0..3 {
+            plugins.poll();
+        }
+        plugins.answer(ticket, Ok(answered));
+    });
+    assert_eq!(asked, Ok(()));
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written, values, "the command went on with the values the app gave later");
+}
+
+#[test]
+fn a_save_while_a_command_waits_on_a_form_does_not_block() {
+    let (asked, written) = ask_later("test.save-while-asking", |plugins, loaded, ticket| {
+        let saved = loaded.plugin.hook(&mut craft_plugin_host::Headless, craft_plugin::HookKind::BeforeSave, "/p.ec");
+        assert!(matches!(&saved, Ok(craft_plugin::HookReply::Veto { reason }) if reason.starts_with("BeforeSave /p.ec")), "{saved:?}");
+        plugins.answer(ticket, Ok(Value::Null));
+    });
+    assert_eq!(asked, Ok(()));
+    assert_eq!(written, "cancelled", "the form closed without values once the save had run");
+}
+
+#[test]
+fn a_command_waiting_on_a_form_is_cancelled_when_the_plugin_stops_and_refused_off_a_lane() {
+    let (asked, _) = ask_later("test.stop-while-asking", |_, loaded, _| loaded.plugin.cancel_all());
+    assert!(asked.unwrap_err().to_string().contains("cancelled"));
+    let root = tempfile::tempdir().unwrap();
+    let plugins = running_probe(root.path(), "test.form-blocking");
+    let loaded = plugins.get("test.form-blocking").unwrap();
+    let (issued, _ticket) = std::sync::mpsc::channel();
+    let mut host = AsksLater { tickets: plugins.tickets().clone(), issued };
+    let ask = craft_plugin::Call::Core(craft_plugin::CoreCall::Command { command: "ask".into(), invoke: Default::default() });
+    let refused = loaded.plugin.call::<()>(&ask, None, craft_plugin_host::CallHost::Core(&mut host)).unwrap_err();
+    assert!(refused.to_string().contains("a form needs a window, and this run has none"), "{refused}");
+}

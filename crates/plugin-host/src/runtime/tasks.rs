@@ -158,6 +158,11 @@ impl Tasks {
         });
     }
 
+    /// Whether the plugin has stopped, so nothing it waits on will be answered.
+    pub fn stopped(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn cancel_all(&self) {
         {
             let mut queue = lock(&self.queue);

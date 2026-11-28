@@ -174,6 +174,14 @@ pub struct Memo(Staged);
 pub(crate) struct Scope<'a> {
     pub cancel: Option<Arc<AtomicBool>>,
     pub memo: Option<&'a Staged>,
+    pub dispatch: Dispatch<'a>,
+}
+
+/// How a call entered the kit: on one of the app's lanes, which may wait for an answer the app gives later, or blocking.
+#[derive(Clone, Copy)]
+pub(crate) enum Dispatch<'a> {
+    Lane(&'a crate::Tickets),
+    Blocking,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,7 +291,7 @@ impl Plugin {
             Some(contributions) => contributions,
             None => {
                 let seen = plugin.engine.journal().latest();
-                let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, CallHost::Core(&mut Headless), None, None);
+                let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, CallHost::Core(&mut Headless), None, None, Dispatch::Blocking);
                 let contributions: Contributions =
                     plugin.logged(&Call::Core(CoreCall::Describe), seen, reply.as_deref().map_err(Clone::clone).and_then(parse))?;
                 contributions.check().map_err(PluginError::Load)?;
@@ -390,6 +398,22 @@ impl Plugin {
         }
         let io = pixels.map_or(Io::None, Io::InPlace);
         self.exchange(call, io, host, None, None)
+    }
+
+    /// [`Plugin::call`] from one of the app's lanes: a command, file dialog or form the app answers `Later` blocks this
+    /// thread until [`crate::lifecycle::Lifecycle::answer`] answers its ticket, the plugin stops or the project closes.
+    pub fn call_on_lane<R: DeserializeOwned + 'static>(
+        &self,
+        call: &Call,
+        pixels: Option<&mut [Pixel]>,
+        host: CallHost<'_>,
+        tickets: &crate::Tickets,
+    ) -> Result<R, PluginError> {
+        if matches!(call, Call::Raster(RasterCall::Render { .. })) {
+            return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
+        }
+        let io = pixels.map_or(Io::None, Io::InPlace);
+        self.exchange_on(call, io, host, None, None, Dispatch::Lane(tickets))
     }
 
     /// [`Plugin::call`] whose cache writes and removals go to `memo` instead of the plugin's
@@ -861,16 +885,28 @@ impl Plugin {
         &self,
         call: &Call,
         io: Io,
+        host: CallHost<'_>,
+        memo: Option<&Staged>,
+        ends: Option<Instant>,
+    ) -> Result<R, PluginError> {
+        self.exchange_on(call, io, host, memo, ends, Dispatch::Blocking)
+    }
+
+    fn exchange_on<R: DeserializeOwned + 'static>(
+        &self,
+        call: &Call,
+        io: Io,
         mut host: CallHost<'_>,
         memo: Option<&Staged>,
         ends: Option<Instant>,
+        dispatch: Dispatch<'_>,
     ) -> Result<R, PluginError> {
         let renders = matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. }));
         if renders && called_off(host.core_ref()) {
             return Err(PluginError::Cancelled);
         }
         let seen = self.engine.journal().latest();
-        let answered = self.answer(call, io, host.reborrow(), memo, ends).and_then(|reply| parse(&reply)).map(|mut reply| {
+        let answered = self.answer(call, io, host.reborrow(), memo, ends, dispatch).and_then(|reply| parse(&reply)).map(|mut reply| {
             self.localise(&mut reply);
             reply
         });
@@ -912,7 +948,15 @@ impl Plugin {
         answered
     }
 
-    fn answer(&self, call: &Call, io: Io, host: CallHost<'_>, memo: Option<&Staged>, ends: Option<Instant>) -> Result<Vec<u8>, PluginError> {
+    fn answer(
+        &self,
+        call: &Call,
+        io: Io,
+        host: CallHost<'_>,
+        memo: Option<&Staged>,
+        ends: Option<Instant>,
+        dispatch: Dispatch<'_>,
+    ) -> Result<Vec<u8>, PluginError> {
         let request = serde_json::to_vec(call).map_err(|e| PluginError::Protocol(e.to_string()))?;
         let cancel = if matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. })) {
             host.core_ref().cancel()
@@ -926,7 +970,7 @@ impl Plugin {
                 return Err(PluginError::Trap("the plugin passed its time limit".into()));
             }
         }
-        self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), budget, Scope { cancel, memo })
+        self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), budget, Scope { cancel, memo, dispatch })
     }
 }
 
