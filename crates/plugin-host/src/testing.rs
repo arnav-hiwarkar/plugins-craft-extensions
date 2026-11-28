@@ -964,7 +964,12 @@ impl PanelTest<'_> {
         walk(&self.reply.widgets, &mut |widget| {
             if let Some((_, text)) = labelled(widget) {
                 out.push(text.to_string());
-            } else if let Widget::Label { text, .. } | Widget::Progress { text, .. } = widget {
+            } else if let Widget::Label { text, .. }
+            | Widget::Progress { text, .. }
+            | Widget::Notice { text, .. }
+            | Widget::Spinner { text }
+            | Widget::Link { text, .. } = widget
+            {
                 out.push(text.clone());
             } else if let Widget::Text { spans } = widget {
                 out.push(spans.iter().map(|span| span.text.as_str()).collect());
