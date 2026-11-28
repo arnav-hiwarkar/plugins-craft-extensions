@@ -181,6 +181,14 @@ fn range_outside_declared_is_refused() {
 }
 
 #[test]
+fn a_set_aimed_at_the_supervisor_is_refused() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    let echo = supervise(&loaded.plugin, 1, &[("mode", Value::Bool(true)), ("echo", Value::Bool(true))]);
+    assert!(matches!(echo, Err(PluginError::Protocol(ref message)) if message.contains("sets `mode` itself")), "{echo:?}");
+}
+
+#[test]
 fn nan_set_is_refused() {
     use craft_plugin::Value;
     let loaded = load(Kind::Wasm, &[]);

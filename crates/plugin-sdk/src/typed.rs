@@ -220,6 +220,12 @@ impl EffectSpec {
             }
         }
         for param in &self.params {
+            if (param.supervises || param.format) && matches!(param.kind, ParamKind::Button | ParamKind::Layer) {
+                return Err(format!(
+                    "effect `{}`: parameter `{}` is a button or layer, which holds no value to supervise or format; remove `supervises` and `format`",
+                    self.id, param.id
+                ));
+            }
             if let ParamKind::Slider { min, max, .. } = param.kind
                 && min.partial_cmp(&max).is_none_or(std::cmp::Ordering::is_gt)
             {
@@ -471,6 +477,14 @@ mod tests {
         let spec = EffectSpec::new("glow", "Glow", "Stylize").param(Param::slider("gain", "Gain", 1.0, 10.0..=1.0));
         assert_eq!(spec.check(), Err("effect `glow`: parameter `gain` has the range 10..=1; give the smaller end first".to_string()));
         assert_eq!(EffectSpec::new("glow", "Glow", "Stylize").params(Glow::params()).check(), Ok(()));
+    }
+
+    #[test]
+    fn supervision_flags_only_go_on_params_that_hold_a_value() {
+        let spec = |param: Param| EffectSpec::new("glow", "Glow", "Stylize").param(param);
+        assert!(spec(Param::button("reset", "Reset").supervises()).check().unwrap_err().contains("`reset` is a button or layer"));
+        assert!(spec(Param::layer("matte", "Matte").format()).check().unwrap_err().contains("`matte` is a button or layer"));
+        assert_eq!(spec(Param::checkbox("mode", "Mode", false).supervises().format()).check(), Ok(()));
     }
 
     #[test]

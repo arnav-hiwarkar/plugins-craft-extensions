@@ -853,6 +853,9 @@ impl Effect for Supervised {
         if let (Some(min), Some(max)) = (number("lo"), number("hi")) {
             changes.push(ParamChange::Range { param: radius.clone(), min, max });
         }
+        if values.contains_key("echo") {
+            changes.push(ParamChange::Set { param: "mode".into(), value: Value::Bool(false) });
+        }
         if let Some(n) = number(&radius) {
             changes.push(ParamChange::Set { value: Value::Number(if n < 0.0 { f64::NAN } else { n + 10.0 }), param: radius });
         }

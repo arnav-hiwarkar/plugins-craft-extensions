@@ -379,11 +379,17 @@ impl Plugin {
         self.contributions.effects.iter().find(|spec| spec.id == effect)?.params.iter().find(|spec| spec.id == param)
     }
 
-    pub fn param_changed(&self, effect: &str, instance: u64, param: &str, values: BTreeMap<String, Value>) -> Result<Vec<ParamChange>, PluginError> {
-        if !self.param(effect, param).is_some_and(|p| p.supervises) {
+    pub fn param_changed(
+        &self,
+        effect: &str,
+        instance: u64,
+        supervisor: &str,
+        values: BTreeMap<String, Value>,
+    ) -> Result<Vec<ParamChange>, PluginError> {
+        if !self.param(effect, supervisor).is_some_and(|p| p.supervises) {
             return Ok(Vec::new());
         }
-        let call = Call::ParamChanged { effect: effect.into(), instance, param: param.into(), values };
+        let call = Call::ParamChanged { effect: effect.into(), instance, param: supervisor.into(), values };
         let changes: Vec<ParamChange> = self.call(&call, None, &mut NoHost)?;
         let mut ranges = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
         let mut narrowed = BTreeMap::new();
@@ -393,6 +399,11 @@ impl Plugin {
                 .param(effect, change.param())
                 .ok_or_else(|| PluginError::Protocol(format!("supervision targets unknown parameter `{}`", change.param())))?;
             checked.push(match change {
+                ParamChange::Set { param: target_id, .. } if target_id == supervisor => {
+                    return Err(PluginError::Protocol(format!(
+                        "supervision by `{supervisor}` sets `{supervisor}` itself; set only other parameters"
+                    )));
+                }
                 ParamChange::Set { param, value } => {
                     let bounds = narrowed
                         .get(&param)
