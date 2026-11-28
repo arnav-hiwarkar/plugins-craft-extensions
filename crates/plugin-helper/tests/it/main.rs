@@ -133,6 +133,54 @@ fn native_helper_serves_calls_from_two_threads_at_the_same_time() {
     });
 }
 
+/// Holds the probe's `hold` command inside its host call until the test lets it go, and cancels a render as soon as
+/// the render reports that it is running.
+struct Gate<'a> {
+    held: &'a std::sync::Barrier,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Host for Gate<'_> {
+    fn notify(&mut self, message: &str) {
+        match message {
+            "hold" => {
+                self.held.wait();
+                self.held.wait();
+            }
+            _ => self.cancel.store(true, std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancel.clone())
+    }
+}
+
+#[test]
+fn cancelling_a_native_call_leaves_the_calls_beside_it_running() {
+    with_helper("cancelling_a_native_call_leaves_the_calls_beside_it_running", || {
+        let probe = Probe::start(Duration::from_secs(2));
+        let started = probe.pid();
+        let held = std::sync::Barrier::new(2);
+        let gate = || Gate { held: &held, cancel: Default::default() };
+        let cx = RenderCx { size: [8, 8], ..RenderCx::default() };
+        let (cancelled, beside) = std::thread::scope(|scope| {
+            let beside = scope.spawn(|| probe.plugin.call::<()>(&Call::Command { command: "hold".into() }, None, &mut gate()));
+            held.wait();
+            let mut pixels = vec![[0.25, 0.5, 0.75, 1.0]; 64];
+            let cancelled = probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, gate);
+            held.wait();
+            (cancelled, beside.join().unwrap())
+        });
+        assert_eq!(cancelled, Err(PluginError::Cancelled));
+        assert_eq!(beside, Ok(()), "the call beside the cancelled one finishes");
+        assert_eq!(probe.pid(), started, "the helper keeps running");
+        let mut pixels = vec![[0.25, 0.5, 0.75, 1.0]; 64];
+        probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
+        assert_eq!(pixels, vec![[0.75, 0.5, 0.25, 1.0]; 64], "the drained lane serves the next call");
+    });
+}
+
 #[test]
 fn native_helper_kills_a_hung_call_and_restarts_for_the_next_call() {
     with_helper("native_helper_kills_a_hung_call_and_restarts_for_the_next_call", || {

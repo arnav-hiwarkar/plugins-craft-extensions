@@ -188,6 +188,20 @@ pub fn read_with_fd(socket: &mut UnixStream, bytes: &mut [u8]) -> io::Result<Opt
     Ok(fd)
 }
 
+/// Waits up to `timeout` for `socket` to have something to read (or to be closed). False when the time ran out.
+pub fn readable(socket: &UnixStream, timeout: std::time::Duration) -> io::Result<bool> {
+    let mut wanted = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: poll reads and writes the one pollfd passed, which outlives the call.
+    match unsafe { libc::poll(&mut wanted, 1, millis) } {
+        ready if ready < 0 => match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+            error => Err(error),
+        },
+        ready => Ok(ready > 0),
+    }
+}
+
 #[cfg(target_os = "linux")]
 const CLOEXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(not(target_os = "linux"))]

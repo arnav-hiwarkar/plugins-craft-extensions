@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -33,21 +33,108 @@ pub(super) struct Helper {
     snapshot: Option<PathBuf>,
     data: PathBuf,
     protected: Vec<PathBuf>,
+    life: Arc<Life>,
+}
+
+#[derive(Default)]
+struct Life {
     state: Mutex<State>,
     available: Condvar,
+}
+
+/// Where the helper process is in its life. Each start has its own generation: only the call that began a start
+/// can finish or abandon it, and a lane of an earlier process is never handed out again.
+#[derive(Default)]
+enum Process {
+    #[default]
+    Stopped,
+    Starting(u64),
+    Running {
+        _child: Launched,
+        generation: u64,
+        lanes: usize,
+    },
 }
 
 /// One helper process serves up to [`MAX_LANES`] calls at once, each on its own socket (lane), so the bands of a
 /// render run in parallel as they do in sandboxed plugins.
 #[derive(Default)]
 struct State {
-    child: Option<Launched>,
-    generation: u64,
+    process: Process,
+    starts: u64,
     free: Vec<Lane>,
-    starting: bool,
     busy: Vec<ThreadId>,
+    hung: Option<u64>,
     task_waiting: usize,
     crashes: u8,
+}
+
+impl State {
+    fn running(&self) -> Option<u64> {
+        match self.process {
+            Process::Running { generation, .. } => Some(generation),
+            _ => None,
+        }
+    }
+
+    fn begin_start(&mut self) -> u64 {
+        self.starts += 1;
+        self.process = Process::Starting(self.starts);
+        self.starts
+    }
+
+    fn abandon_start(&mut self, start: u64) {
+        if matches!(self.process, Process::Starting(starting) if starting == start) {
+            self.process = Process::Stopped;
+        }
+    }
+
+    fn publish(&mut self, start: u64, child: Launched, lanes: Lanes) -> Option<Lane> {
+        if !matches!(self.process, Process::Starting(starting) if starting == start) {
+            return None;
+        }
+        let count = lanes.len();
+        let mut lanes = lanes.into_iter().map(|socket| Lane { socket, shared: None, generation: start });
+        let first = lanes.next()?;
+        self.free = lanes.collect();
+        self.process = Process::Running { _child: child, generation: start, lanes: count };
+        Some(first)
+    }
+
+    fn stop(&mut self, generation: u64) {
+        if self.running() == Some(generation) {
+            self.process = Process::Stopped;
+            self.free.clear();
+        }
+    }
+
+    fn lose_lane(&mut self, generation: u64) {
+        if let Process::Running { generation: running, lanes, .. } = &mut self.process
+            && *running == generation
+        {
+            *lanes -= 1;
+            if *lanes == 0 {
+                self.stop(generation);
+            }
+        }
+    }
+
+    /// Stops a process whose cancelled call overran its deadline, once no other call is using it.
+    fn reap(&mut self) {
+        if let Some(generation) = self.hung
+            && self.busy.is_empty()
+        {
+            self.hung = None;
+            self.stop(generation);
+        }
+    }
+
+    fn lend(&mut self) -> Option<Lane> {
+        if self.hung.is_some_and(|hung| self.running() == Some(hung)) {
+            return None;
+        }
+        self.free.pop()
+    }
 }
 
 type Lanes = Vec<UnixStream>;
@@ -81,15 +168,7 @@ impl Helper {
             })?;
             (copy, Some(into))
         };
-        Ok(Self {
-            bundle: bundle.clone(),
-            run,
-            snapshot,
-            data: data.to_path_buf(),
-            protected: protected.to_vec(),
-            state: Mutex::default(),
-            available: Condvar::new(),
-        })
+        Ok(Self { bundle: bundle.clone(), run, snapshot, data: data.to_path_buf(), protected: protected.to_vec(), life: Arc::default() })
     }
 
     /// The folder the helper runs from.
@@ -98,7 +177,7 @@ impl Helper {
     }
 
     pub fn failure(&self) -> Option<String> {
-        (self.state.lock().ok()?.crashes >= CRASH_LIMIT).then(|| Refusal::Quarantined(QUARANTINED.into()).to_string())
+        (self.life.state.lock().ok()?.crashes >= CRASH_LIMIT).then(|| Refusal::Quarantined(QUARANTINED.into()).to_string())
     }
 
     pub fn call(
@@ -109,43 +188,35 @@ impl Helper {
         budget: Duration,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Vec<u8>, PluginError> {
-        let mut lease = self.acquire(cancelled, budget, cx.on_task_thread)?;
-        let deadline = || Instant::now().checked_add(budget).ok_or_else(|| PluginError::Protocol("invalid helper deadline".into()));
+        let deadline = Instant::now().checked_add(budget).ok_or_else(|| PluginError::Protocol("invalid helper deadline".into()))?;
+        let mut lease = self.acquire(cancelled, deadline, cx.on_task_thread)?;
         let result = (|| {
-            if lease.lane.is_none() {
+            if let Some(start) = lease.start {
                 let (child, lanes) = self.spawn()?;
-                let warning = ready(&lanes[0], deadline()?, cancelled)?;
+                let warning = ready(&lanes[0], deadline, cancelled)?;
                 if let Some(warning) = warning {
                     cx.plugin.journal.push(craft_plugin::LogLevel::Warn, warning);
                 }
-                lease.lane = Some(self.started(child, lanes)?);
+                let mut state = self.life.state.lock().map_err(|_| stopped())?;
+                let lane = state.publish(start, child, lanes).ok_or_else(|| PluginError::Trap("the helper has no lanes".into()))?;
+                lease.start = None;
+                lease.lane = Some(lane);
+                self.life.available.notify_all();
             }
             let lane = lease.lane.as_mut().ok_or_else(|| PluginError::Trap("the helper is unavailable".into()))?;
-            exchange(lane, request, pixels, cx, deadline()?, cancelled, self)
+            exchange(lane, request, pixels, cx, deadline, cancelled, self)
         })();
-        if let Err(error) = &result {
-            lease.failed = true;
-            lease.crashed = matches!(error, PluginError::Trap(_));
-        }
+        lease.end = match &result {
+            Ok(_) => End::Done,
+            Err(PluginError::Cancelled) => End::Cancelled(deadline),
+            Err(error) => End::Failed { crashed: matches!(error, PluginError::Trap(_)) },
+        };
         result
     }
 
-    fn started(&self, child: Launched, lanes: Lanes) -> Result<Lane, PluginError> {
-        let mut state = self.state.lock().map_err(|_| stopped())?;
-        state.generation += 1;
-        let generation = state.generation;
-        state.child = Some(child);
-        let mut lanes = lanes.into_iter().map(|socket| Lane { socket, shared: None, generation });
-        let first = lanes.next().ok_or_else(|| PluginError::Trap("the helper has no lanes".into()))?;
-        state.free = lanes.collect();
-        state.starting = false;
-        self.available.notify_all();
-        Ok(first)
-    }
-
-    fn acquire(&self, cancelled: Option<&dyn Fn() -> bool>, budget: Duration, on_task_thread: bool) -> Result<Lease<'_>, PluginError> {
-        let (owner, started) = (thread::current().id(), Instant::now());
-        let mut state = self.state.lock().map_err(|_| stopped())?;
+    fn acquire(&self, cancelled: Option<&dyn Fn() -> bool>, deadline: Instant, on_task_thread: bool) -> Result<Lease<'_>, PluginError> {
+        let owner = thread::current().id();
+        let mut state = self.life.state.lock().map_err(|_| stopped())?;
         loop {
             if cancelled.is_some_and(|check| check()) {
                 return Err(PluginError::Cancelled);
@@ -156,25 +227,25 @@ impl Helper {
             if state.busy.contains(&owner) {
                 return Err(PluginError::Failed("the native plugin is already serving this thread".into()));
             }
-            let lease = |lane, starting| Lease { helper: self, lane, owner, starting, failed: false, crashed: false };
-            if let Some(lane) = state.free.pop() {
+            let lease = |lane, start| Lease { helper: self, lane, owner, start, end: End::Done };
+            if let Some(lane) = state.lend() {
                 state.busy.push(owner);
-                return Ok(lease(Some(lane), false));
+                return Ok(lease(Some(lane), None));
             }
-            if state.child.is_none() && !state.starting {
-                state.starting = true;
+            if matches!(state.process, Process::Stopped) {
+                let start = state.begin_start();
                 state.busy.push(owner);
-                return Ok(lease(None, true));
+                return Ok(lease(None, Some(start)));
             }
             if state.task_waiting > 0 && !on_task_thread {
                 return Err(PluginError::Failed("the native plugin's task is waiting for the app".into()));
             }
-            let left = budget.saturating_sub(started.elapsed());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(PluginError::Failed("the native plugin is busy".into()));
             }
             let wait = if cancelled.is_some() { left.min(CANCELLATION_POLL) } else { left };
-            state = self.available.wait_timeout(state, wait).map_err(|_| stopped())?.0;
+            state = self.life.available.wait_timeout(state, wait).map_err(|_| stopped())?.0;
         }
     }
 
@@ -213,9 +284,9 @@ impl Helper {
         if !on_task_thread {
             return;
         }
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.life.state.lock() {
             state.task_waiting = if waiting { state.task_waiting + 1 } else { state.task_waiting.saturating_sub(1) };
-            self.available.notify_all();
+            self.life.available.notify_all();
         }
     }
 }
@@ -281,61 +352,109 @@ fn sandboxed_command(helper: &Path, bundle: &Path, data: &Path) -> Command {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.life.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.free.clear();
-        state.child.take();
+        state.process = Process::Stopped;
+        drop(state);
         if let Some(snapshot) = &self.snapshot {
             let _ = std::fs::remove_dir_all(snapshot);
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum End {
+    Done,
+    Cancelled(Instant),
+    Failed { crashed: bool },
+}
+
 struct Lease<'a> {
     helper: &'a Helper,
     lane: Option<Lane>,
     owner: ThreadId,
-    starting: bool,
-    failed: bool,
-    crashed: bool,
+    start: Option<u64>,
+    end: End,
+}
+
+impl Lease<'_> {
+    fn crashed(&self, state: &mut State) {
+        state.crashes += 1;
+        if state.crashes == CRASH_LIMIT
+            && let Err(error) = self.helper.bundle.quarantine(QUARANTINED)
+        {
+            log::error!("could not quarantine plugin {}: {error}", self.helper.bundle.manifest.id);
+        }
+    }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let mut state = self.helper.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let life = &self.helper.life;
+        let mut state = life.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.busy.retain(|owner| *owner != self.owner);
-        let failed = self.failed || thread::panicking();
-        let current = match self.lane.take() {
-            Some(lane) if lane.generation == state.generation && state.child.is_some() => {
-                if !failed {
-                    state.free.push(lane);
-                }
-                true
-            }
-            Some(_) => false,
-            None => self.starting,
-        };
-        if self.starting {
-            state.starting = false;
+        if let Some(start) = self.start.take() {
+            state.abandon_start(start);
         }
-        if failed && current {
-            state.free.clear();
-            state.child.take();
-            state.generation += 1;
-            if self.crashed {
-                state.crashes += 1;
-                if state.crashes == CRASH_LIMIT
-                    && let Err(error) = self.helper.bundle.quarantine(QUARANTINED)
-                {
-                    log::error!("could not quarantine plugin {}: {error}", self.helper.bundle.manifest.id);
+        let end = if thread::panicking() { End::Failed { crashed: false } } else { self.end };
+        let running = state.running();
+        match (self.lane.take(), end) {
+            (Some(lane), End::Done) if running == Some(lane.generation) => state.free.push(lane),
+            (Some(lane), End::Cancelled(deadline)) if running == Some(lane.generation) => {
+                let generation = lane.generation;
+                let draining = Arc::clone(life);
+                let spawned = thread::Builder::new().name("craft-plugin-drain".into()).spawn(move || drain(&draining, lane, deadline));
+                if spawned.is_err() {
+                    state.lose_lane(generation);
                 }
             }
+            (Some(lane), End::Failed { crashed }) if running == Some(lane.generation) => {
+                state.stop(lane.generation);
+                if crashed {
+                    self.crashed(&mut state);
+                }
+            }
+            (None, End::Failed { crashed: true }) => self.crashed(&mut state),
+            _ => {}
         }
-        self.helper.available.notify_all();
+        state.reap();
+        life.available.notify_all();
     }
 }
 
+/// Reads a cancelled call's messages until its reply, refusing its host calls, then lends the lane again, so
+/// cancelling one call never stops the calls running beside it. A call still running at its deadline marks the
+/// process hung; it is stopped once no other call uses it.
+fn drain(life: &Life, lane: Lane, deadline: Instant) {
+    let drained = (|| {
+        let mut socket = Timed { socket: &lane.socket, deadline };
+        loop {
+            let header = wire::read_header(&mut socket)?;
+            match header.kind {
+                Kind::Reply => return discard(&mut socket, header.json + header.bulk),
+                Kind::HostCall => {
+                    discard(&mut socket, header.json + header.bulk)?;
+                    let (reply, bulk) = serve::refusal("the call was cancelled");
+                    wire::write_message(&mut socket, Kind::HostReply, &reply, &[bulk.bytes()])?;
+                }
+                _ => return Err(wire::invalid("unexpected reply from the native helper")),
+            }
+        }
+    })();
+    let mut state = life.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = state.running() == Some(lane.generation);
+    match drained {
+        Ok(()) if current => state.free.push(lane),
+        Err(_) if current => state.hung = Some(lane.generation),
+        _ => {}
+    }
+    state.reap();
+    life.available.notify_all();
+}
+
 fn ready(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<Option<String>, PluginError> {
-    let mut socket = Timed { socket, deadline, cancelled };
+    next_message(socket, deadline, cancelled).map_err(call_error)?;
+    let mut socket = Timed { socket, deadline };
     let header = received(wire::read_header(&mut socket).map_err(call_error)?);
     if header.bulk != 0 {
         return Err(call_error(wire::invalid("unexpected startup data")));
@@ -358,7 +477,7 @@ fn exchange(
     helper: &Helper,
 ) -> Result<Vec<u8>, PluginError> {
     const PIXEL: usize = size_of::<Pixel>();
-    let mut socket = Timed { socket, deadline, cancelled };
+    let mut socket = Timed { socket, deadline };
     let mut pixels = Pixels::from(pixels);
     let (parts, blank) = pixels.parts(true);
     let payload = parts.map(bytemuck::cast_slice::<Pixel, u8>);
@@ -385,6 +504,7 @@ fn exchange(
         None => wire::write_call(&mut socket, request, &payload, &staging).map_err(call_error)?,
     }
     loop {
+        next_message(socket.socket, socket.deadline, cancelled).map_err(call_error)?;
         let header = received(wire::read_header(&mut socket).map_err(call_error)?);
         match header.kind {
             Kind::Reply if header.bulk == from_helper => {
@@ -480,24 +600,38 @@ fn discard(socket: &mut impl Read, len: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Waits until the next message starts to arrive. Cancellation is noticed only here, between messages, so a
+/// cancelled lane is never left in the middle of one.
+fn next_message(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> io::Result<()> {
+    let Some(cancelled) = cancelled else { return Ok(()) };
+    loop {
+        if cancelled() {
+            return Err(io::Error::other(Cancelled));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if craft_plugin_helper::shared::readable(socket, left.min(CANCELLATION_POLL))? {
+            return Ok(());
+        }
+    }
+}
+
+/// A socket whose reads and writes give up at `deadline`.
 struct Timed<'a> {
     socket: &'a UnixStream,
     deadline: Instant,
-    cancelled: Option<&'a dyn Fn() -> bool>,
 }
 
 impl Timed<'_> {
     fn attempt<T>(&self, mut op: impl FnMut(&UnixStream, Duration) -> io::Result<T>) -> io::Result<T> {
         loop {
-            if self.cancelled.is_some_and(|check| check()) {
-                return Err(io::Error::other(Cancelled));
-            }
             let left = self.deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let timeout = if self.cancelled.is_some() { left.min(CANCELLATION_POLL) } else { left };
-            match op(self.socket, timeout) {
+            match op(self.socket, left) {
                 Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
                 result => return result,
             }
@@ -556,6 +690,18 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PluginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abandoned_start_cannot_end_the_start_that_followed_it() {
+        let mut state = State::default();
+        let first = state.begin_start();
+        state.abandon_start(first);
+        let second = state.begin_start();
+        state.abandon_start(first);
+        assert!(matches!(state.process, Process::Starting(start) if start == second));
+        state.abandon_start(second);
+        assert!(matches!(state.process, Process::Stopped));
+    }
 
     #[test]
     fn only_the_designated_roots_may_hold_the_helper_folders() {

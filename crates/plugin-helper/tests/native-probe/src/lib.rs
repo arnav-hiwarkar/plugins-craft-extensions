@@ -20,9 +20,28 @@ impl Effect for Invert {
     }
 }
 
+struct Announce;
+
+impl Effect for Announce {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("announce", "Announce", "Probe")
+    }
+
+    fn render(&self, _: &Cx, frame: &mut Frame) -> Result<()> {
+        host::notify("rendering");
+        frame.map(|[r, g, b, a]| [1.0 - r, 1.0 - g, 1.0 - b, a]);
+        Ok(())
+    }
+}
+
 fn make() -> Plugin {
     Plugin::new()
         .effect(Invert)
+        .effect(Announce)
+        .command("hold", "Hold", || {
+            host::notify("hold");
+            Ok(())
+        })
         .command("pid", "Process ID", || host::write_file(Root::Data, "pid", std::process::id().to_string().as_bytes()))
         .command("hang", "Hang", || {
             loop {
