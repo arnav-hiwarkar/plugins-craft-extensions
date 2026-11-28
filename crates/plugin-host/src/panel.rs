@@ -28,6 +28,7 @@ pub struct Retained {
     keys: String,
     app: Vec<AppEvent>,
     topics: Vec<Topic>,
+    new_topics: Vec<Topic>,
     timers: Vec<Armed>,
     views: Vec<View>,
     pressed: Vec<String>,
@@ -220,6 +221,12 @@ impl Retained {
         self.topics.contains(&topic)
     }
 
+    /// The topics replies subscribed to since the last call here; the owner answers each with the app's current state
+    /// through [`Retained::notify`], so a panel's first draw is followed by what it asked to hear about.
+    pub fn take_new_topics(&mut self) -> Vec<Topic> {
+        std::mem::take(&mut self.new_topics)
+    }
+
     pub fn push(&mut self, events: Vec<UiEvent>, keys: &str) {
         for id in menu_ids(&self.widgets) {
             if !self.menus.contains(&id) {
@@ -403,6 +410,11 @@ impl Retained {
         self.follow_rows(&reply.widgets);
         self.widgets = reply.widgets;
         self.menu = reply.menu;
+        for topic in &reply.topics {
+            if !self.topics.contains(topic) && !self.new_topics.contains(topic) {
+                self.new_topics.push(*topic);
+            }
+        }
         self.topics = reply.topics;
         self.legacy = reply.legacy;
         let mut wanted = reply.timers;
@@ -559,6 +571,32 @@ mod tests {
         panel.notify(&AppEvent::Time { comp: 2, time: 1.0 });
         panel.notify(&AppEvent::Time { comp: 2, time: 1.5 });
         assert_eq!(panel.start(SIZE, ms(32)).map(|input| input.app), Some(vec![AppEvent::Time { comp: 2, time: 1.5 }]));
+    }
+
+    #[test]
+    fn a_reply_that_subscribes_to_a_topic_reports_it_once_and_not_again_while_subscribed() {
+        let redrawn = |panel: &mut Retained, topics: Vec<Topic>, now: u64| {
+            panel.invalidate();
+            assert!(panel.start(SIZE, ms(now)).is_some());
+            panel.finish(reply(vec![], topics), ms(now));
+        };
+        let mut panel = drawn(vec![], vec![Topic::Selection]);
+        assert_eq!(panel.take_new_topics(), [Topic::Selection]);
+        let selection = AppEvent::Selection { layers: vec![4], properties: vec![], keyframes: 0 };
+        panel.notify(&selection);
+        assert_eq!(panel.start(SIZE, ms(16)).map(|input| input.app), Some(vec![selection]), "the state it asked for is its next call");
+        panel.finish(reply(vec![], vec![Topic::Selection]), ms(16));
+        assert_eq!(panel.take_new_topics(), []);
+        assert_eq!(panel.start(SIZE, ms(32)), None);
+
+        redrawn(&mut panel, vec![Topic::Selection, Topic::Time], 48);
+        assert_eq!(panel.take_new_topics(), [Topic::Time]);
+        redrawn(&mut panel, vec![Topic::Time], 64);
+        redrawn(&mut panel, vec![Topic::Selection, Topic::Time], 80);
+        assert_eq!(panel.take_new_topics(), [Topic::Selection], "a topic it left and joined again is new");
+        panel.reset();
+        redrawn(&mut panel, vec![Topic::Selection, Topic::Time], 96);
+        assert_eq!(panel.take_new_topics(), []);
     }
 
     #[test]
