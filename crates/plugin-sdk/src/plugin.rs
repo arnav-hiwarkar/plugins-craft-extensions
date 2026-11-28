@@ -10,7 +10,7 @@ use crate::ui::{Panel, Ui};
 use crate::viewer::{Overlay, Space, Tool, ToolSpec};
 use crate::wire::{
     Call, CommandSpec, Context, Contributions, ControlsReply, CoreCall, CoreHostCall, EffectSpec, HookKind, HookReply, HostCall, Invoke, Outcome,
-    PanelPlace, PanelReply, PanelSize, PanelSpec, Pixel, RasterCall, TaskSpec, Window,
+    PanelPlace, PanelReply, PanelSize, PanelSpec, Pixel, RasterCall, TaskSpec, Timer, Topic, Trigger, Window,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +50,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-type CommandFn = Box<dyn Fn(&Invoke) -> Result<()> + Send + Sync>;
+type CommandFn = Box<dyn Fn(&Invoke) -> Result<serde_json::Value> + Send + Sync>;
+type ListenFn = Box<dyn Fn(&Invoke) -> Result<()> + Send + Sync>;
 type TaskFn = Box<dyn Fn(&Task) -> Result<serde_json::Value> + Send + Sync>;
 type HookFn = Box<dyn Fn(&str, &[String]) -> Result<HookReply> + Send + Sync>;
 
@@ -106,6 +107,8 @@ pub struct Plugin {
     tasks: Vec<(TaskSpec, TaskFn)>,
     tools: Vec<(ToolSpec, Mutex<Box<dyn Tool>>)>,
     hooks: Vec<(HookKind, HookFn)>,
+    listeners: Vec<(Vec<Topic>, ListenFn)>,
+    timers: Vec<(Timer, ListenFn)>,
     last: Last,
 }
 
@@ -139,10 +142,28 @@ impl Plugin {
         self.command_on(id, title, move |_| run())
     }
 
-    /// A command that reads what it was run on: the node it was run in and the nodes selected there.
-    pub fn command_on(mut self, id: &str, title: &str, run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
-        self.commands.push((CommandSpec { id: id.into(), title: title.into(), ..Default::default() }, Box::new(run)));
+    /// A command that reads how it was called: from where, the node it ran in, the nodes selected or right-clicked,
+    /// the selected keys and any automation `args`. What it returns goes back to automation.
+    pub fn command_on<R: Serialize>(mut self, id: &str, title: &str, run: impl Fn(&Invoke) -> Result<R> + Send + Sync + 'static) -> Self {
+        let run: CommandFn = Box::new(move |invoke| json(&run(invoke)?));
+        self.commands.push((CommandSpec { id: id.into(), title: title.into(), ..Default::default() }, run));
         self.last = Last::Command;
+        self
+    }
+
+    /// Runs `run` on each app event of these topics, with no panel open. Several listeners may share a topic.
+    pub fn on(mut self, topics: &[Topic], run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.listeners.push((topics.to_vec(), Box::new(run)));
+        self.last = Last::Nothing;
+        self
+    }
+
+    /// Runs `run` every `ms` milliseconds while the plugin is loaded. The app never runs one timer twice at once and
+    /// drops the ticks that pass while it runs. Declaring the same name twice keeps the last one.
+    pub fn every(mut self, name: &str, ms: u32, run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.timers.retain(|(timer, _)| timer.name != name);
+        self.timers.push((Timer { name: name.into(), ms, repeat: true }, Box::new(run)));
+        self.last = Last::Nothing;
         self
     }
 
@@ -262,6 +283,8 @@ impl Plugin {
             bounded: true,
             ui_level: crate::wire::UI_LEVEL,
             hooks: self.hooks.iter().map(|(kind, _)| *kind).collect(),
+            listens: self.listens(),
+            timers: self.timers.iter().map(|(timer, _)| timer.clone()).collect(),
             api: Some(crate::API),
         }
     }
@@ -371,6 +394,17 @@ impl Plugin {
             }
             Call::Core(CoreCall::Command { command, invoke }) => {
                 let (_, run) = self.commands.iter().find(|(spec, _)| spec.id == command).ok_or_else(|| Error(format!("no command `{command}`")))?;
+                run(&invoke)
+            }
+            Call::Core(CoreCall::Event { invoke }) => {
+                let Trigger::Event(event) = &invoke.from else { return Err("an event call must come from an app event".into()) };
+                let topic = event.topic();
+                self.listeners.iter().filter(|(topics, _)| topics.contains(&topic)).try_for_each(|(_, run)| run(&invoke))?;
+                Ok(serde_json::Value::Null)
+            }
+            Call::Core(CoreCall::Timer { invoke }) => {
+                let Trigger::Timer(name) = &invoke.from else { return Err("a timer call must come from a timer".into()) };
+                let (_, run) = self.timers.iter().find(|(timer, _)| timer.name == *name).ok_or_else(|| Error(format!("no timer `{name}`")))?;
                 run(&invoke)?;
                 Ok(serde_json::Value::Null)
             }
@@ -409,6 +443,13 @@ impl Plugin {
                 json(&overlay)
             }
         }
+    }
+
+    fn listens(&self) -> Vec<Topic> {
+        let mut topics: Vec<Topic> = self.listeners.iter().flat_map(|(topics, _)| topics.iter().copied()).collect();
+        topics.sort();
+        topics.dedup();
+        topics
     }
 
     fn find_effect(&self, id: &str) -> Result<&dyn Effect> {

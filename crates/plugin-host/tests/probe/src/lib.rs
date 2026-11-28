@@ -1512,7 +1512,7 @@ impl Effect for Lookout {
         let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if param == "selection" {
             if let Some(AppEvent::Selection { layers, .. }) = ui.on(Topic::Selection) {
-                seen.0 = format!("selected {layers:?}");
+                seen.0 = format!("selected {:?}", layers.iter().map(|layer| layer.0).collect::<Vec<_>>());
             }
             ui.label(&seen.0);
         } else {

@@ -40,7 +40,7 @@ fn the_export_button_needs_a_name_and_says_it_started() {
 #[test]
 fn a_panel_that_follows_selection_sees_it_when_opened() {
     let (_bundle, plugin) = probe();
-    let selected = AppEvent::Selection { layers: vec![7], properties: vec![], keyframes: 0 };
+    let selected = AppEvent::Selection { layers: vec![craft_plugin::NodeRef(7)], properties: vec![], keyframes: 0 };
     let closed = plugin.panel("follow").unwrap();
     assert_eq!(said(&closed, "select"), "select a layer");
     let panel = plugin.panel("follow").unwrap().with_state(&[selected]).unwrap();
@@ -51,11 +51,13 @@ fn a_panel_that_follows_selection_sees_it_when_opened() {
 #[test]
 fn a_panel_that_subscribes_again_sees_the_state_the_app_reached_meanwhile() {
     let (_bundle, plugin) = probe();
-    let one = AppEvent::Selection { layers: vec![7], properties: vec![], keyframes: 0 };
+    let one = AppEvent::Selection { layers: vec![craft_plugin::NodeRef(7)], properties: vec![], keyframes: 0 };
     let mut panel = plugin.panel("follow").unwrap().with_state(&[one]).unwrap();
     panel.send("Paused", craft_plugin::UiEventKind::Bool(true)).unwrap();
     let paused = panel.calls();
-    panel.app_event(AppEvent::Selection { layers: vec![7, 8], properties: vec![], keyframes: 0 }).unwrap();
+    panel
+        .app_event(AppEvent::Selection { layers: vec![craft_plugin::NodeRef(7), craft_plugin::NodeRef(8)], properties: vec![], keyframes: 0 })
+        .unwrap();
     assert_eq!((panel.calls(), said(&panel, "1 ")), (paused, "1 layer".to_string()), "an unsubscribed panel is not called");
     panel.send("Paused", craft_plugin::UiEventKind::Bool(false)).unwrap();
     assert_eq!(said(&panel, "2 "), "2 layers");

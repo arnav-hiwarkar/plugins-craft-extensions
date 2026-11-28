@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn a_panel_subscribes_and_arms_timers_in_its_reply_and_sees_what_was_delivered() {
-        let selection = AppEvent::Selection { layers: vec![3], properties: vec![], keyframes: 0 };
+        let selection = AppEvent::Selection { layers: vec![crate::NodeRef(3)], properties: vec![], keyframes: 0 };
         let delivered = input(vec![], vec![selection.clone()], &["tick"]);
         let mut ui = Ui::new(&delivered);
         assert_eq!(ui.on(Topic::Selection), Some(&selection));

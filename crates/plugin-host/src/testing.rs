@@ -713,6 +713,14 @@ impl TestPlugin {
         Ok(TestPlugin { plugin, recorder: Mutex::default(), data })
     }
 
+    /// [`TestPlugin::in_process`] with `manifest` given here rather than read from the crate's `plugin.json`.
+    pub fn with_manifest(manifest: craft_plugin::Manifest, plugin: craft_plugin::Plugin) -> Result<TestPlugin, String> {
+        let data = data_dir(&manifest.id)?;
+        let plugin =
+            Plugin::in_process(manifest, plugin, data.path().into(), data.path().join("data"), Limits::default()).map_err(|e| e.to_string())?;
+        Ok(TestPlugin { plugin, recorder: Mutex::default(), data })
+    }
+
     pub fn load(bundle: &Bundle) -> Result<TestPlugin, String> {
         let data = data_dir(&bundle.manifest.id)?;
         let plugin =
@@ -806,14 +814,23 @@ impl TestPlugin {
     }
 
     pub fn command(&self, id: &str) -> Result<(), String> {
-        self.plugin
-            .call::<serde_json::Value>(
-                &Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }),
-                None,
-                crate::CallHost::Core(&mut TestHost::bare(&self.recorder)),
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.run(id, craft_plugin::Invoke::default()).map(drop)
+    }
+
+    /// Runs a command as the app would from `invoke.from`, with its clicked nodes, keys and automation args, and
+    /// returns what the command returns.
+    pub fn run(&self, id: &str, invoke: craft_plugin::Invoke) -> Result<serde_json::Value, String> {
+        self.plugin.run_command(&mut TestHost::bare(&self.recorder), id, invoke).map_err(|e| e.to_string())
+    }
+
+    /// Sends an app event to the plugin's listeners, as the app does with no panel open.
+    pub fn event(&self, event: AppEvent) -> Result<(), String> {
+        self.plugin.event(&mut TestHost::bare(&self.recorder), event, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
+    }
+
+    /// Runs timer `name` once; `Ok(false)` when it is still running elsewhere.
+    pub fn timer(&self, name: &str) -> Result<bool, String> {
+        self.plugin.timer(&mut TestHost::bare(&self.recorder), name, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
     }
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {

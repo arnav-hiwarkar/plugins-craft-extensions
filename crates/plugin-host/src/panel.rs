@@ -566,11 +566,11 @@ mod tests {
     #[test]
     fn app_events_reach_only_subscribed_panels_once_per_kind_with_the_latest_contents() {
         let mut panel = drawn(vec![], vec![Topic::Time]);
-        panel.notify(&AppEvent::Comp { comp: Some(2) });
+        panel.notify(&AppEvent::Comp { comp: Some(craft_plugin::NodeRef(2)) });
         assert_eq!(panel.start(SIZE, ms(16)), None);
-        panel.notify(&AppEvent::Time { comp: 2, time: 1.0 });
-        panel.notify(&AppEvent::Time { comp: 2, time: 1.5 });
-        assert_eq!(panel.start(SIZE, ms(32)).map(|input| input.app), Some(vec![AppEvent::Time { comp: 2, time: 1.5 }]));
+        panel.notify(&AppEvent::Time { comp: craft_plugin::NodeRef(2), time: 1.0 });
+        panel.notify(&AppEvent::Time { comp: craft_plugin::NodeRef(2), time: 1.5 });
+        assert_eq!(panel.start(SIZE, ms(32)).map(|input| input.app), Some(vec![AppEvent::Time { comp: craft_plugin::NodeRef(2), time: 1.5 }]));
     }
 
     #[test]
@@ -582,7 +582,7 @@ mod tests {
         };
         let mut panel = drawn(vec![], vec![Topic::Selection]);
         assert_eq!(panel.take_new_topics(), [Topic::Selection]);
-        let selection = AppEvent::Selection { layers: vec![4], properties: vec![], keyframes: 0 };
+        let selection = AppEvent::Selection { layers: vec![craft_plugin::NodeRef(4)], properties: vec![], keyframes: 0 };
         panel.notify(&selection);
         assert_eq!(panel.start(SIZE, ms(16)).map(|input| input.app), Some(vec![selection]), "the state it asked for is its next call");
         panel.finish(reply(vec![], vec![Topic::Selection]), ms(16));
@@ -602,9 +602,12 @@ mod tests {
     #[test]
     fn edits_made_while_a_panel_waits_union_their_layers() {
         let mut panel = drawn(vec![], vec![Topic::Edit]);
-        panel.notify(&AppEvent::Edit { layers: vec![4, 1] });
-        panel.notify(&AppEvent::Edit { layers: vec![2, 4] });
-        assert_eq!(panel.start(SIZE, ms(16)).map(|input| input.app), Some(vec![AppEvent::Edit { layers: vec![1, 2, 4] }]));
+        panel.notify(&AppEvent::Edit { layers: vec![craft_plugin::NodeRef(4), craft_plugin::NodeRef(1)] });
+        panel.notify(&AppEvent::Edit { layers: vec![craft_plugin::NodeRef(2), craft_plugin::NodeRef(4)] });
+        assert_eq!(
+            panel.start(SIZE, ms(16)).map(|input| input.app),
+            Some(vec![AppEvent::Edit { layers: vec![craft_plugin::NodeRef(1), craft_plugin::NodeRef(2), craft_plugin::NodeRef(4)] }])
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod doc;
 mod doc_core;
 mod failures;
 mod forward;
+mod invoke;
 mod lifecycle;
 mod package;
 mod panel_test;

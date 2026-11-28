@@ -5,6 +5,7 @@ pub mod data;
 pub mod doc_check;
 pub mod forward;
 mod host;
+mod idle;
 mod images;
 mod journal;
 pub mod kernels;

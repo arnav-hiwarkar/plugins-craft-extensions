@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use craft_plugin::{AppEvent, ControlsReply, Invoke, Overlay, PanelReply, Trigger};
 use craft_plugin::{
     Call, Contributions, FrameDesc, HookKind, HookReply, Layout, LogLevel, Manifest, Outcome, Permission, Pixel, Plan, PlanImage, PlanPass, RasterCx,
     Rect, Rendered, TaskState, Value, Window,
 };
-use craft_plugin::{ControlsReply, Overlay, PanelReply};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 
@@ -239,6 +239,7 @@ pub struct Plugin {
     limits: Limits,
     contributions: Contributions,
     warned_gradients: Mutex<HashMap<String, u64>>,
+    idle: crate::idle::Idle,
     failures: Mutex<HashMap<(String, u64), Failed>>,
 }
 
@@ -285,6 +286,7 @@ impl Plugin {
             contributions: Contributions::default(),
             warned_gradients: Mutex::default(),
             failures: Mutex::default(),
+            idle: crate::idle::Idle::default(),
         };
         let kept = plugin.engine.described().and_then(|reply| parse::<Contributions>(&reply).ok().filter(|found| found.check().is_ok()));
         plugin.contributions = match kept {
@@ -303,6 +305,7 @@ impl Plugin {
         };
         plugin.contributions.check_settings(plugin.manifest.settings.as_deref()).map_err(PluginError::Load)?;
         plugin.engine.know_tasks(plugin.contributions.tasks.iter().map(|task| task.id.clone()).collect());
+        plugin.idle = crate::idle::Idle::new(&plugin.contributions.timers);
         let (words, unread) = crate::locale::localise(&plugin.manifest, dir, &mut plugin.contributions);
         plugin.engine.keep_words(words);
         plugin.contributions.warnings().into_iter().chain(unread).for_each(|warning| plugin.warn(warning));
@@ -374,6 +377,40 @@ impl Plugin {
     }
 
     /// Asks the plugin before a save or export to `path`. A plugin that did not declare `kind` is not called.
+    /// Runs a command with how it was called and what was clicked or selected; returns what the command returns.
+    pub fn run_command(&self, host: &mut dyn CoreCallHost, command: &str, invoke: Invoke) -> Result<serde_json::Value, PluginError> {
+        self.call(&Call::Core(CoreCall::Command { command: command.into(), invoke }), None, CallHost::Core(host))
+    }
+
+    /// Tells the plugin's listeners about an app event. A plugin that listens to no such topic is not called.
+    pub fn event(&self, host: &mut dyn CoreCallHost, event: AppEvent, invoke: Invoke) -> Result<(), PluginError> {
+        if !self.contributions.listens.contains(&event.topic()) {
+            return Ok(());
+        }
+        self.call(&Call::Core(CoreCall::Event { invoke: Invoke { from: Trigger::Event(event), ..invoke } }), None, CallHost::Core(host))
+    }
+
+    /// The plugin's timers due at `now` (any fixed clock the app keeps), each at most once however many ticks passed,
+    /// leaving out a timer whose last run has not finished. The first call only starts the clock.
+    pub fn due_timers(&self, now: Duration) -> Vec<String> {
+        self.idle.due(now)
+    }
+
+    /// When [`Plugin::due_timers`] next has something to give; `Some(0)` before the clock starts, `None` with no timers.
+    pub fn next_timer(&self) -> Option<Duration> {
+        self.idle.next_due()
+    }
+
+    /// Runs timer `name`. Returns `Ok(false)` without calling the plugin when the same timer is still running.
+    pub fn timer(&self, host: &mut dyn CoreCallHost, name: &str, invoke: Invoke) -> Result<bool, PluginError> {
+        if !self.idle.declared(name) {
+            return Err(PluginError::Failed(format!("the plugin declares no timer `{name}`")));
+        }
+        let Some(_running) = self.idle.start(name) else { return Ok(false) };
+        self.call::<()>(&Call::Core(CoreCall::Timer { invoke: Invoke { from: Trigger::Timer(name.into()), ..invoke } }), None, CallHost::Core(host))?;
+        Ok(true)
+    }
+
     pub fn hook(&self, host: &mut dyn CoreCallHost, kind: HookKind, path: &str) -> Result<HookReply, PluginError> {
         self.hook_files(host, kind, path, &[])
     }
@@ -855,6 +892,8 @@ impl Plugin {
             Call::Raster(RasterCall::Render { .. })
             | Call::Raster(RasterCall::Pass { .. })
             | Call::Core(CoreCall::Command { .. })
+            | Call::Core(CoreCall::Event { .. })
+            | Call::Core(CoreCall::Timer { .. })
             | Call::Raster(RasterCall::Button { .. })
             | Call::Core(CoreCall::Task { .. })
             | Call::Core(CoreCall::Hook { .. }) => self.limits.work,
@@ -1045,6 +1084,14 @@ fn what(call: &Call) -> String {
         Call::Raster(RasterCall::Pass { effect, kernel, .. }) => format!("pass `{kernel}` of effect `{effect}`"),
         Call::Core(CoreCall::Panel { panel, .. }) => format!("panel `{panel}`"),
         Call::Core(CoreCall::Command { command, .. }) => format!("command `{command}`"),
+        Call::Core(CoreCall::Event { invoke }) => match &invoke.from {
+            Trigger::Event(event) => format!("listener for {:?} events", event.topic()),
+            _ => "listener".into(),
+        },
+        Call::Core(CoreCall::Timer { invoke }) => match &invoke.from {
+            Trigger::Timer(name) => format!("timer `{name}`"),
+            _ => "timer".into(),
+        },
         Call::Core(CoreCall::Task { task, .. }) => format!("task `{task}`"),
         Call::Core(CoreCall::Controls { effect, param, .. }) => format!("controls of `{param}` in effect `{effect}`"),
         Call::Raster(RasterCall::Overlay { effect, .. }) => format!("overlay of effect `{effect}`"),
@@ -1067,6 +1114,8 @@ fn origin(call: &Call, level: u32) -> (Origin, Instance) {
         | Call::Core(CoreCall::Panel { .. })
         | Call::Core(CoreCall::Controls { .. })
         | Call::Core(CoreCall::Command { .. })
+        | Call::Core(CoreCall::Event { .. })
+        | Call::Core(CoreCall::Timer { .. })
         | Call::Raster(RasterCall::Button { .. })
         | Call::Core(CoreCall::Migrate { .. }) => (Origin::Interactive, Instance::Main),
         Call::Core(CoreCall::Hook { .. }) => (Origin::Interactive, Instance::Hook),

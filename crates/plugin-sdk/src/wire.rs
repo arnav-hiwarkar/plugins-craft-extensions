@@ -39,6 +39,12 @@ pub enum CoreCall {
         #[serde(default)]
         invoke: Invoke,
     },
+    Event {
+        invoke: Invoke,
+    },
+    Timer {
+        invoke: Invoke,
+    },
     Task {
         task: String,
         args: serde_json::Value,
@@ -83,13 +89,40 @@ pub enum RasterCall {
 
 pub use crate::doc_core::NodeRef;
 
-/// What a command was run on: the node it was run in, if any, and the nodes selected there.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+/// Why the app called a command, listener or timer, and what the user had in front of them at that moment: the node
+/// it ran in, the nodes selected or right-clicked there, the selected keys, the time and any automation `args`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct Invoke {
-    #[serde(default)]
+    pub from: Trigger,
     pub scope: Option<NodeRef>,
-    #[serde(default)]
     pub selected: Vec<NodeRef>,
+    pub keys: Vec<KeyTarget>,
+    pub time: f64,
+    pub args: serde_json::Value,
+}
+
+/// What started a call: a menu, a context menu over one part of the app, a shortcut, the toolbar, automation
+/// passing `args`, an app event a listener asked for, or one of the plugin's timers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    #[default]
+    Menu,
+    Context(Context),
+    Shortcut,
+    Toolbar,
+    Automation,
+    Event(AppEvent),
+    Timer(String),
+}
+
+/// One key: the node, the property on it, and the key's place among that property's keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct KeyTarget {
+    pub node: NodeRef,
+    pub prop: crate::doc_core::PropPath,
+    pub index: u32,
 }
 
 /// A moment in the app a plugin can be asked about first. Declared in [`Contributions::hooks`].
@@ -167,6 +200,11 @@ pub struct Contributions {
     pub ui_level: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookKind>,
+    /// The app-event topics the plugin's listeners run on, with no panel open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listens: Vec<Topic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timers: Vec<Timer>,
     /// The [`crate::API`] of the SDK the plugin was built with; absent from plugins built before it was reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<u32>,
@@ -185,6 +223,7 @@ impl Contributions {
             return Err(format!("the plugin was built for api {api}, but this app understands api {} at most; update the app", crate::API));
         }
         self.check_unique_ids()?;
+        self.timers.iter().try_for_each(Timer::check_plugin_timer)?;
         if let Some((command, key)) =
             self.commands.iter().find_map(|command| command.shortcut.as_deref().filter(|key| !is_chord(key)).map(|key| (&command.id, key)))
         {
@@ -2157,11 +2196,11 @@ pub enum Topic {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "topic", rename_all = "snake_case")]
 pub enum AppEvent {
-    Selection { layers: Vec<u64>, properties: Vec<[u64; 2]>, keyframes: u32 },
-    Time { comp: u64, time: f64 },
-    Comp { comp: Option<u64> },
+    Selection { layers: Vec<NodeRef>, properties: Vec<[u64; 2]>, keyframes: u32 },
+    Time { comp: NodeRef, time: f64 },
+    Comp { comp: Option<NodeRef> },
     Project { path: Option<String> },
-    Edit { layers: Vec<u64> },
+    Edit { layers: Vec<NodeRef> },
 }
 
 impl AppEvent {
@@ -2177,6 +2216,19 @@ impl AppEvent {
 }
 
 pub const MIN_TIMER_MS: u32 = 16;
+
+impl Timer {
+    fn check_plugin_timer(&self) -> Result<(), String> {
+        match (self.name.is_empty(), self.ms < MIN_TIMER_MS) {
+            (true, _) => Err("a timer declared with .every(..) needs a name".into()),
+            (_, true) => Err(format!(
+                "timer `{}` runs every {} ms; the app runs timers at most every {MIN_TIMER_MS} ms, so ask for {MIN_TIMER_MS} or more",
+                self.name, self.ms
+            )),
+            _ => Ok(()),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Timer {
@@ -2878,10 +2930,13 @@ mod tests {
 
     #[test]
     fn a_command_frame_and_audio_name_app_nodes_by_opaque_numbers() {
-        let invoke = Invoke { scope: Some(NodeRef(7)), selected: vec![NodeRef(1), NodeRef(2)] };
+        let invoke = Invoke { scope: Some(NodeRef(7)), selected: vec![NodeRef(1), NodeRef(2)], ..Default::default() };
         let call = Call::Core(CoreCall::Command { command: "go".into(), invoke: invoke.clone() });
         let wire = serde_json::to_value(&call).unwrap_or_default();
-        assert_eq!(wire, serde_json::json!({"profile": "core", "call": "command", "command": "go", "invoke": {"scope": 7, "selected": [1, 2]}}));
+        assert_eq!(
+            (&wire["invoke"]["scope"], &wire["invoke"]["selected"], &wire["invoke"]["from"]),
+            (&serde_json::json!(7), &serde_json::json!([1, 2]), &serde_json::json!("menu"))
+        );
         let bare: Call = serde_json::from_value(serde_json::json!({"profile": "core", "call": "command", "command": "go"})).unwrap();
         assert!(matches!(bare, Call::Core(CoreCall::Command { invoke, .. }) if invoke == Invoke::default()));
         let frame = FrameRequest { scope: Some(NodeRef(7)), time: 1.0, scale: 1.0, ..Default::default() };
