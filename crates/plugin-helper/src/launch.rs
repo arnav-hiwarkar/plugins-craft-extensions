@@ -6,6 +6,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 type Request = (Command, Sender<io::Result<Child>>);
 
@@ -18,13 +19,17 @@ pub struct Launched(u64);
 
 /// Starts `command` on one dedicated thread that lives as long as the app, so a child that asks to die
 /// with the thread that started it (Linux `PR_SET_PDEATHSIG`) dies exactly when the app does. Every child
-/// still running when the app exits normally is killed and reaped then.
-pub fn spawn(command: Command) -> io::Result<Launched> {
+/// still running when the app exits normally is killed and reaped then. Gives up with `TimedOut` at `deadline`;
+/// a child that starts later is killed at once.
+pub fn spawn(command: Command, deadline: Instant) -> io::Result<Launched> {
     let stopped = || io::Error::other("the helper spawner thread stopped");
     let spawner = SPAWNER.get_or_init(start).as_ref().ok_or_else(|| io::Error::other("the helper spawner thread could not start"))?;
     let (reply, answer) = mpsc::channel();
     spawner.send((command, reply)).map_err(|_| stopped())?;
-    let child = answer.recv().map_err(|_| stopped())??;
+    let child = answer.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+        mpsc::RecvTimeoutError::Disconnected => stopped(),
+    })??;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     children().push((id, child));
     Ok(Launched(id))
@@ -102,7 +107,9 @@ fn start() -> Option<Sender<Request>> {
             for (mut command, reply) in received {
                 let child = command.spawn();
                 drop(command);
-                let _ = reply.send(child);
+                if let Err(mpsc::SendError(Ok(mut late))) = reply.send(child) {
+                    stop(&mut late);
+                }
             }
         })
         .ok()?;

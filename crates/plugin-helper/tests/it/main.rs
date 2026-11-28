@@ -198,6 +198,40 @@ fn a_native_library_without_the_concurrency_declaration_gets_one_call_at_a_time(
     });
 }
 
+/// Kills the helper process the moment a render reports that it is running.
+struct Killer(u32);
+
+impl Host for Killer {
+    fn notify(&mut self, _: &str) {
+        assert!(Command::new("kill").args(["-KILL", &self.0.to_string()]).status().unwrap().success());
+    }
+}
+
+#[test]
+fn a_helper_killed_mid_render_restarts_for_the_next_render_and_keeps_no_shared_memory_of_the_old_one() {
+    with_helper("a_helper_killed_mid_render_restarts_for_the_next_render_and_keeps_no_shared_memory_of_the_old_one", || {
+        use craft_plugin_helper::shared::Shared;
+        let probe = Probe::start(Duration::from_secs(2));
+        let cx = RenderCx { size: [8, 8], ..RenderCx::default() };
+        let source = vec![[0.25, 0.5, 0.75, 1.0]; 64];
+        let mut pixels = source.clone();
+        probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
+        let mapped = Shared::live();
+        assert!(mapped > 0, "the render's pixels went through shared memory");
+        let killed = probe.pid();
+        let mut pixels = source.clone();
+        let crashed = probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, || Killer(killed));
+        assert!(matches!(crashed, Err(PluginError::Trap(_))), "{crashed:?}");
+        let mut pixels = source.clone();
+        probe.plugin.render("announce", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
+        assert_eq!(pixels, vec![[0.75, 0.5, 0.25, 1.0]; 64]);
+        assert_ne!(probe.pid(), killed);
+        assert_eq!(Shared::live(), mapped, "the killed helper's memory was released, not kept beside the new helper's");
+        drop(probe);
+        assert_eq!(Shared::live(), 0, "unloading the plugin releases every mapping");
+    });
+}
+
 #[test]
 fn native_helper_kills_a_hung_call_and_restarts_for_the_next_call() {
     with_helper("native_helper_kills_a_hung_call_and_restarts_for_the_next_call", || {

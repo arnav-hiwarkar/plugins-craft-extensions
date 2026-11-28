@@ -3,7 +3,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ const CANCELLATION_POLL: Duration = Duration::from_millis(50);
 const MAX_LANES: usize = 16;
 const SOCKET_BUFFER: usize = 4 << 20;
 const SHARED_STEP: usize = 4 << 20;
+const SHARED_BUDGET: usize = 2 << 30;
 
 pub(super) struct Helper {
     bundle: Bundle,
@@ -40,6 +41,32 @@ pub(super) struct Helper {
 struct Life {
     state: Mutex<State>,
     available: Condvar,
+    mapped: Arc<AtomicUsize>,
+}
+
+/// A lane's shared memory, counted against its helper's [`SHARED_BUDGET`] while it lives.
+struct Region {
+    shared: Shared,
+    mapped: Arc<AtomicUsize>,
+}
+
+impl Region {
+    fn new(len: usize, mapped: &Arc<AtomicUsize>) -> Option<Self> {
+        mapped.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(len).filter(|&used| used <= SHARED_BUDGET)).ok()?;
+        match Shared::create(len) {
+            Ok(shared) => Some(Self { shared, mapped: Arc::clone(mapped) }),
+            Err(_) => {
+                mapped.fetch_sub(len, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        self.mapped.fetch_sub(self.shared.len(), Ordering::SeqCst);
+    }
 }
 
 /// Where the helper process is in its life. Each start has its own generation: only the call that began a start
@@ -141,7 +168,7 @@ type Lanes = Vec<UnixStream>;
 
 struct Lane {
     socket: UnixStream,
-    shared: Option<Shared>,
+    shared: Option<Region>,
     generation: u64,
 }
 
@@ -192,7 +219,7 @@ impl Helper {
         let mut lease = self.acquire(cancelled, deadline, cx.on_task_thread)?;
         let result = (|| {
             if let Some(start) = lease.start {
-                let (child, mut lanes) = self.spawn()?;
+                let (child, mut lanes) = self.spawn(deadline)?;
                 let (warning, concurrent) = ready(&lanes[0], deadline, cancelled)?;
                 if !concurrent {
                     lanes.truncate(1);
@@ -252,7 +279,7 @@ impl Helper {
         }
     }
 
-    fn spawn(&self) -> Result<(Launched, Lanes), PluginError> {
+    fn spawn(&self, deadline: Instant) -> Result<(Launched, Lanes), PluginError> {
         crate::measure::add(|live| &live.helper_spawns, 1);
         let entry = self.run.entry_path().map_err(|error| PluginError::Load(error.to_string()))?;
         let (entry, bundle, data) = paths(&entry, &self.run.dir, &self.data, &self.protected, self.bundle.roots()).map_err(load_error)?;
@@ -279,8 +306,26 @@ impl Helper {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         launch::pass_fds(&mut command, ends);
-        let child = launch::spawn(command).map_err(|error| PluginError::Load(format!("{}: {error}", helper.display())))?;
+        let child = launch::spawn(command, deadline).map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => PluginError::Failed("the native helper did not start within the call's time limit".into()),
+            _ => PluginError::Load(format!("{}: {error}", helper.display())),
+        })?;
         Ok((child, lanes))
+    }
+
+    /// Takes the shared memory of every idle lane, telling each lane's helper thread to drop it too.
+    fn release_idle_memory(&self) {
+        let mut state = self.life.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now().checked_add(CANCELLATION_POLL).unwrap_or_else(Instant::now);
+        let mut lost = Vec::new();
+        for mut lane in std::mem::take(&mut state.free) {
+            if lane.shared.take().is_some() && wire::write_message(Timed { socket: &lane.socket, deadline }, Kind::Release, &[], &[]).is_err() {
+                lost.push(lane.generation);
+                continue;
+            }
+            state.free.push(lane);
+        }
+        lost.into_iter().for_each(|generation| state.lose_lane(generation));
     }
 
     fn waiting_for_task_host(&self, on_task_thread: bool, waiting: bool) {
@@ -487,11 +532,13 @@ fn exchange(
     let returned = pixels.returned();
     let sent_bytes = payload.iter().map(|part| part.len()).sum();
     let mut staging = wire::Staging { shared: false, sent: sent_bytes, blank, returned: returned.start * PIXEL..returned.end * PIXEL };
-    let fresh = staging.total() > 0 && map_for(shared, staging.total());
+    let fresh = staging.total() > 0 && map_for(&mut socket, shared, staging.total(), helper).map_err(call_error)?;
+    let shared = shared.as_mut().map(|region| &mut region.shared);
     staging.shared = shared.as_ref().is_some_and(|region| staging.total() <= region.len());
     let [to_helper, from_helper] = staging.on_socket();
     sent(wire::STAGING + request.len(), to_helper);
-    match shared.as_mut().filter(|_| staging.shared) {
+    let mut shared = shared.filter(|_| staging.shared);
+    match shared.as_mut() {
         Some(region) => {
             let mut at = 0;
             for part in payload {
@@ -512,7 +559,7 @@ fn exchange(
         match header.kind {
             Kind::Reply if header.bulk == from_helper => {
                 let reply = wire::read_bytes(&mut socket, header.json).map_err(call_error)?;
-                match shared.as_mut().filter(|_| staging.shared) {
+                match shared.as_mut() {
                     Some(region) => copy_out(region, staging.total(), pixels.written(&reply)).map_err(call_error)?,
                     None => receive_pixels(&mut socket, returned.start, header.bulk, pixels.written(&reply)).map_err(call_error)?,
                 }
@@ -557,14 +604,23 @@ fn received(header: wire::Header) -> wire::Header {
 }
 
 /// Gives the lane memory for a call of `total` bytes, keeping what it has when that fits. True when the memory is
-/// new, so the call must hand its descriptor to the helper. Without memory the call stages on the socket.
-fn map_for(shared: &mut Option<Shared>, total: usize) -> bool {
-    if shared.as_ref().is_some_and(|region| total <= region.len()) {
-        return false;
+/// new, so the call must hand its descriptor to the helper. When the helper's budget has no room, idle lanes give
+/// theirs up first; without memory the call stages on the socket, and the helper is told to drop the lane's old one.
+fn map_for(socket: &mut Timed<'_>, shared: &mut Option<Region>, total: usize, helper: &Helper) -> io::Result<bool> {
+    if shared.as_ref().is_some_and(|region| total <= region.shared.len()) {
+        return Ok(false);
     }
-    drop(shared.take());
-    *shared = total.checked_next_multiple_of(SHARED_STEP).and_then(|len| Shared::create(len).ok());
-    shared.is_some()
+    let had = shared.take().is_some();
+    let mapped = &helper.life.mapped;
+    let len = total.checked_next_multiple_of(SHARED_STEP).ok_or_else(|| wire::invalid("helper message is too large"))?;
+    *shared = Region::new(len, mapped).or_else(|| {
+        helper.release_idle_memory();
+        Region::new(len, mapped)
+    });
+    if had && shared.is_none() {
+        wire::write_message(&mut *socket, Kind::Release, &[], &[])?;
+    }
+    Ok(shared.is_some())
 }
 
 fn send_with_fd(socket: &mut Timed<'_>, head: &[u8], fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
