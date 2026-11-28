@@ -310,6 +310,7 @@ impl Engine {
                 let reply = guest.call(request, io, &mut cx, budget, cancel)?;
                 if let Ok(mut pool) = pool.lock()
                     && pool.len() < rayon::current_num_threads()
+                    && guest.may_stay_idle()
                 {
                     pool.push(guest);
                 }
