@@ -345,7 +345,15 @@ fn held_line(words: Words, held: &Held) -> String {
 }
 
 fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
-    let Some(c) = model.consent() else { return };
+    let focused = egui::Id::unique("craft-ext-manager consent focus");
+    let Some(c) = model.consent() else {
+        ctx.data_mut(|data| data.remove_temp::<(String, String)>(focused));
+        return;
+    };
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        actions.push(Action::Cancel);
+    }
+    let sheet = (c.plugin.clone(), c.app.clone());
     let title = words(if c.update { Word::ConsentUpdateTitle } else { Word::ConsentTitle });
     egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         ui.strong(format!("{} ({})", c.name, c.app));
@@ -359,7 +367,12 @@ fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, acti
             ui.colored_label(theme.warn, words(Word::FullAccess));
         }
         ui.horizontal(|ui| {
-            if ui.button(words(Word::Allow)).clicked() {
+            let allow = ui.button(words(Word::Allow));
+            if ctx.data(|data| data.get_temp::<(String, String)>(focused)).as_ref() != Some(&sheet) {
+                allow.request_focus();
+                ctx.data_mut(|data| data.insert_temp(focused, sheet.clone()));
+            }
+            if allow.clicked() {
                 actions.push(Action::Allow);
             }
             if ui.button(words(Word::Cancel)).clicked() {
