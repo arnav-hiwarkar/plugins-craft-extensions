@@ -506,6 +506,24 @@ fn shared_startup_recovers_before_loading_the_approved_release() {
 }
 
 #[test]
+fn an_effect_id_is_written_as_plugin_slash_item_and_an_old_dotted_id_still_finds_the_effect() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "test.saved-ids";
+    let plugins = Lifecycle::open(App::default(), options(StoreAt::Private(root.path().join("store")), no_revocations));
+    plugins.load_for_session(&probe_bundle(root.path(), id, "1.0.0", json!({"wasm": "probe.wasm"}))).unwrap();
+
+    let written = format!("{id}/invert");
+    assert!(listed(&plugins, id).effects.iter().any(|effect| effect.id == written));
+    for saved in [written, format!("{id}/invert@0.9.0"), format!("{id}.invert")] {
+        let (owner, effect) = plugins.effect_owner(&saved).unwrap();
+        assert_eq!((owner.bundle.manifest.id.as_str(), effect.as_str()), (id, "invert"), "{saved}");
+    }
+    for saved in [format!("{id}/gone"), format!("{id}.gone"), "test.other/invert".to_string(), format!("{id}-invert")] {
+        assert!(plugins.effect_owner(&saved).is_err(), "{saved}");
+    }
+}
+
+#[test]
 fn restarting_a_development_override_never_loads_the_unapproved_installed_bundle() {
     let root = tempfile::tempdir().unwrap();
     let id = "test.shadowed-restart";

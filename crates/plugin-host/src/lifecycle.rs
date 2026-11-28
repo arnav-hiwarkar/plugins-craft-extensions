@@ -15,7 +15,7 @@ use craft_ext_store::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Bundle, BundleError, Consent, EffectRegistry, Limits, Permission, Plugin, Refusal, Registry, RunMode};
+use crate::{Bundle, BundleError, Consent, EffectRegistry, Limits, Permission, Plugin, PluginRef, Refusal, Registry, RunMode, Saved};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_ISSUES: &str = "https://github.com/arnav-hiwarkar/craft-plugins/issues";
@@ -77,8 +77,10 @@ impl Loaded {
     }
 
     pub fn local_effect(&self, effect_id: &str) -> Option<&str> {
-        let plugin = &self.bundle.manifest.id;
-        self.plugin.contributions().effects.iter().map(|e| e.id.as_str()).find(|local| self::effect_id(plugin, local) == effect_id)
+        let plugin = self.bundle.manifest.id.as_str();
+        let Saved::Ref(found) = PluginRef::parse_saved(effect_id, [plugin]) else { return None };
+        let mut effects = self.plugin.contributions().effects.iter().map(|e| e.id.as_str());
+        effects.find(|local| found.plugin == plugin && found.item == *local)
     }
 
     pub fn stopped(&self) -> bool {
@@ -87,7 +89,7 @@ impl Loaded {
 }
 
 pub fn effect_id(plugin: &str, effect: &str) -> String {
-    format!("{plugin}.{effect}")
+    PluginRef::new(plugin, effect, "").to_saved()
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
