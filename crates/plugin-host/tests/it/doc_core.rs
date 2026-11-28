@@ -209,3 +209,42 @@ fn data_is_namespaced_by_plugin() {
     assert!(data_key(&schema, "acme.glow", "").is_err());
     assert!(write("acme.glow", Some(ARTBOARD)).is_err(), "a kind that holds no data");
 }
+
+#[test]
+fn the_motion_wrappers_edits_pass_the_check_on_a_motion_schema() {
+    use craft_plugin::doc::{Key as MotionKey, LayerKind, Marker};
+    use craft_plugin::doc_core::motion;
+
+    let schema = motion::schema("testcraft");
+    let comp = NodeRef(1);
+    let kind_of = |node: NodeRef| (node == comp).then(|| motion::COMP.to_string());
+    let mask =
+        craft_plugin::MaskPath { name: "Matte".into(), points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], closed: true, ..Default::default() };
+    let keys = [MotionKey { time: 0.0, value: 0.0.into(), ..Default::default() }, MotionKey { time: 1.0, value: 100.0.into(), ..Default::default() }];
+
+    let mut edit = DocEdit::new("Build Title");
+    let solid = edit.step(motion::new_layer(comp.into(), &LayerKind::Solid { colour: [1.0, 0.0, 0.0, 1.0], size: [1920, 1080] }, "Back"));
+    let null = edit.step(motion::new_layer(comp.into(), &LayerKind::Null, "Control"));
+    let glow = edit.step(motion::apply_effect(solid, "acme.glow.bloom"));
+    edit.step(motion::add_mask(solid, &mask));
+    edit.step(motion::add_marker(comp.into(), &Marker { time: 1.0, duration: 0.0, comment: "Hit".into() }));
+    edit.step(motion::add_marker(solid, &Marker::default()));
+    edit.step(motion::rename(null, "Rig"));
+    edit.step(motion::parent(solid, Some(null)));
+    edit.step(motion::parent(solid, None));
+    edit.step(motion::remove(null));
+    assert_eq!(check_edit(&schema, "acme.glow", &edit, kind_of), Ok(edit.clone()));
+
+    let animate = |node, prop: &str| {
+        let mut edit = edit.clone();
+        edit.step(motion::set_keys(node, prop.into(), &keys, true));
+        check_edit(&schema, "acme.glow", &edit, kind_of).map(|_| ())
+    };
+    assert!(animate(glow, "effect").is_err(), "the family names no animatable property; an app's schema adds its own");
+    let mut app = schema.clone();
+    app.kinds[2].props.push(PropSpec::new("radius", PropType::Number { unit: Unit::Pixels }).animatable());
+    let mut keyed = edit.clone();
+    keyed.step(motion::set_keys(glow, "radius".into(), &keys, true));
+    assert_eq!(check_edit(&app, "acme.glow", &keyed, kind_of).map(|edit| edit.ops.len()), Ok(11));
+    assert!(check_edit(&app, "acme.glow", &DocEdit { label: "Loop".into(), ops: vec![motion::parent(comp.into(), None)] }, kind_of).is_err());
+}

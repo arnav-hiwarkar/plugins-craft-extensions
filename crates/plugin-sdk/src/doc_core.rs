@@ -1,11 +1,13 @@
 //! The document protocol every Craft app answers: a tree of nodes whose kinds and properties the app's
-//! [`Schema`] describes. Typed wrappers for families of apps sit on top of it.
+//! [`Schema`] describes. Typed wrappers for families of apps sit on top of it, such as [`motion`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::doc::BezierPath;
+
+pub mod motion;
 
 /// A node of the open document, or a definition the document holds outside its tree (a symbol, a style). The app
 /// gives the number its meaning; it also makes one for a child the app itself has no id for.
