@@ -1,7 +1,8 @@
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, TableLike, value};
+use toml_edit::{Document, DocumentMut, Item, TableLike};
 
 pub const KIT_URL: &str = "https://github.com/arnav-hiwarkar/plugins-craft-extensions";
 const SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
@@ -36,8 +37,8 @@ pub fn pins(root: &Path) -> Result<Vec<(PathBuf, Pin)>, String> {
     let mut found = Vec::new();
     let mut problems = Vec::new();
     for path in &manifests {
-        let Ok(mut doc) = read(path)?.parse::<DocumentMut>() else { continue };
-        each_kit_dep(&mut doc, &mut |name, dep| match manifest_pin(name, dep) {
+        let Ok(doc) = read(path)?.parse::<DocumentMut>() else { continue };
+        each_kit_dep(doc.as_table(), &mut |name, dep| match manifest_pin(name, dep) {
             Ok(Some(pin)) => found.push((path.clone(), pin)),
             Ok(None) => {}
             Err(problem) => problems.push(format!("{}: {problem}", path.display())),
@@ -90,46 +91,93 @@ pub fn bump(root: &Path, rev: &str) -> Result<Vec<PathBuf>, String> {
     let mut rewritten = Vec::new();
     for path in manifests {
         let text = read(&path)?;
-        let Ok(mut doc) = text.parse::<DocumentMut>() else { continue };
-        each_kit_dep(&mut doc, &mut |_, dep| {
-            if let Some(dep) = dep.filter(|dep| dep.contains_key("git")) {
-                repin(dep, rev);
-            }
-        });
-        let updated = doc.to_string();
-        if updated != text {
-            fs::write(&path, updated).map_err(|error| format!("{}: {error}", path.display()))?;
-            rewritten.push(path);
+        let Ok(doc) = Document::parse(text.as_str()) else { continue };
+        let mut edits = Vec::new();
+        each_kit_dep(doc.as_table(), &mut |_, dep| edits.extend(dep.into_iter().flat_map(|dep| repin(&text, dep, rev))));
+        if edits.is_empty() {
+            continue;
         }
+        fs::write(&path, edited(&text, edits)).map_err(|error| format!("{}: {error}", path.display()))?;
+        rewritten.push(path);
     }
     Ok(rewritten)
 }
 
-fn repin(dep: &mut dyn TableLike, rev: &str) {
-    let pinned = dep.get("git").and_then(Item::as_str) == Some(KIT_URL)
-        && dep.get("rev").and_then(Item::as_str) == Some(rev)
-        && !dep.contains_key("branch")
-        && !dep.contains_key("tag");
-    if pinned {
-        return;
+/// A range of a manifest and the text that replaces it.
+type Edit = (Range<usize>, String);
+
+/// What to change in `text` so that the git dependency `dep` names the kit at `rev`. Nothing else is rewritten.
+fn repin(text: &str, dep: &dyn TableLike, rev: &str) -> Vec<Edit> {
+    let spans = |key| dep.get_key_value(key).and_then(|(key, item)| Some((key.span()?, item.span()?, item.as_str())));
+    let Some((git_key, git, url)) = spans("git") else { return Vec::new() };
+    let quoted = |span: &Range<usize>, new: &str| {
+        let quote = if text.get(span.clone()).is_some_and(|old| old.starts_with('\'')) { '\'' } else { '"' };
+        (span.clone(), format!("{quote}{new}{quote}"))
+    };
+    let mut edits = Vec::new();
+    if url != Some(KIT_URL) {
+        edits.push(quoted(&git, KIT_URL));
     }
-    let keys = dep.iter().map(|(key, _)| key.to_owned()).collect::<Vec<_>>();
-    let mut entries = Vec::new();
-    for key in keys {
-        let Some(item) = dep.remove(&key) else { continue };
-        match key.as_str() {
-            "branch" | "tag" | "rev" => {}
-            "git" => {
-                entries.push(("git".to_owned(), value(KIT_URL)));
-                entries.push(("rev".to_owned(), value(rev)));
-            }
-            _ => entries.push((key, item)),
+    let mut named = false;
+    if let Some((_, span, old)) = spans("rev") {
+        named = true;
+        if old != Some(rev) {
+            edits.push(quoted(&span, rev));
         }
     }
-    for (key, item) in entries {
-        dep.insert(&key, item);
+    for moving in ["branch", "tag"] {
+        let Some((key, value, _)) = spans(moving) else { continue };
+        let pair = key.start..value.end;
+        edits.push(if named { (removal(text, pair), String::new()) } else { (pair, format!("rev = \"{rev}\"")) });
+        named = true;
     }
-    dep.fmt();
+    if !named {
+        edits.push(added_rev(text, git_key, git, rev));
+    }
+    edits
+}
+
+/// `rev` written after the `git` pair: in the same inline table, or on the next line with the same start.
+fn added_rev(text: &str, key: Range<usize>, git: Range<usize>, rev: &str) -> Edit {
+    let after = text.get(git.end..).unwrap_or_default();
+    if after.trim_start_matches([' ', '\t']).starts_with([',', '}']) {
+        return (git.end..git.end, format!(", rev = \"{rev}\""));
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = text.get(..key.start).and_then(|before| before.rfind('\n')).map_or(0, |newline| newline + 1);
+    let start = text.get(line..key.start).unwrap_or_default();
+    match after.find('\n') {
+        Some(newline) => {
+            let next = git.end + newline + 1;
+            (next..next, format!("{start}rev = \"{rev}\"{eol}"))
+        }
+        None => (text.len()..text.len(), format!("{eol}{start}rev = \"{rev}\"")),
+    }
+}
+
+/// The range to cut so that the key and value at `pair` go, with their comma or their whole line.
+fn removal(text: &str, pair: Range<usize>) -> Range<usize> {
+    let blank = [' ', '\t'];
+    let after = text.get(pair.end..).unwrap_or_default().trim_start_matches(blank);
+    if let Some(next) = after.strip_prefix(',') {
+        return pair.start..text.len() - next.trim_start_matches(blank).len();
+    }
+    let before = text.get(..pair.start).unwrap_or_default();
+    if after.starts_with('}') {
+        return before.trim_end_matches(blank).strip_suffix(',').map_or(pair.start, str::len)..pair.end;
+    }
+    let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    let end = text.get(pair.end..).and_then(|rest| rest.find('\n')).map_or(text.len(), |newline| pair.end + newline + 1);
+    start..end
+}
+
+fn edited(text: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    let mut text = text.to_string();
+    for (range, new) in edits {
+        text.replace_range(range, &new);
+    }
+    text
 }
 
 fn stale_locks(root: &Path, rev: &str) -> Result<Vec<(PathBuf, String)>, String> {
@@ -154,7 +202,7 @@ fn is_kit(name: &str) -> bool {
     name.starts_with("craft-plugin") || name.starts_with("craft-ext-")
 }
 
-fn manifest_pin(name: &str, dep: Option<&mut dyn TableLike>) -> Result<Option<Pin>, String> {
+fn manifest_pin(name: &str, dep: Option<&dyn TableLike>) -> Result<Option<Pin>, String> {
     let Some(dep) = dep else {
         return Err(format!("{name} is not pinned by a git rev"));
     };
@@ -197,19 +245,21 @@ fn locked_kit(lock: &DocumentMut) -> Vec<(String, String)> {
         .collect()
 }
 
-fn each_kit_dep(doc: &mut DocumentMut, visit: &mut dyn FnMut(&str, Option<&mut dyn TableLike>)) {
-    for (key, item) in doc.as_table_mut().iter_mut() {
-        match key.get() {
+type Visit<'a, 'b> = dyn FnMut(&str, Option<&'a dyn TableLike>) + 'b;
+
+fn each_kit_dep<'a>(root: &'a dyn TableLike, visit: &mut Visit<'a, '_>) {
+    for (key, item) in root.iter() {
+        match key {
             section if SECTIONS.contains(&section) => each_in_section(item, visit),
             "workspace" => {
-                if let Some(section) = item.as_table_like_mut().and_then(|workspace| workspace.get_mut("dependencies")) {
+                if let Some(section) = item.as_table_like().and_then(|workspace| workspace.get("dependencies")) {
                     each_in_section(section, visit);
                 }
             }
             "target" => {
-                for (_, platform) in item.as_table_like_mut().into_iter().flat_map(TableLike::iter_mut) {
-                    for (key, section) in platform.as_table_like_mut().into_iter().flat_map(TableLike::iter_mut) {
-                        if SECTIONS.contains(&key.get()) {
+                for (_, platform) in item.as_table_like().into_iter().flat_map(TableLike::iter) {
+                    for (key, section) in platform.as_table_like().into_iter().flat_map(TableLike::iter) {
+                        if SECTIONS.contains(&key) {
                             each_in_section(section, visit);
                         }
                     }
@@ -220,16 +270,16 @@ fn each_kit_dep(doc: &mut DocumentMut, visit: &mut dyn FnMut(&str, Option<&mut d
     }
 }
 
-fn each_in_section(section: &mut Item, visit: &mut dyn FnMut(&str, Option<&mut dyn TableLike>)) {
-    for (key, dep) in section.as_table_like_mut().into_iter().flat_map(TableLike::iter_mut) {
-        match dep.as_table_like_mut() {
+fn each_in_section<'a>(section: &'a Item, visit: &mut Visit<'a, '_>) {
+    for (key, dep) in section.as_table_like().into_iter().flat_map(TableLike::iter) {
+        match dep.as_table_like() {
             Some(table) => {
-                let name = table.get("package").and_then(Item::as_str).unwrap_or(key.get()).to_owned();
-                if is_kit(&name) {
-                    visit(&name, Some(table));
+                let name = table.get("package").and_then(Item::as_str).unwrap_or(key);
+                if is_kit(name) {
+                    visit(name, Some(table));
                 }
             }
-            None if is_kit(key.get()) => visit(key.get(), None),
+            None if is_kit(key) => visit(key, None),
             None => {}
         }
     }

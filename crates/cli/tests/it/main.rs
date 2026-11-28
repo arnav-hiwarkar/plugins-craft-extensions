@@ -388,6 +388,53 @@ fn two_roots_with_different_revs_fail() {
 }
 
 #[test]
+fn pin_leaves_a_manifest_without_kit_crates_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    pinned_tree(dir.path(), REV);
+    let other = "[package]\r\nname = \"svg\"\r\n\r\n[dependencies]\r\nserde   = { version = \"1\" }  # kept\r\ncraft-svg = { workspace = true }\r\n";
+    write(&dir.path().join("crates/svg/Cargo.toml"), other);
+    let printed = succeeds(dir.path(), &["pin", NEXT]);
+    assert!(!printed.contains("svg"), "{printed}");
+    assert_eq!(fs::read(dir.path().join("crates/svg/Cargo.toml")).unwrap(), other.as_bytes());
+}
+
+#[test]
+fn pin_keeps_crlf_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = [
+        "[dependencies]",
+        "craft-plugin   = { git = 'https://example.com/old', branch = \"kit\", features = [\"a\"] }  # kept",
+        "craft-ext-core.git = \"{KIT}\"",
+        "craft-ext-store = { git = \"{KIT}\", rev = \"{REV}\", tag = \"v1\" }",
+        "",
+        "[dependencies.craft-plugin-host]",
+        "git = \"{KIT}\"",
+        "default-features = false",
+        "",
+    ];
+    let after = [
+        "[dependencies]",
+        "craft-plugin   = { git = '{KIT}', rev = \"{NEXT}\", features = [\"a\"] }  # kept",
+        "craft-ext-core.git = \"{KIT}\"",
+        "craft-ext-core.rev = \"{NEXT}\"",
+        "craft-ext-store = { git = \"{KIT}\", rev = \"{NEXT}\" }",
+        "",
+        "[dependencies.craft-plugin-host]",
+        "git = \"{KIT}\"",
+        "rev = \"{NEXT}\"",
+        "default-features = false",
+        "",
+    ];
+    let filled = |lines: &[&str]| lines.join("\r\n").replace("{KIT}", KIT).replace("{REV}", REV).replace("{NEXT}", NEXT);
+    let manifest = dir.path().join("Cargo.toml");
+    write(&manifest, &filled(&before));
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "rewrote ./Cargo.toml\n");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), filled(&after));
+    assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {NEXT}\n"));
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
+}
+
+#[test]
 fn bump_rewrites_every_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let libs = "https://github.com/arnav-hiwarkar/craft-libs-plugin-beta";
