@@ -100,7 +100,7 @@ fn probe_bundle(dir: &Path, id: &str, version: &str, entry: Value) -> PathBuf {
     let bundle = dir.join(id);
     fs::create_dir_all(&bundle).unwrap();
     fs::copy(probe.dir.join("probe.wasm"), bundle.join("probe.wasm")).unwrap();
-    let manifest = json!({"id": id, "name": "Probe", "version": version, "entry": entry});
+    let manifest = json!({"id": id, "name": "Probe", "version": version, "api": 2, "entry": entry});
     fs::write(bundle.join("plugin.json"), manifest.to_string()).unwrap();
     bundle
 }
