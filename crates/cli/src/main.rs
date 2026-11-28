@@ -16,7 +16,8 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage: craft-ext new <name> | build [directory] | pack [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]
+const USAGE: &str = "Usage: craft-ext new <name> [--template effect|gpu-effect|panel|tool|task|data] | build [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]
+  pack [directory] [--native] [--out DIR]
   render [directory] [--effect ID] [--set ID=VALUE]... [--in IN.png | --pattern NAME] [--size WxH] [--time S] [--scale F] [--rounds N] [--compare STORED.png] [--native] [--out OUT.png]
   bench [directory] [--rounds N] [--size WxH]...
   dev [directory] [--bridge PORT]
@@ -24,9 +25,9 @@ A native build runs in craft-plugin-helper, found beside craft-ext or named by C
 
 enum Command {
     Help,
-    New(String),
+    New(Vec<OsString>),
     Build(PathBuf),
-    Pack(PathBuf),
+    Pack(Vec<OsString>),
     Check { directory: PathBuf, bless: bool },
     Render(Vec<OsString>),
     Bench(Vec<OsString>),
@@ -48,9 +49,9 @@ impl Command {
         };
         match (command.to_str(), rest) {
             (Some("-h" | "--help"), []) => Ok(Self::Help),
-            (Some("new"), [name]) => Ok(Self::New(name.to_str().ok_or("plugin names must be valid UTF-8")?.into())),
+            (Some("new"), _) => Ok(Self::New(rest.to_vec())),
             (Some("build"), _) => Ok(Self::Build(directory(rest)?)),
-            (Some("pack"), _) => Ok(Self::Pack(directory(rest)?)),
+            (Some("pack"), _) => Ok(Self::Pack(rest.to_vec())),
             (Some("check"), _) => {
                 let (args, bless) = match rest {
                     [flag, args @ ..] if flag == "--bless" => (args, true),
@@ -86,9 +87,9 @@ impl Command {
                 println!("{USAGE}");
                 Ok(())
             }
-            Self::New(name) => new::run(&name),
+            Self::New(args) => new::run(&args),
             Self::Build(directory) => build::run(&directory),
-            Self::Pack(directory) => pack::run(&directory),
+            Self::Pack(args) => pack::command(&args),
             Self::Check { directory, bless } => check::run(&directory, bless),
             Self::Store(args) => store::run(&args),
             Self::Render(args) => render::run(&args),

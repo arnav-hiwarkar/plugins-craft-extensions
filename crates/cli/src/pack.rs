@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::fs::File;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,8 @@ use craft_plugin::{MANIFEST_FILE, Manifest};
 use craft_plugin_host::{PACKAGE_EXTENSION, PACKAGE_MAX_BYTES, PACKAGE_MAX_ENTRIES};
 use zip::write::SimpleFileOptions;
 
-use crate::{Result, file_in, read_manifest};
+use crate::args::Flags;
+use crate::{Result, bundle, file_in, read_manifest};
 
 /// Every file a bundle of `dir` carries besides the manifest: those the manifest names and the `assets` folder.
 pub(crate) fn bundled_files(dir: &Path, manifest: &Manifest) -> Result<BTreeSet<String>> {
@@ -55,6 +56,59 @@ pub(crate) fn run(directory: &Path) -> Result<()> {
     let (path, _) = pack_to(&dir, |manifest| dir.join(archive_name(manifest)))?;
     println!("Packed {}", path.display());
     Ok(())
+}
+
+/// `craft-ext pack`. `--native` builds the crate with this machine's native library and packs that bundle; `--out` writes
+/// the package and the unpacked bundle folder into another directory.
+pub(crate) fn command(args: &[OsString]) -> Result<()> {
+    let flags = Flags::parse(args, &["--out"], &["--native"])?;
+    let (native, out) = (flags.has("--native"), flags.path("--out"));
+    if !native && out.is_none() {
+        return run(&flags.directory);
+    }
+    let dir = flags.directory.canonicalize().map_err(|error| format!("{}: {error}", flags.directory.display()))?;
+    if native && !dir.join("Cargo.toml").is_file() {
+        return Err("--native builds the native library from Cargo.toml, and this folder has none".into());
+    }
+    let (manifest, text) = read_manifest(&dir)?;
+    let staged = match &out {
+        Some(out) => {
+            fs::create_dir_all(out)?;
+            tempfile::tempdir_in(out)?
+        }
+        None => tempfile::tempdir()?,
+    };
+    let manifest = if native {
+        bundle::stage(&dir, staged.path(), true)?
+    } else {
+        bundle::copy(&dir, staged.path(), &manifest, &text)?;
+        manifest
+    };
+    let unpacked = match &out {
+        Some(out) => Some(replaceable(&out.join(&manifest.id), &dir)?),
+        None => None,
+    };
+    let beside = out.as_deref().unwrap_or(&dir);
+    let (package, _) = pack_to(staged.path(), |manifest| beside.join(archive_name(manifest)))?;
+    if let Some(folder) = unpacked {
+        if folder.exists() {
+            fs::remove_dir_all(&folder)?;
+        }
+        fs::rename(staged.keep(), &folder)?;
+        println!("Bundle {}", folder.display());
+    }
+    println!("Packed {}", package.display());
+    Ok(())
+}
+
+/// `folder`, if nothing is there but an unpacked bundle that does not hold the source `dir`.
+fn replaceable(folder: &Path, dir: &Path) -> Result<PathBuf> {
+    if let Ok(found) = folder.canonicalize()
+        && (dir.starts_with(&found) || !found.join(MANIFEST_FILE).is_file() || found.join("Cargo.toml").exists())
+    {
+        return Err(format!("{} is not an unpacked bundle, so it is left as it is; pick another --out", folder.display()).into());
+    }
+    Ok(folder.to_path_buf())
 }
 
 fn archive_name(manifest: &Manifest) -> String {
