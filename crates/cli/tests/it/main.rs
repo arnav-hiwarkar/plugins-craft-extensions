@@ -21,7 +21,6 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     succeeds(temp.path(), &["new", "soft-glow"]);
     let project = temp.path().join("soft-glow");
     let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
-    assert!(cargo.contains("craft-plugin = { git = \"https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta\", branch = \"kit\" }"));
     assert!(cargo.contains("[workspace]"));
     let lib = fs::read_to_string(project.join("src/lib.rs")).unwrap();
     assert!(lib.contains("params! {") && lib.contains("Settings::read(cx)"));
@@ -58,6 +57,18 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     let mut packed = Vec::new();
     entry.read_to_end(&mut packed).unwrap();
     assert_eq!(packed, WASM);
+}
+
+#[test]
+fn new_pins_the_sdk_rev() {
+    let temp = tempfile::tempdir().unwrap();
+    succeeds(temp.path(), &["new", "soft-glow"]);
+    let output = Command::new("git").current_dir(env!("CARGO_MANIFEST_DIR")).args(["rev-parse", "HEAD"]).output().unwrap();
+    let head = String::from_utf8(output.stdout).unwrap();
+    let head = head.trim();
+    let cargo = fs::read_to_string(temp.path().join("soft-glow/Cargo.toml")).unwrap();
+    assert!(cargo.contains(&format!("craft-plugin = {{ git = \"{KIT}\", rev = \"{head}\" }}")), "{cargo}");
+    assert_eq!(succeeds(temp.path(), &["pin", "--check", "soft-glow"]), format!("pinned to {KIT} at {head}\n"));
 }
 
 fn with_simd(module: &[u8]) -> Vec<u8> {
