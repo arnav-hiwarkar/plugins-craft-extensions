@@ -5,6 +5,7 @@ use craft_plugin::{API, MANIFEST_FILE};
 use craft_plugin_host::testing::Picture;
 
 use crate::Result;
+use crate::pin::KIT_URL;
 
 const CARGO: &str = r#"[package]
 name = "{{name}}"
@@ -17,7 +18,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-craft-plugin = { git = "https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta", branch = "kit" }
+craft-plugin = { git = "{{kit}}", rev = "{{rev}}" }
 
 [workspace]
 "#;
@@ -78,8 +79,9 @@ pub(crate) fn run(name: &str) -> Result<()> {
         "license": "MIT OR Apache-2.0",
         "entry": { "wasm": "plugin.wasm" }
     });
+    let cargo = CARGO.replace("{{name}}", name).replace("{{kit}}", KIT_URL).replace("{{rev}}", env!("CRAFT_EXT_REV"));
     let files = [
-        ("Cargo.toml", CARGO.replace("{{name}}", name)),
+        ("Cargo.toml", cargo),
         ("src/lib.rs", LIB.replace("{{name}}", name).replace("{{title}}", &title)),
         (MANIFEST_FILE, serde_json::to_string_pretty(&manifest)? + "\n"),
         (".gitignore", "/target/\n/plugin.wasm\n/*.craftplugin\n/fixtures/*/actual.png\n/fixtures/*/diff.png\n".into()),
