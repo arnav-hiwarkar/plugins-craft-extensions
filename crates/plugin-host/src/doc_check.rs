@@ -2,13 +2,14 @@
 
 use craft_plugin::doc_core::{DocEdit, DocOp, DocRead, DocValue, KindSpec, NodeRef, OpKind, PropPath, PropType, Ref, Schema, Seg, Time};
 
-/// The key `plugin`'s data `key` is kept under: `<plugin id>.<key>`, so no plugin reads or writes another's.
+/// The key `plugin`'s data `key` is kept under: `<plugin id>/<key>`. A plugin id holds no `/`, so no two plugins
+/// share a key and none reads or writes another's.
 /// A key that would fall under a prefix the app keeps for itself is refused.
 pub fn data_key(schema: &Schema, plugin: &str, key: &str) -> Result<String, String> {
     if key.is_empty() {
         return Err("a data key cannot be empty".into());
     }
-    let kept = format!("{plugin}.{key}");
+    let kept = format!("{plugin}/{key}");
     match schema.reserved_data.iter().find(|reserved| kept.starts_with(reserved.as_str())) {
         Some(reserved) => Err(format!("`{kept}` is under `{reserved}`, which {} keeps for itself", schema.app)),
         None => Ok(kept),

@@ -197,7 +197,7 @@ fn data_is_namespaced_by_plugin() {
     let (glow, blur) = (kept(write("acme.glow", None).unwrap()), kept(write("acme.blur", Some(PATH)).unwrap()));
     assert_ne!(glow, blur, "two plugins' `look` are two keys");
     assert_eq!(glow, data_key(&schema, "acme.glow", "look").unwrap());
-    assert!(glow.starts_with("acme.glow.") && glow.ends_with("look"));
+    assert!(glow.starts_with("acme.glow") && glow.ends_with("look"));
 
     let read = DocRead::Data { node: Some(PATH), key: "look".into() };
     assert_eq!(check_read(&schema, "acme.blur", &read, kind_of), Ok(DocRead::Data { node: Some(PATH), key: blur }));
@@ -247,4 +247,15 @@ fn the_motion_wrappers_edits_pass_the_check_on_a_motion_schema() {
     keyed.step(motion::set_keys(glow, "radius".into(), &keys, true));
     assert_eq!(check_edit(&app, "acme.glow", &keyed, kind_of).map(|edit| edit.ops.len()), Ok(11));
     assert!(check_edit(&app, "acme.glow", &DocEdit { label: "Loop".into(), ops: vec![motion::parent(comp.into(), None)] }, kind_of).is_err());
+}
+
+#[test]
+fn two_plugins_whose_ids_share_a_prefix_never_share_a_data_key() {
+    let schema = schema(None);
+    let key = |plugin: &str, key: &str| data_key(&schema, plugin, key).unwrap();
+    assert_ne!(key("acme", "glow.look"), key("acme.glow", "look"));
+    assert_ne!(key("acme", "glow/look"), key("acme.glow", "look"));
+    assert_ne!(key("acme.glow", "look"), key("acme.glow.look", "look"));
+    let (plugin, kept) = key("acme.glow", "presets/warm").split_once('/').map(|(plugin, kept)| (plugin.to_string(), kept.to_string())).unwrap();
+    assert_eq!((plugin.as_str(), kept.as_str()), ("acme.glow", "presets/warm"), "the plugin's id is what comes before the first `/`");
 }
