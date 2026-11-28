@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 mod caps;
 mod package;
+mod render_cx;
 mod testing;
 
 fn build(extra: &[&str]) {
@@ -187,7 +188,7 @@ impl Host for Recorder {
 
     fn params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
         let params = [("level".to_string(), craft_plugin::Value::Number(10.0 + 10.0 * layer_time))].into();
-        Some(ParamsAt { params, history: Some(7) })
+        Some(ParamsAt { params, history: Some(7), comp_time: None })
     }
 
     fn clipboard(&mut self) -> Result<String, String> {

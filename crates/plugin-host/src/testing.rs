@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    AppEvent, Call, Channel, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place, Plan,
-    PlanPass, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, UiEvent, UiEventKind, UiInput, Value, View, Widget,
+    AppEvent, Call, Channel, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, PixelAspect,
+    Place, Plan, PlanPass, Rect, RenderCx, Scene, Shutter, TaskStatus, ToolEvent, ToolEventKind, UiEvent, UiEventKind, UiInput, Value, View, Widget,
+    WorkingSpace,
 };
 pub use serde_json::json;
 
@@ -332,11 +334,23 @@ struct TestHost<'a> {
     params: Option<&'a BTreeMap<String, Value>>,
     layer_size: [f64; 2],
     spec: Option<&'a EffectSpec>,
+    cancel: Option<&'a Arc<AtomicBool>>,
 }
 
 impl<'a> TestHost<'a> {
     fn bare(recorder: &'a Mutex<Recorder>) -> TestHost<'a> {
-        TestHost { recorder, source: None, layers: None, masks: &[], aux: None, other_frames: None, params: None, layer_size: [0.0; 2], spec: None }
+        TestHost {
+            recorder,
+            source: None,
+            layers: None,
+            masks: &[],
+            aux: None,
+            other_frames: None,
+            params: None,
+            layer_size: [0.0; 2],
+            spec: None,
+            cancel: None,
+        }
     }
 }
 
@@ -430,7 +444,11 @@ impl Host for TestHost<'_> {
     }
 
     fn params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
-        Some(ParamsAt { params: self.params?.clone(), history: Some(0) })
+        Some(ParamsAt { params: self.params?.clone(), history: Some(0), comp_time: None })
+    }
+
+    fn cancel(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.cloned()
     }
 
     fn clipboard(&mut self) -> Result<String, String> {
@@ -521,6 +539,8 @@ impl TestPlugin {
             float: false,
             tolerance: 1,
             error: None,
+            context: RenderCx::default(),
+            cancel: None,
         }
     }
 
@@ -674,6 +694,8 @@ pub struct Render<'a> {
     float: bool,
     tolerance: u8,
     error: Option<String>,
+    context: RenderCx,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Render<'_> {
@@ -750,6 +772,47 @@ impl Render<'_> {
         self
     }
 
+    pub fn seed(mut self, seed: u32) -> Self {
+        self.context.seed = seed;
+        self
+    }
+
+    pub fn pixel_aspect(mut self, aspect: f64) -> Self {
+        self.context.pixel_aspect = PixelAspect(aspect);
+        self
+    }
+
+    pub fn working_space(mut self, space: WorkingSpace) -> Self {
+        self.context.working_space = Some(space);
+        self
+    }
+
+    pub fn shutter(mut self, shutter: Shutter) -> Self {
+        self.context.shutter = Some(shutter);
+        self
+    }
+
+    pub fn span(mut self, start: f64, end: f64) -> Self {
+        self.context.span = Some([start, end]);
+        self
+    }
+
+    pub fn comp_duration(mut self, seconds: f64) -> Self {
+        self.context.comp_duration = seconds;
+        self
+    }
+
+    pub fn adjustment(mut self) -> Self {
+        self.context.adjustment = true;
+        self
+    }
+
+    /// Lets the test call the render off by setting `flag`, for example from a command reply the effect triggers.
+    pub fn cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
     pub fn tolerance(mut self, levels: u8) -> Self {
         self.tolerance = levels;
         self
@@ -794,6 +857,7 @@ impl Render<'_> {
             instance: 1,
             float: self.float,
             linear: false,
+            ..self.context.clone()
         })
     }
 
@@ -837,6 +901,7 @@ impl Render<'_> {
             params: Some(&cx.params),
             layer_size: cx.layer_size,
             spec: self.plugin.spec(&self.effect).ok(),
+            cancel: self.cancel.as_ref(),
         }
     }
 

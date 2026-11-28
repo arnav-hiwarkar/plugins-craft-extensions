@@ -53,6 +53,7 @@ fn access(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -
         | HostCall::CacheHas { .. }
         | HostCall::UploadImage { .. } => Access::Free,
         HostCall::ParamsAt { .. } | HostCall::RemoveImage { .. } => Access::Free,
+        HostCall::Cancelled => Access::Free,
         HostCall::ClipboardRead | HostCall::ClipboardWrite { .. } => Access::Needs(vec![Permission::Clipboard]),
         HostCall::Command { id, params } => host.access(id, params),
         HostCall::ReadFile { root: Root::User, .. } | HostCall::ListFiles { root: Root::User, .. } => Access::Needs(vec![Permission::FilesRead]),

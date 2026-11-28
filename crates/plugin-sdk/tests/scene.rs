@@ -13,6 +13,7 @@ fn cx(size: [u32; 2], scale: f64, offset: [f64; 2]) -> RenderCx {
         instance: 0,
         float: true,
         linear: true,
+        ..Default::default()
     }
 }
 
