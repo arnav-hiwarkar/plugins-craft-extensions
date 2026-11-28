@@ -14,6 +14,7 @@ use craft_plugin_host::{Access, AuxPlanes, Bundle, Host, Limits, Memo, Pixels, P
 use serde_json::{Value, json};
 
 mod caps;
+mod lifecycle;
 mod package;
 mod testing;
 
@@ -882,6 +883,7 @@ fn a_pointwise_render_called_off_between_bands_returns_cancelled_and_caches_noth
     let stopped = called_off_after_a_band(&loaded, "invert", &mut pixels);
     assert!(matches!(stopped, PluginError::Cancelled), "{stopped:?}");
     assert_eq!(loaded.plugin.cached("invert"), None);
+    assert!(pixels == vec![[0.25, 0.25, 0.25, 1.0]; 2 * 256], "a render called off after its first band keeps its input");
 }
 
 #[test]
@@ -895,6 +897,36 @@ fn a_render_called_off_after_a_band_leaves_no_cache_entry_behind() {
     cx.params.insert("amount".into(), craft_plugin::Value::Number(1.0));
     loaded.plugin.render("tally", &cx, &Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
     assert!(loaded.plugin.cached("tally").is_some(), "a finished render keeps its cache writes");
+}
+
+#[test]
+fn a_render_called_off_during_a_host_callback_gets_no_more_answers_from_the_app() {
+    struct CallsOffInMasks(Arc<AtomicBool>, Arc<AtomicUsize>);
+    impl Host for CallsOffInMasks {
+        fn cancel(&self) -> Option<Arc<AtomicBool>> {
+            Some(self.0.clone())
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.store(true, Ordering::Relaxed);
+            Vec::new()
+        }
+    }
+    each_kind(|kind| {
+        let loaded = load(kind, &[]);
+        let (cancel, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let mut cx = cx(1, 1);
+        cx.params.insert("calls".into(), craft_plugin::Value::Number(50.0));
+        let mut pixels: Vec<Pixel> = vec![[0.25, 0.25, 0.25, 1.0]];
+        let stopped = loaded
+            .plugin
+            .render("ask-masks", &cx, &Layout::whole_frame(), None, &mut pixels, || CallsOffInMasks(cancel.clone(), asked.clone()))
+            .unwrap_err();
+        assert!(matches!(stopped, PluginError::Cancelled), "{kind:?} {stopped:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{kind:?}: the app answered host calls after the render was called off");
+        assert_eq!(pixels, [[0.25, 0.25, 0.25, 1.0]], "{kind:?}");
+    });
 }
 
 #[test]
@@ -1048,37 +1080,28 @@ fn an_empty_frame_renders_to_nothing_without_failing() {
 }
 
 #[test]
-fn an_effect_whose_last_band_fails_leaves_each_other_band_finished_or_as_it_was() {
+fn an_effect_whose_last_band_fails_or_traps_leaves_the_frame_as_it_was() {
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        for (size, reach) in [([2, 2], None), ([3, 512], Some(0)), ([3, 512], Some(2))] {
-            let source: Vec<Pixel> = (0..size[0] * size[1]).map(|i| [i as f32, 0.2, 0.3, 1.0]).collect();
-            let mut pixels = source.clone();
-            let failed = pool
-                .install(|| {
-                    loaded.plugin.render(
-                        "half-done",
-                        &cx(size[0], size[1]),
-                        &reach.map_or(Layout::whole_frame(), Layout::neighbourhood),
-                        None,
-                        &mut pixels,
-                        Recorder::default,
-                    )
-                })
-                .unwrap_err();
-            assert!(failed.to_string().contains("gave up half way"), "{kind:?} {reach:?}: {failed}");
-            if reach != Some(0) {
-                assert!(pixels == source, "{kind:?} {reach:?}: a failed render changed a frame that is not changed in place");
-                continue;
-            }
-            let band = 3 * 128;
-            let (earlier, last) = pixels.split_at(source.len() - band);
-            assert!(last == &source[source.len() - band..], "{kind:?}: the failing band");
-            for (at, rows) in earlier.chunks(band).enumerate() {
-                let written = rows.iter().all(|pixel| *pixel == [9.0; 4]);
-                let untouched = rows == &source[at * band..(at + 1) * band];
-                assert!(written || untouched, "{kind:?}: band {at} is neither finished nor as it was");
+        for effect in ["half-done", "late-trap"] {
+            for (size, reach) in [([2, 2], None), ([3, 512], Some(0)), ([3, 512], Some(2))] {
+                let source: Vec<Pixel> = (0..size[0] * size[1]).map(|i| [i as f32, 0.2, 0.3, 1.0]).collect();
+                let mut pixels = source.clone();
+                let failed = pool
+                    .install(|| {
+                        loaded.plugin.render(
+                            effect,
+                            &cx(size[0], size[1]),
+                            &reach.map_or(Layout::whole_frame(), Layout::neighbourhood),
+                            None,
+                            &mut pixels,
+                            Recorder::default,
+                        )
+                    })
+                    .unwrap_err();
+                assert!(failed.to_string().contains("gave up half way"), "{kind:?} {effect} {reach:?}: {failed}");
+                assert!(pixels == source, "{kind:?} {effect} {reach:?}: a failed render changed its frame");
             }
         }
     });

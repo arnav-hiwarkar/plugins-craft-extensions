@@ -16,8 +16,12 @@
 - EC packaging/CI must build `effectcraft-plugin-helper` and ship `craft-plugin-helper` beside the app executable.
 - Kit: expose catalogue dir + cached-revocations reader; manager action to search Discover by exact id.
 - Build infra: worktrees sharing one target dir can pick up stale artifacts; final runs use one checkout per repo.
-- Store (Windows): `store.json` and digest-folder publishes rely on rename-replace, which Windows provides, but directory fsync is skipped there, so a power cut can lose the last committed change; lease files also cannot be deleted while open. Revisit when Windows is a target.
+- Store: an update asking for more permissions replaces the bundle in place, so the plugin is off in apps until they consent again (fails safe; design wanted the old version kept). Needs side-by-side versions or a staged update.
 - EC: a revocation change still restarts every plugin; each store change re-hashes every installed bundle (fine for a few plugins).
 - EC: CLI test runs leave one temp folder behind; no test for applying the language before plugin start.
 - EC: plugin names saved as an optional `name` on project `plugins` entries (not in `plugin_refs`).
-- Helper (macOS): no OS-enforced parent death. If the app is killed (SIGKILL, crash) the host's exit reaper does not run, so a native helper lives on until its getppid watch notices, up to 250 ms, and a helper whose watch thread is starved or stopped by the plugin lives on. Linux uses PR_SET_PDEATHSIG tied to the host's spawner thread. A fix needs a kqueue NOTE_EXIT watch or a launchd-style supervisor.
+- Kit: `Host::finish_writes()` defaults to true; EffectCraft's finish quantises, so EC gets no dirty-row saving until finish reports the rows it touches (or quantise moves into the band).
+- EC packaging: Arch nightly handoff keeps `craft-plugin-helper` only beside the GUI (renamed `effectcraft-nightly-cli` has none); unchecked whether the shared nightly producer in craft-common-actions accepts the extra archive member; riscv64 cross build of the helper unchecked; macOS/Flatpak/nfpm/Nix package builds not run (only the Linux tarball path ran in CI).
+- Store durability and compatibility left for later: older binaries ignoring newer store files; power-loss directory sync beyond the publish path.
+- EC test `ui_locked_color` (restored from 8210050f6) keeps a 5 ms sleep-and-retry loop; replace with a frame-ready signal.
+- Store: the legacy-evidence check (registry.rs:541) treats an unreadable old apps/ folder as no evidence, so a store can start fresh and old approvals need re-granting (fails safe; never grants).

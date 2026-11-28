@@ -252,6 +252,7 @@ impl Plugin {
             bounded: true,
             ui_level: crate::wire::UI_LEVEL,
             hooks: self.hooks.iter().map(|(kind, _)| *kind).collect(),
+            api: Some(crate::API),
         }
     }
 

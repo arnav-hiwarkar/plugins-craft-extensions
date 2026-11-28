@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Who vouches for a plugin.
@@ -16,6 +17,21 @@ pub struct Permission {
     pub reason: String,
 }
 
+impl Permission {
+    /// The line the details and the permission sheet show: the author's reason, or the permission's built-in
+    /// summary when the author gave none.
+    pub fn text(&self) -> String {
+        let reason = self.reason.trim();
+        if !reason.is_empty() {
+            return format!("{}: {reason}", self.id);
+        }
+        match craft_plugin::Permission::ALL.into_iter().find(|p| p.name() == self.id) {
+            Some(known) => format!("{}: {}", self.id, known.summary()),
+            None => self.id.clone(),
+        }
+    }
+}
+
 /// How far a revocation reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RevocationKind {
@@ -28,6 +44,13 @@ pub enum RevocationKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revocation {
     pub kind: RevocationKind,
+    pub reason: String,
+}
+
+/// A release newer than the one offered that no app in scope can run, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub version: String,
     pub reason: String,
 }
 
@@ -46,6 +69,19 @@ pub struct Card {
     pub full_access: bool,
     pub apps: Vec<String>,
     pub revocation: Option<Revocation>,
+    /// Why no app in scope can run `version`, for example "Needs EffectCraft 0.10 or later"; such a card is
+    /// neither installed nor turned on.
+    pub incompatible: Option<String>,
+    /// The newest release, when it is newer than `version` and no app in scope can run it.
+    pub held: Option<Held>,
+}
+
+/// The catalogue as the backend read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub cards: Vec<Card>,
+    /// Seconds since the saved copy shown was signed, when the catalogue could not be reached just now.
+    pub saved_age: Option<u64>,
 }
 
 /// The consent an app has given an installed plugin.
@@ -91,6 +127,8 @@ pub struct Plugin {
     pub installation: Option<String>,
     pub enabled: Vec<AppEnable>,
     pub problems: Vec<PluginProblem>,
+    /// App id to why that app cannot run the installed version; it cannot be turned on there.
+    pub cannot_run: BTreeMap<String, String>,
 }
 
 /// Why the catalogue is not available.
@@ -120,7 +158,7 @@ pub trait Backend {
     /// Every installed plugin, with revocations already applied to `card.revocation`.
     fn installed(&mut self) -> Vec<Plugin>;
     /// The catalogue, or why it could not be read.
-    fn catalogue(&mut self) -> Result<Vec<Card>, CatalogueError>;
+    fn catalogue(&mut self) -> Result<Listing, CatalogueError>;
     /// Installs without enabling anything; returns the plugin id.
     fn install(&mut self, source: Source) -> Result<String, String>;
     fn uninstall(&mut self, id: &str) -> Result<(), String>;
@@ -146,7 +184,8 @@ pub trait Backend {
         self.enable_seen(id, app, grants, full_access, digest)
     }
     fn disable(&mut self, id: &str, app: &str) -> Result<(), String>;
-    /// Installs the newest release. Apps whose consent covers it move along; wider ones stay on their old version.
+    /// Installs the newest release an app in scope can run. Apps whose consent covers it and that can run it move
+    /// along; the others stay on their old version.
     fn update(&mut self, id: &str) -> Result<(), String>;
     /// Makes the previous version the current one.
     fn rollback(&mut self, id: &str) -> Result<(), String>;

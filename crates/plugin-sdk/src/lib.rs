@@ -12,6 +12,7 @@ pub mod typed;
 mod ui;
 mod viewer;
 mod wire;
+mod words;
 
 pub use curve::{Curve, MAX_CURVE_POINTS, default_curves_text};
 pub use effect::{Aux, Cx, Effect, Frame, Image, Pass, Press, Rows};
@@ -24,6 +25,7 @@ pub use typed::{FromParam, LayerParam};
 pub use ui::{Canvas, ListOptions, Menu, Panel, Picked, Selection, Ui};
 pub use viewer::{Bind, Cursor, Handle, Mark, Overlay, Pen, Space, Tool, ToolEvent, ToolEventKind, ToolSpec};
 pub use wire::*;
+pub use words::{ARG, Words, tr};
 
 pub mod prelude {
     pub use crate::host;

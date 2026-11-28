@@ -1,3 +1,5 @@
+> **STOP LINE (owner, 2026-11-28 10:05): finish the units in flight, start no new units, then pause for a status review.**
+
 # Kit build (2026-11-27)
 
 This file is the plan and the rules for the plugin kit build. Every worker reads it first. It lives on archbox at
@@ -272,3 +274,117 @@ enable per app.
     --all-targets` (and `fmt`). Do not run nextest, cargo test, builds, wasm builds or benches. Write the tests, don't
     run them. Done means: it compiles, it is committed and landed, and you reported. Tests, builds and CI run once
     at the end of the whole programme.
+18. **Never wait with `while pgrep -f "<pattern>"`.** The loop's own command line contains the pattern, so it waits
+    forever. Run long commands in the foreground with a timeout, or wait on the PID (`wait <pid>` / `tail --pid`).
+
+## Phase B: improvement loops (owner, 2026-11-27 23:00; overrides rule 17 for testing)
+
+The base is built. From here we improve it in short loops. Tests run on GitHub CI, not on archbox.
+
+### Where things run
+
+| What | Where |
+|---|---|
+| Writing code, `cargo check -p <crate>`, `fmt`, clippy on one crate | archbox worktrees (`$B/bin/cargo`) |
+| Tests, benches, multi-crate clippy, wasm checks | GitHub CI: `$B/bin/ci <ec|cx|launcher> <ref>` pushes a `ci/<branch>-<sha>` ref to GitHub; read results with `gh run list/view -R arnav-hiwarkar/<repo> -b <ci branch>` and `gh run view <id> --log-failed` |
+| A single test that needs a real Mac (macOS sandbox, Metal, windowed checks) | the owner's Mac, at most 2 at a time, run by the coordinator |
+| Nothing | archbox test runs (no nextest/test on archbox from now on) |
+
+CI workflows: craft-extensions `.github/workflows/kit.yml` (lint + wasm + tests on Linux and macOS);
+EffectCraft `.github/workflows/pluginkit.yml` (checks, tests, ui, plugins, kit jobs). Commits keep `[skip ci]`;
+`bin/ci` is how a run starts.
+
+### The loop
+
+1. **Pick** the top 2-3 items from `docs/kit/IMPROVE.md` (ranked backlog; the coordinator owns it).
+2. **Build**: one agent per item, its own worktree and branch, check-only locally, then `bin/ci` on its branch.
+3. **Fix** from `gh run view --log-failed` until green. Two failed fixes for the same failure: stop and report.
+4. **Review**: one GPT-6.2 Sol review per item (medium; high for sandbox, store, render, cache).
+5. **Land** with `bin/land` only when its CI run is green and the review has no open high finding.
+6. **Measure**: CI bench job numbers (counts, bytes, pixels; timing only from the owner's Mac) go into IMPROVE.md
+   next to the item, before and after.
+
+### What to improve first (ranked)
+
+Speed and efficiency of the plugin path, then the author experience, then UI polish:
+1. Measurement first: dispatch and transfer counters plus the 15-case bench suite (speed.md S3/S4) as a CI job that
+   fails on more transfers, bytes or pixel changes.
+2. The light-effect regression (1.1 ms -> 1.8-2.6 ms sandboxed), instance pre-instantiation and copy-on-write module
+   loading (S26, S29, S30).
+3. GPU path: plan memo, a uniform ring with slots of at least 512 B, warm-up plus WGSL cache, pooled draw targets
+   (S14-S17).
+4. EffectCraft render path: CPU-run batching, cache-key scope, static-base composite, GPU ROI (S5-S11).
+5. Shrink the EffectCraft adapter towards 1,000 lines by moving shared code into the kit (`craft-ext-gpu` executor).
+6. SDK: fewer lines per plugin (compare our 13 reference plugins with upstream EC wasm effects, PhotoCraft and
+   VectorCraft plugin crates, and the old platform's SDK); better errors from `craft-ext check`.
+7. UI: keyboard and accessibility on every plugin widget; the manager's look against the launcher's other pages.
+Sources for every item: /home/ash/projects/plugin-beta/study-1127/out/{speed,core,ui,market}.md and the earlier
+Mac study reports in /home/ash/projects/plugin-beta/study-1127/context/study-1127-mac/.
+
+### Testing policy (owner, 23:05)
+
+1. **Affected tests first.** A `ci/` run tests what the change touches. `bin/ci <repo> <ref> '<nextest filterset>'`
+   puts the filter in the run; the workflow uses it (`-E <filter>`, with `-p` lists chosen by the agent). EffectCraft
+   also has `cargo xtask ci --affected`. The full suite runs once per landing on `kit`, not on every try.
+2. **Whose failure is it?** Before fixing a failing test outside our plugin code, check upstream's own CI read-only:
+   `gh run list -R storytold/effectcraft -b main -L 5` and `gh run view <id> --log-failed -R storytold/effectcraft`.
+   If it fails on upstream main too, it is upstream's: add it to `docs/kit/KNOWN-FAILURES.md` (test, upstream run
+   link, date) and move on. Never skip, weaken or `#[ignore]` it. If it passes upstream and fails with us, it is ours.
+3. **Flaky or real?** Re-run a failing test once by itself. If it passes alone, it shares state with another test:
+   fix the shared state (each test owns its probe, folder and globals). No retries, no sleeps.
+4. **Behaviour changed on purpose?** Update the test only with a reason that cites the BUILD.md decision or notes
+   file, in the commit message.
+5. **Two fixes failed** for the same failure: stop, write what you tried in your notes, report.
+6. **Learnings.** Anything that cost more than ten minutes (a stuck tool, a stale build, an upstream surprise) gets
+   one line in `docs/kit/LESSONS.md`: what happened, the rule or script that prevents it. The coordinator turns a
+   lesson seen twice into a rule here or a script in `$B/bin`.
+
+### Machines and agents (owner, 23:15)
+
+| Machine | Runs | Limit |
+|---|---|---|
+| archbox (8 cores, 7 GB) | EffectCraft units (warm target), Sol and Claude agents via delegate_task | 2 cargo slots at -j 3; no tests |
+| owner's Mac | kit, store, manager, launcher units as local Claude agents in `pluginkit/wt/*` clones; macOS-only tests | `nice -j 3`; at most 2 cargo runs and 2 local agents at once |
+| GitHub CI | every test, bench, multi-crate clippy, wasm check | one `ci/` run per unit attempt |
+
+Spread agents across both machines and across Claude and Sol, so one quota running out never stops the programme.
+Lessons go in `docs/kit/LESSONS.md` (archbox copy: `$B/LESSONS.md`).
+
+### Decision: immutable bundles by digest (2026-11-28 03:45; replaces mutable slots, staging and promotion)
+
+Three reviews in a row found races in swapping files inside `<suite>/plugins/<id>/` while other processes run it.
+The premise was wrong. New layout, nothing in it is ever changed after publish:
+
+- `<suite>/plugins/<id>/<digest>/` holds one installed release, with its origin record inside. It is published by
+  unpacking into `<suite>/plugins/.tmp/<random>/`, hashing, then one rename to its digest name. If that name exists,
+  the temporary copy is discarded (installing the same bytes twice is a no-op).
+- `<suite>/apps/<app>/state.json` maps each plugin id to the digest that app approved, its grants, sandbox choice
+  and enabled flag. Every write is under that app's state lock; an approval names a digest and is checked against
+  that digest's own manifest.
+- An update installs a new digest. Apps whose grants cover the new manifest move to it (rebind under the state lock,
+  checked against the new digest's manifest); the rest keep their digest and see "update waiting". The newest
+  installed version that an app hasn't approved is its pending update. Rollback points consent back at an older digest.
+- A running app holds a lease (a locked file under `<digest>/.leases/`) on every digest it has loaded. Garbage
+  collection, under the install lock, deletes a digest folder only when no app's state names it, no lease is held,
+  and it is not the newest installed version of its id. Uninstall clears every app's consent for the id, then
+  collects.
+- Native helpers and wasm reads use the digest folder directly: it can't change, so no snapshots are needed.
+- Revocations are checked against the digest and its origin, read from the same folder.
+- Opening a registry finishes nothing and recovers nothing except deleting `.tmp/` leftovers: there are no swaps.
+- The old `<suite>/plugins/<id>/` layout converts on open, once, under the install lock.
+
+### Decision: one atomic store metadata file (2026-11-28 06:50; refines "immutable bundles by digest")
+
+The intent-file approach kept producing replay races. All store metadata now lives in one `<suite>/store.json`
+(current digest and versions with origins per plugin, consents per app, quarantine records by app, id and digest),
+changed only by lock, read, modify, atomic write. Content stays as immutable digest folders published before the
+metadata that names them; GC removes orphans. No intents, no replay, no per-app state files.
+
+19. **Run only the CI jobs you need while iterating (09:40).** `$B/bin/ci <repo> <ref> '<packages>' '<filter>' '<jobs>'`;
+    jobs are space-separated names. EffectCraft: checks, package, tests, ui, plugins, kit (plus gpu-bench once added);
+    craft-extensions: lint, test, bench, author. Example: `$B/bin/ci ec forgejo/kit-x '' '' 'checks tests'`. Run the
+    full set (no jobs argument) once before you report or land. Merge forgejo/kit first so your branch has the job
+    switches. GitHub runs about 20 jobs at once for the whole account; a full EffectCraft run is 8 of them.
+20. **Never run a full EffectCraft CI run (owner, 09:50; overrides rule 19's "full set once").** Run only the jobs and
+    tests your change touches (`bin/ci` with packages, filter and jobs). Land when those are green and the review is
+    clean. Spend the time on development, not CI.

@@ -21,6 +21,7 @@ pub struct Retained {
     widgets: Vec<Widget>,
     error: Option<String>,
     events: Vec<UiEvent>,
+    sent: Vec<u64>,
     gestures: Vec<u64>,
     gesture: u64,
     started: u64,
@@ -112,7 +113,10 @@ fn lists(widgets: &[Widget]) -> Vec<(u64, Shown<'_>)> {
 
 fn moved_row(row: u32, (old_first, old): Shown, (new_first, new): Shown) -> Option<u32> {
     let Some(item) = row.checked_sub(old_first).and_then(|at| old.get(at as usize)) else { return Some(row) };
-    let mut same = new.iter().enumerate().filter(|(_, other)| *other == item);
+    let mut same = new.iter().enumerate().filter(|(_, other)| match (&item.key, &other.key) {
+        (Some(key), Some(other)) => key == other,
+        _ => *other == item,
+    });
     match (same.next(), same.next()) {
         (Some((at, _)), None) => Some(new_first + at as u32),
         _ => None,
@@ -192,6 +196,10 @@ impl Retained {
         !self.events.is_empty()
     }
 
+    pub fn unanswered(&self, id: u64) -> bool {
+        self.sent.contains(&id) || self.events.iter().any(|event| event.id == id)
+    }
+
     pub fn split(&mut self) {
         self.gesture += 1;
     }
@@ -250,10 +258,11 @@ impl Retained {
 
     fn show(&mut self, view: View) {
         self.views.retain(|shown| shown.id != view.id);
-        if self.views.len() == MAX_VIEWS {
+        if self.views.len() >= MAX_VIEWS {
             let drawn = lists(&self.widgets);
-            let gone = self.views.iter().position(|shown| !drawn.iter().any(|(list, _)| *list == shown.id));
-            self.views.remove(gone.unwrap_or(0));
+            if let Some(gone) = self.views.iter().position(|shown| !drawn.iter().any(|(list, _)| *list == shown.id)) {
+                self.views.remove(gone);
+            }
         }
         self.views.push(view);
         self.stale = true;
@@ -337,6 +346,7 @@ impl Retained {
             events.retain(|event| event.kind.known_to_every_sdk());
         }
         let timers = fired.into_iter().filter(|name| name != LEGACY_TIMER).collect();
+        self.sent = events.iter().map(|event| event.id).collect();
         self.calls += 1;
         let (keys, app, views) = (std::mem::take(&mut self.keys), std::mem::take(&mut self.app), self.views.clone());
         let pressed = std::mem::take(&mut self.pressed);
@@ -372,6 +382,7 @@ impl Retained {
 
     pub fn abandon(&mut self) {
         (self.in_flight, self.stale) = (false, true);
+        self.sent.clear();
     }
 
     pub fn finish(&mut self, reply: Result<PanelReply, String>, now: Duration) {
@@ -379,6 +390,7 @@ impl Retained {
             return self.abandon();
         }
         self.in_flight = false;
+        self.sent.clear();
         self.drawn = true;
         let reply = match reply {
             Ok(reply) => reply,
@@ -661,6 +673,35 @@ mod tests {
     }
 
     #[test]
+    fn a_widget_is_unanswered_while_its_event_waits_or_rides_the_call_in_flight_and_answered_once_a_call_carried_its_latest() {
+        let typed = |text: &str| UiEvent { id: 3, kind: UiEventKind::Text(text.into()) };
+        let field =
+            |text: &str| Ok(PanelReply { widgets: vec![Widget::TextEdit { id: 3, value: text.into(), hint: "Note".into() }], ..Default::default() });
+        let mut panel = drawn(vec![], vec![]);
+        assert!(!panel.unanswered(3));
+        panel.push(vec![typed("a")], "");
+        assert!(panel.unanswered(3));
+        assert_eq!(panel.start(SIZE, ms(16)).map(|input| input.events), Some(vec![typed("a")]));
+        assert!(panel.unanswered(3) && !panel.unanswered(4));
+        panel.push(vec![typed("ab")], "");
+        panel.finish(field("a"), ms(20));
+        assert!(panel.unanswered(3), "the reply to \"a\" does not answer \"ab\"");
+        assert_eq!(panel.start(SIZE, ms(32)).map(|input| input.events), Some(vec![typed("ab")]));
+        assert!(panel.unanswered(3));
+        panel.finish(field("AB"), ms(40));
+        assert_eq!((panel.unanswered(3), panel.widgets()), (false, &[Widget::TextEdit { id: 3, value: "AB".into(), hint: "Note".into() }][..]));
+        panel.push(vec![click(7)], "");
+        panel.start(SIZE, ms(48));
+        panel.finish(Err("trapped".into()), ms(50));
+        assert!(!panel.unanswered(7), "a failed call answers its events too");
+        panel.push(vec![click(8)], "");
+        panel.start(SIZE, ms(64));
+        panel.hide();
+        panel.finish(field("late"), ms(70));
+        assert!(!panel.unanswered(8), "a hidden panel's late reply still ends its call");
+    }
+
+    #[test]
     fn a_row_action_queued_behind_a_reply_that_inserts_rows_follows_its_item_or_is_dropped_when_the_item_is_gone() {
         let item = |text: &str| craft_plugin::Item { cells: vec![text.into()], ..Default::default() };
         let list = |texts: &[&str]| Widget::List {
@@ -692,6 +733,36 @@ mod tests {
     }
 
     #[test]
+    fn a_row_action_on_one_of_two_equal_items_follows_its_key_to_its_new_row_even_when_its_cells_changed() {
+        let take = |key: &str| craft_plugin::Item::new("take").key(key);
+        let list = |items: Vec<craft_plugin::Item>| Widget::List {
+            id: 5,
+            columns: Vec::new(),
+            count: items.len() as u32,
+            first: 0,
+            items,
+            selected: Vec::new(),
+            multi: false,
+            rows: 8,
+            edit: Default::default(),
+        };
+        let answered = |items| Ok(PanelReply { widgets: vec![list(items)], ..Default::default() });
+        let activate = |row| UiEvent { id: 5, kind: UiEventKind::List(ListEvent::Activate(row)) };
+        let mut panel = Retained::new();
+        panel.start(SIZE, ms(0));
+        panel.finish(answered(vec![take("take-1"), take("take-2")]), ms(0));
+        slow_call(&mut panel);
+        panel.push(vec![activate(1)], "");
+        panel.finish(answered(vec![craft_plugin::Item::new("new"), take("take-1"), craft_plugin::Item::new("take, rated").key("take-2")]), ms(20));
+        assert_eq!(panel.start(SIZE, ms(30)).map(|input| input.events), Some(vec![activate(2)]));
+        panel.finish(answered(vec![take("take-2"), take("take-1")]), ms(30));
+        slow_call(&mut panel);
+        panel.push(vec![activate(0)], "");
+        panel.finish(answered(vec![take("take-1"), craft_plugin::Item::new("take")]), ms(40));
+        assert_eq!((panel.pending(), panel.start(SIZE, ms(50))), (false, None), "take-2 is gone and the unkeyed twin is not it");
+    }
+
+    #[test]
     fn a_full_set_of_list_views_makes_room_by_forgetting_a_list_that_is_no_longer_drawn() {
         let list = |id| Widget::List {
             id,
@@ -712,6 +783,29 @@ mod tests {
         panel.push(vec![show(70)], "");
         let views = panel.start(SIZE, ms(1)).map(|input| input.views.iter().map(|view| view.id).collect::<Vec<_>>()).unwrap_or_default();
         assert_eq!((views.len(), views.contains(&1), views.contains(&2), views.contains(&70)), (MAX_VIEWS, true, false, true));
+    }
+
+    #[test]
+    fn a_panel_drawing_seventy_lists_keeps_the_view_of_every_list_it_drew() {
+        let list = |id| Widget::List {
+            id,
+            columns: Vec::new(),
+            count: 100,
+            first: 0,
+            items: Vec::new(),
+            selected: Vec::new(),
+            multi: false,
+            rows: 8,
+            edit: Default::default(),
+        };
+        let mut panel = Retained::new();
+        panel.start(SIZE, ms(0));
+        panel.finish(Ok(PanelReply { widgets: (1..=70).map(list).collect(), ..Default::default() }), ms(0));
+        for id in 1..=70 {
+            panel.push(vec![UiEvent { id, kind: UiEventKind::List(ListEvent::Show { first: id as u32, count: 8 }) }], "");
+        }
+        let views = panel.start(SIZE, ms(1)).map(|input| input.views).unwrap_or_default();
+        assert_eq!(views, (1..=70).map(|id| View { id, first: id as u32, count: 8 }).collect::<Vec<_>>());
     }
 
     #[test]

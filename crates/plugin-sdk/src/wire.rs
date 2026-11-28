@@ -131,6 +131,9 @@ pub struct Contributions {
     pub ui_level: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookKind>,
+    /// The [`crate::API`] of the SDK the plugin was built with; absent from plugins built before it was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<u32>,
 }
 
 pub const UI_LEVEL: u32 = 2;
@@ -142,10 +145,48 @@ impl Contributions {
     }
 
     pub fn check(&self) -> Result<(), String> {
+        if let Some(api) = self.api.filter(|api| *api > crate::API) {
+            return Err(format!("the plugin was built for api {api}, but this app understands api {} at most; update the app", crate::API));
+        }
+        self.check_unique_ids()?;
+        if let Some((command, key)) =
+            self.commands.iter().find_map(|command| command.shortcut.as_deref().filter(|key| !is_chord(key)).map(|key| (&command.id, key)))
+        {
+            return Err(format!(
+                "command `{command}` has shortcut `{key}`, which the app cannot read; write the modifiers Cmd, Ctrl, Shift or Alt and one key, joined by +, like \"Delete\" or \"Cmd+Shift+D\""
+            ));
+        }
         self.effects.iter().try_for_each(|effect| effect.check_bounded(self.bounded))?;
         self.effects.iter().try_for_each(EffectSpec::check_identity)?;
         self.tools.iter().try_for_each(|tool| self.check_options(&tool.id, tool.options.as_deref()))?;
         self.panels.iter().try_for_each(PanelSpec::check)
+    }
+
+    fn check_unique_ids(&self) -> Result<(), String> {
+        let ids: [(&str, Vec<&str>); 5] = [
+            ("effect", self.effects.iter().map(|effect| effect.id.as_str()).collect()),
+            ("panel", self.panels.iter().map(|panel| panel.id.as_str()).collect()),
+            ("command", self.commands.iter().map(|command| command.id.as_str()).collect()),
+            ("tool", self.tools.iter().map(|tool| tool.id.as_str()).collect()),
+            ("task", self.tasks.iter().map(|task| task.id.as_str()).collect()),
+        ];
+        for (kind, ids) in ids {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(id) = ids.into_iter().find(|id| !seen.insert(*id)) {
+                return Err(format!("{kind} `{id}` is declared twice; give each {kind} its own id"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `settings`, the manifest's settings panel, is one of the plugin's panels.
+    pub fn check_settings(&self, settings: Option<&str>) -> Result<(), String> {
+        match settings {
+            Some(settings) if !self.panels.iter().any(|panel| panel.id == settings) => Err(format!(
+                "plugin.json names `{settings}` as its settings panel, but the plugin has no panel `{settings}`; declare it with .panel(\"{settings}\", ..)"
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn check_options(&self, tool: &str, options: Option<&str>) -> Result<(), String> {
@@ -1421,21 +1462,23 @@ pub struct PanelSpec {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelPlace {
-    #[default]
-    Side,
     Bottom,
     Float,
     Status,
     Bar,
+    #[default]
+    #[serde(other)]
+    Side,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelSize {
     Small,
-    #[default]
-    Medium,
     Large,
+    #[default]
+    #[serde(other)]
+    Medium,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -1459,6 +1502,8 @@ pub enum Context {
     Layers,
     Timeline,
     Viewer,
+    #[serde(other)]
+    Unknown,
 }
 
 pub const ICONS: &[&str] = &[
@@ -1655,6 +1700,7 @@ pub enum HostCall {
     ShowPanel { panel: String, instance: Option<String> },
     CommandState { command: String, enabled: bool, checked: Option<bool> },
     ClosePanel { panel: String, instance: Option<String> },
+    Locale,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -1907,6 +1953,8 @@ pub enum Topic {
     Comp,
     Project,
     Edit,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2284,6 +2332,8 @@ pub enum Widget {
         request: FrameRequest,
         size: [f32; 2],
     },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2304,10 +2354,9 @@ impl ListEdit {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TextStyle {
-    Body,
     Heading,
     Weak,
     Mono,
@@ -2315,6 +2364,9 @@ pub enum TextStyle {
     Caption,
     Strong,
     Title,
+    #[default]
+    #[serde(other)]
+    Body,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2333,11 +2385,12 @@ pub struct Column {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnWidth {
-    #[default]
-    Auto,
     Narrow,
     Wide,
     Fill,
+    #[default]
+    #[serde(other)]
+    Auto,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -2351,6 +2404,8 @@ pub struct Item {
     pub open: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weak: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 fn is_zero(depth: &u8) -> bool {
@@ -2385,6 +2440,11 @@ impl Item {
         self.weak = true;
         self
     }
+
+    pub fn key(mut self, key: &str) -> Item {
+        self.key = Some(key.into());
+        self
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -2400,31 +2460,68 @@ pub struct MenuItem {
     pub items: Vec<MenuItem>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Axis {
-    Horizontal,
     Vertical,
+    #[default]
+    #[serde(other)]
+    Horizontal,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Gap {
     Small,
-    Medium,
     Large,
+    #[default]
+    #[serde(other)]
+    Medium,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "s", rename_all = "snake_case")]
 pub enum Shape {
-    Line { points: Vec<[f32; 2]>, color: Paint, width: f32 },
-    Bezier { points: [[f32; 2]; 4], color: Paint, width: f32 },
-    Rect { min: [f32; 2], max: [f32; 2], fill: Option<Paint>, stroke: Option<(Paint, f32)>, radius: f32 },
-    Circle { center: [f32; 2], radius: f32, fill: Option<Paint>, stroke: Option<(Paint, f32)> },
-    Text { pos: [f32; 2], text: String, color: Paint, size: f32 },
-    Polygon { points: Vec<[f32; 2]>, fill: Paint },
-    Image { key: String, min: [f32; 2], max: [f32; 2] },
+    Line {
+        points: Vec<[f32; 2]>,
+        color: Paint,
+        width: f32,
+    },
+    Bezier {
+        points: [[f32; 2]; 4],
+        color: Paint,
+        width: f32,
+    },
+    Rect {
+        min: [f32; 2],
+        max: [f32; 2],
+        fill: Option<Paint>,
+        stroke: Option<(Paint, f32)>,
+        radius: f32,
+    },
+    Circle {
+        center: [f32; 2],
+        radius: f32,
+        fill: Option<Paint>,
+        stroke: Option<(Paint, f32)>,
+    },
+    Text {
+        pos: [f32; 2],
+        text: String,
+        color: Paint,
+        size: f32,
+    },
+    Polygon {
+        points: Vec<[f32; 2]>,
+        fill: Paint,
+    },
+    Image {
+        key: String,
+        min: [f32; 2],
+        max: [f32; 2],
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -2448,6 +2545,59 @@ pub enum Paint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contributions_and_a_reply_from_a_newer_plugin_read_their_unknown_names_as_the_defaults_and_keep_everything_else() {
+        let contributions: Contributions = serde_json::from_str(
+            r#"{"panels":[{"id":"clips","title":"Clips","place":"sidebar_left","size":"huge","keys":["Delete"]}],
+                "commands":[{"id":"grade","title":"Grade","shortcut":null,"context":["node","layers"],"toolbar":true}],"ui_level":9}"#,
+        )
+        .unwrap();
+        let panel = PanelSpec { id: "clips".into(), title: "Clips".into(), keys: vec!["Delete".into()], ..PanelSpec::default() };
+        assert_eq!((contributions.panels, contributions.ui_level), (vec![panel], 9));
+        let command = CommandSpec {
+            id: "grade".into(),
+            title: "Grade".into(),
+            context: vec![Context::Unknown, Context::Layers],
+            toolbar: true,
+            ..CommandSpec::default()
+        };
+        assert_eq!(contributions.commands, vec![command]);
+        let reply: PanelReply = serde_json::from_str(
+            r#"{"widgets":[
+                {"w":"label","text":"Takes","style":"glow"},
+                {"w":"sparkline","id":3,"values":[1,2,3],"children":[{"w":"button","id":4,"text":"Lost","enabled":true}]},
+                {"w":"row","children":[{"w":"gap","gap":"vast"},{"w":"button","id":5,"text":"Apply","enabled":true}]},
+                {"w":"split","id":6,"axis":"diagonal","first":[],"second":[]},
+                {"w":"list","id":7,"columns":[{"title":"Name","width":"golden"}],"count":0,"first":0,"items":[],"selected":[],"multi":false,"rows":4}
+            ],"topics":["playhead","time"],"badge":"new"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reply.widgets,
+            vec![
+                Widget::Label { text: "Takes".into(), style: TextStyle::Body },
+                Widget::Unknown,
+                Widget::Row { children: vec![Widget::Gap { gap: Gap::Medium }, Widget::Button { id: 5, text: "Apply".into(), enabled: true }] },
+                Widget::Split { id: 6, axis: Axis::Horizontal, first: vec![], second: vec![] },
+                Widget::List {
+                    id: 7,
+                    columns: vec![Column { title: "Name".into(), width: ColumnWidth::Auto }],
+                    count: 0,
+                    first: 0,
+                    items: vec![],
+                    selected: vec![],
+                    multi: false,
+                    rows: 4,
+                    edit: ListEdit::default(),
+                },
+            ]
+        );
+        assert_eq!(reply.topics, vec![Topic::Unknown, Topic::Time]);
+        let shapes: Vec<Shape> =
+            serde_json::from_str(r#"[{"s":"arc","radius":3},{"s":"circle","center":[1,2],"radius":3,"fill":"accent","stroke":null}]"#).unwrap();
+        assert_eq!(shapes, vec![Shape::Unknown, Shape::Circle { center: [1.0, 2.0], radius: 3.0, fill: Some(Paint::Accent), stroke: None }]);
+    }
 
     #[test]
     fn a_form_field_condition_is_checked_like_an_effect_parameters() {
@@ -2808,6 +2958,114 @@ mod tests {
         assert_eq!(ghost.check(), Err("effect `glow` has an identity rule on `radius`, which is not one of its params".to_string()));
         let empty = Contributions { effects: vec![spec.identity_when([])], ..Default::default() };
         assert!(empty.check().is_err());
+    }
+
+    fn tool(id: &str) -> ToolSpec {
+        ToolSpec { id: id.into(), name: "Tool".into(), icon: vec![], cursor: Default::default(), named_icon: None, options: None }
+    }
+
+    #[test]
+    fn two_contributions_of_one_kind_with_one_id_are_refused() {
+        let effect = || vec![EffectSpec::new("glow", "Glow", "Light"), EffectSpec::new("glow", "Glow 2", "Light")];
+        let panel = |id: &str| PanelSpec { id: id.into(), title: "P".into(), ..Default::default() };
+        let command = |id: &str| CommandSpec { id: id.into(), title: "C".into(), ..Default::default() };
+        let task = |id: &str| TaskSpec { id: id.into(), title: "T".into() };
+        let cases = [
+            ("effect", Contributions { effects: effect(), ..Default::default() }),
+            ("panel", Contributions { panels: vec![panel("a"), panel("a")], ..Default::default() }),
+            ("command", Contributions { commands: vec![command("a"), command("a")], ..Default::default() }),
+            ("tool", Contributions { tools: vec![tool("a"), tool("a")], ..Default::default() }),
+            ("task", Contributions { tasks: vec![task("a"), task("a")], ..Default::default() }),
+        ];
+        for (kind, contributions) in cases {
+            let refused = contributions.check().unwrap_err();
+            assert!(refused.starts_with(&format!("{kind} `")) && refused.contains("declared twice"), "{kind}: {refused}");
+        }
+        let apart = Contributions {
+            panels: vec![panel("a")],
+            commands: vec![command("a")],
+            tools: vec![tool("a")],
+            tasks: vec![task("a")],
+            ..Default::default()
+        };
+        assert_eq!(apart.check(), Ok(()), "kinds keep separate ids");
+    }
+
+    #[test]
+    fn a_command_shortcut_is_read_by_the_same_rules_as_a_panel_key() {
+        let shortcut = |key: &str| {
+            let commands = vec![CommandSpec { id: "c".into(), title: "C".into(), shortcut: Some(key.into()), ..Default::default() }];
+            Contributions { commands, ..Default::default() }.check()
+        };
+        for key in ["Delete", "Cmd+D", "Cmd+Shift+Left", "Cmd++", "F12", "Alt+,"] {
+            assert_eq!(shortcut(key), Ok(()), "{key}");
+            assert!(is_chord(key));
+        }
+        for key in ["Ctl+D", "Cmd+", "cmd+k", ""] {
+            let refused = shortcut(key).unwrap_err();
+            assert!(refused.starts_with(&format!("command `c` has shortcut `{key}`, which the app cannot read")), "{refused}");
+            assert!(!is_chord(key));
+        }
+    }
+
+    #[test]
+    fn a_popup_default_or_preset_choice_past_its_options_is_refused() {
+        let effect = |default: u32, picked: f64| {
+            let spec = EffectSpec::new("look", "Look", "Light")
+                .param(Param::popup("mode", "Mode", &["Soft", "Hard"], default))
+                .preset("Warm", [("mode", Value::Number(picked))]);
+            Contributions { effects: vec![spec], ..Default::default() }.check()
+        };
+        assert_eq!(effect(1, 1.0), Ok(()));
+        let cases = [
+            (effect(2, 0.0), "effect `look`: popup `mode` defaults to option 2, but it has 2 options"),
+            (effect(0, 2.0), "effect `look`: preset `Warm` picks option 2 of popup `mode`, which has 2 options"),
+            (effect(0, -1.0), "effect `look`: preset `Warm` picks option -1 of popup `mode`, which has 2 options"),
+            (effect(0, 0.5), "effect `look`: preset `Warm` picks option 0.5 of popup `mode`, which has 2 options"),
+        ];
+        for (refused, expected) in cases {
+            assert_eq!(refused, Err(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_slider_default_outside_its_range_is_refused() {
+        let slider = |default: f64| {
+            Contributions {
+                effects: vec![EffectSpec::new("glow", "Glow", "Light").param(Param::slider("amount", "Amount", default, 0.0..=1.0))],
+                ..Default::default()
+            }
+            .check()
+        };
+        for inside in [0.0, 0.5, 1.0] {
+            assert_eq!(slider(inside), Ok(()), "{inside}");
+        }
+        for outside in [-0.1, 1.5, f64::NAN] {
+            let refused = slider(outside).unwrap_err();
+            assert!(
+                refused.starts_with("effect `glow`: parameter `amount` defaults to") && refused.ends_with("outside its range 0..=1"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_panel_named_by_the_manifest_must_be_one_of_the_plugins_panels() {
+        let contributions =
+            Contributions { panels: vec![PanelSpec { id: "options".into(), title: "Options".into(), ..Default::default() }], ..Default::default() };
+        assert_eq!(contributions.check_settings(None), Ok(()));
+        assert_eq!(contributions.check_settings(Some("options")), Ok(()));
+        let refused = contributions.check_settings(Some("settings")).unwrap_err();
+        assert!(refused.starts_with("plugin.json names `settings` as its settings panel, but the plugin has no panel `settings`"), "{refused}");
+    }
+
+    #[test]
+    fn a_plugin_built_for_a_newer_api_is_refused_and_one_that_does_not_say_is_kept() {
+        let reported = |api: serde_json::Value| serde_json::from_value::<Contributions>(serde_json::json!({ "api": api })).unwrap().check();
+        assert_eq!(reported(serde_json::Value::Null), Ok(()));
+        assert_eq!(reported(crate::API.into()), Ok(()));
+        let newer = reported((crate::API + 1).into()).unwrap_err();
+        assert!(newer.contains(&format!("api {}", crate::API + 1)) && newer.contains("update the app"), "{newer}");
     }
 
     #[test]

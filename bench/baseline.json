@@ -19,7 +19,7 @@
           "layout": 1
         },
         "plugin_passes": 0,
-        "wgsl_builds": 1
+        "wgsl_builds": 0
       },
       "pixels": "4e0388615a66b040",
       "threads": 1

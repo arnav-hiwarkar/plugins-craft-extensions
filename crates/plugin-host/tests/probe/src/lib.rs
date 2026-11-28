@@ -96,6 +96,21 @@ impl Effect for HostCalls {
     }
 }
 
+struct AskMasks;
+
+impl Effect for AskMasks {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("ask-masks", "Ask Masks", "Probe").param(Param::slider("calls", "Calls", 0.0, 0.0..=1000.0))
+    }
+
+    fn render(&self, cx: &Cx, _frame: &mut Frame) -> Result<()> {
+        (0..cx.f("calls") as u64).for_each(|_| {
+            cx.masks();
+        });
+        Ok(())
+    }
+}
+
 struct Drift {
     declared: bool,
 }
@@ -1170,6 +1185,22 @@ impl Effect for HalfDone {
     }
 }
 
+struct LateTrap;
+
+impl Effect for LateTrap {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("late-trap", "Late Trap", "Probe")
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        frame.pixels.fill([9.0; 4]);
+        if frame.origin[1] + frame.height < cx.size[1] as usize {
+            return Ok(());
+        }
+        panic!("gave up half way")
+    }
+}
+
 struct MarkBand;
 
 impl Effect for MarkBand {
@@ -1400,7 +1431,11 @@ impl Panel for Watch {
 }
 
 fn wait_while_held() {
-    while host::read_file(Root::Bundle, "hold").is_ok() {
+    wait_while_held_by("hold");
+}
+
+fn wait_while_held_by(file: &str) {
+    while host::read_file(Root::Bundle, file).is_ok() {
         host::notify("held");
     }
 }
@@ -1507,6 +1542,8 @@ fn make() -> Plugin {
         .effect(SceneLater)
         .effect(Spin)
         .effect(HalfDone)
+        .effect(LateTrap)
+        .effect(AskMasks)
         .effect(MarkBand)
         .effect(Recurse)
         .effect(Memo)
@@ -1879,7 +1916,9 @@ impl Panel for Tree {
         let options = ListOptions { columns: &["Take", "Length", "Rating"], rename: true, sortable: true, sorted: self.sorted, ..Default::default() };
         let (order, names) = (&self.order, &self.names);
         let takes =
-            ui.list_with("takes", &options, TAKES, &mut self.takes, |row| Item::cells(&take_cells(order[row], names).each_ref().map(String::as_str)));
+            ui.list_with("takes", &options, TAKES, &mut self.takes, |row| {
+                Item::cells(&take_cells(order[row], names).each_ref().map(String::as_str)).key(&format!("take-{}", order[row]))
+            });
         if let Some(row) = takes.activated {
             self.said = format!("activated {}", take_cells(self.order[row], &self.names)[0]);
         }
@@ -1929,7 +1968,9 @@ struct Notes {
 
 impl Panel for Notes {
     fn ui(&mut self, ui: &mut Ui) {
-        ui.text_edit("note", &mut self.text, "Note");
+        if ui.text_edit("note", &mut self.text, "Note") {
+            wait_while_held_by("hold-notes");
+        }
         ui.label(&format!("note {}: {}", ui.instance().unwrap_or("-"), self.text));
     }
 }

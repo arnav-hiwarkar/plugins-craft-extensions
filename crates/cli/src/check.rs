@@ -28,6 +28,7 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         Some(detail) => context.describe(detail, &error),
         None => context.describe(&error, &error),
     })?;
+    require_simd(&dir, &manifest).map_err(|error| context.error("load", error))?;
     let contributions = plugin.plugin().contributions();
     craft_plugin_host::validate(&bundle.manifest, contributions).map_err(|error| context.describe(&error, &error))?;
 
@@ -141,4 +142,99 @@ fn stage(dir: &Path, staged: &Path, manifest: &Manifest, text: &str) -> Result<B
         fs::copy(source, destination)?;
     }
     Ok(Bundle::open(staged)?.with_mode(RunMode::Sandboxed))
+}
+
+fn require_simd(dir: &Path, manifest: &Manifest) -> Result<()> {
+    let name = manifest.entry.wasm.as_deref().ok_or("check needs a WASM entry in plugin.json")?;
+    simd_module(name, &fs::read(file_in(dir, name)?)?)
+}
+
+fn simd_module(name: &str, module: &[u8]) -> Result<()> {
+    if wasm_features(module).is_some_and(|features| features.contains("simd128")) {
+        return Ok(());
+    }
+    Err(format!(
+        "`{name}` was built without simd128; build it with craft-ext build, which passes -C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint"
+    )
+    .into())
+}
+
+fn wasm_features(module: &[u8]) -> Option<BTreeSet<String>> {
+    let leb = |at: &mut usize| -> Option<usize> {
+        let (mut value, mut shift) = (0usize, 0u32);
+        loop {
+            let byte = *module.get(*at)?;
+            *at += 1;
+            value |= usize::from(byte & 0x7f).checked_shl(shift)?;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+    };
+    let bytes = |at: &mut usize, len: usize| -> Option<&[u8]> {
+        let slice = module.get(*at..at.checked_add(len)?)?;
+        *at += len;
+        Some(slice)
+    };
+    let mut at = 8;
+    while at < module.len() {
+        let id = module[at];
+        at += 1;
+        let size = leb(&mut at)?;
+        let end = at.checked_add(size)?;
+        if id == 0 {
+            let mut inner = at;
+            let len = leb(&mut inner)?;
+            if bytes(&mut inner, len)? == b"target_features" {
+                let mut features = BTreeSet::new();
+                for _ in 0..leb(&mut inner)? {
+                    let prefix = *bytes(&mut inner, 1)?.first()?;
+                    let len = leb(&mut inner)?;
+                    let name = std::str::from_utf8(bytes(&mut inner, len)?).ok()?;
+                    if prefix == b'+' {
+                        features.insert(name.to_string());
+                    }
+                }
+                return Some(features);
+            }
+        }
+        at = end;
+    }
+    Some(BTreeSet::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{simd_module, wasm_features};
+
+    fn module(features: &[u8]) -> Vec<u8> {
+        let mut section = vec![15];
+        section.extend_from_slice(b"target_features");
+        section.extend_from_slice(features);
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        module.push(0);
+        module.push(u8::try_from(section.len()).unwrap());
+        module.extend_from_slice(&section);
+        module
+    }
+
+    #[test]
+    fn check_refuses_a_module_without_simd128() {
+        let with = module(b"\x02+\x07simd128-\x0bbulk-memory");
+        assert_eq!(wasm_features(&with), Some(BTreeSet::from(["simd128".to_string()])));
+        assert!(simd_module("plugin.wasm", &with).is_ok());
+
+        let disabled = module(b"\x01-\x07simd128");
+        let plain = b"\0asm\x01\0\0\0".to_vec();
+        let truncated = module(b"\x01+\x09simd");
+        assert_eq!(wasm_features(&plain), Some(BTreeSet::new()));
+        assert_eq!(wasm_features(&truncated), None);
+        for refused in [disabled, plain, truncated] {
+            let error = simd_module("plugin.wasm", &refused).unwrap_err().to_string();
+            assert!(error.starts_with("`plugin.wasm` was built without simd128; build it with craft-ext build"), "{error}");
+        }
+    }
 }
