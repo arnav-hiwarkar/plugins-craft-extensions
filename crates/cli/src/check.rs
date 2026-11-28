@@ -3,11 +3,11 @@ use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use craft_plugin::{MANIFEST_FILE, Manifest, ParamKind, RunMode};
+use craft_plugin::{MANIFEST_FILE, Manifest, RunMode};
 use craft_plugin_host::Bundle;
 use craft_plugin_host::testing::{Picture, Render, TestPlugin};
 
-use crate::{Result, file_in, fixture, pack};
+use crate::{Result, bundle, file_in, fixture, render};
 
 pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
     let unknown = Context { plugin: &directory.display().to_string(), contribution: "bundle" };
@@ -22,7 +22,8 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         return Err(context.error("manifest", "check needs a WASM entry in plugin.json"));
     }
     let staged = tempfile::tempdir().map_err(|error| context.error("load", error))?;
-    let bundle = stage(&dir, staged.path(), &manifest, &text).map_err(|error| context.error("load", error))?;
+    bundle::copy(&dir, staged.path(), &manifest, &text).map_err(|error| context.error("load", error))?;
+    let bundle = Bundle::open(staged.path()).map_err(|error| context.error("load", error))?.with_mode(RunMode::Sandboxed);
     let plugin = TestPlugin::load(&bundle).map_err(|error| match error.strip_prefix("the plugin could not be loaded: ") {
         Some(detail) if described_contribution(detail).is_none() => context.error("load", error),
         Some(detail) => context.describe(detail, &error),
@@ -52,8 +53,11 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
             .find(|effect| effect.id == config.effect)
             .ok_or_else(|| effect_context.error("describe", "unknown effect"))?;
         let source = config.source(folder).map_err(|error| effect_context.error("fixture compare", error))?;
-        let render = plugin.render(&effect.id).with(config.params).input(source.clone());
-        let actual = render_effect(effect_context, effect, render, source)?;
+        let layers = config.layers(folder, effect).map_err(|error| effect_context.error("fixture compare", error))?;
+        let render = config.apply(plugin.render(&effect.id)).input(source.clone());
+        let render = render::layers_from_source(effect, render, &source);
+        let render = layers.into_iter().fold(render, |render, (id, picture)| render.layer(&id, picture));
+        let actual = render_effect(effect_context, render)?;
         fixture::compare(folder, &actual, config.tolerance, bless).map_err(|error| effect_context.error("fixture compare", error))?;
         tested.insert(&effect.id);
     }
@@ -61,7 +65,7 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         let contribution = format!("effect `{}`", effect.id);
         let render = plugin.render(&effect.id);
         let source = render.source();
-        render_effect(Context { contribution: &contribution, ..context }, effect, render, source)?;
+        render_effect(Context { contribution: &contribution, ..context }, render::layers_from_source(effect, render, &source))?;
     }
     match (fixtures.len(), bless) {
         (0, _) => println!("no fixtures: smoke render only"),
@@ -102,9 +106,7 @@ fn described_contribution(error: &str) -> Option<&str> {
     error.get(..kind.len() + id.len() + 3)
 }
 
-fn render_effect(context: Context<'_>, effect: &craft_plugin::EffectSpec, render: Render<'_>, source: Picture) -> Result<Picture> {
-    let render =
-        effect.params.iter().filter(|param| param.kind == ParamKind::Layer).fold(render, |render, param| render.layer(&param.id, source.clone()));
+fn render_effect(context: Context<'_>, render: Render<'_>) -> Result<Picture> {
     render.layout().map_err(|error| context.error("layout", error))?;
     render.run().map_err(|error| context.error("render", error))
 }
@@ -130,18 +132,6 @@ fn fixture_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     fixtures.sort();
     Ok(fixtures)
-}
-
-fn stage(dir: &Path, staged: &Path, manifest: &Manifest, text: &str) -> Result<Bundle> {
-    fs::write(staged.join(MANIFEST_FILE), text)?;
-    for name in pack::referenced_files(manifest).into_iter().filter(|name| *name != MANIFEST_FILE) {
-        let source = file_in(dir, name)?;
-        let destination = staged.join(name);
-        let parent = destination.parent().ok_or("invalid bundle path")?;
-        fs::create_dir_all(parent)?;
-        fs::copy(source, destination)?;
-    }
-    Ok(Bundle::open(staged)?.with_mode(RunMode::Sandboxed))
 }
 
 fn require_simd(dir: &Path, manifest: &Manifest) -> Result<()> {
