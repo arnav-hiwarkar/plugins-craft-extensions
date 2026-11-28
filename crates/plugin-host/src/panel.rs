@@ -32,7 +32,7 @@ pub struct Retained {
     views: Vec<View>,
     pressed: Vec<String>,
     menu: Vec<MenuItem>,
-    menus: Vec<u64>,
+    menus: Menus,
     level: u32,
     size: [f32; 2],
     drawn: bool,
@@ -89,7 +89,37 @@ pub(crate) fn walk<'w>(widgets: &'w [Widget], visit: &mut impl FnMut(&'w Widget)
     }
 }
 
+#[derive(Debug, Default)]
+struct Menus {
+    drawn: Vec<u64>,
+    older: Vec<u64>,
+}
+
+impl Menus {
+    fn contains(&self, id: &u64) -> bool {
+        self.drawn.contains(id) || self.older.contains(id)
+    }
+
+    fn redrawn(&mut self, widgets: &[Widget], queued: bool) {
+        let drawn = std::mem::replace(&mut self.drawn, menu_ids(widgets));
+        if queued {
+            for id in drawn {
+                if !self.contains(&id) {
+                    self.older.push(id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MENU_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn menu_ids(widgets: &[Widget]) -> Vec<u64> {
+    #[cfg(test)]
+    MENU_WALKS.with(|walks| walks.set(walks.get() + 1));
     let mut menus = vec![PANEL_MENU];
     walk(widgets, &mut |widget| {
         if let Widget::Menu { id, .. } = widget {
@@ -139,11 +169,11 @@ fn moved(event: &UiEvent, old: Shown, new: Shown) -> Option<UiEvent> {
     Some(UiEvent { id: event.id, kind: UiEventKind::List(kind) })
 }
 
-fn picked(event: &UiEvent, menus: &[u64]) -> bool {
+fn picked(event: &UiEvent, menus: &Menus) -> bool {
     matches!(event.kind, UiEventKind::Number(_)) && menus.contains(&event.id)
 }
 
-fn one_call(events: &[UiEvent], gestures: &[u64], menus: &[u64]) -> usize {
+fn one_call(events: &[UiEvent], gestures: &[u64], menus: &Menus) -> usize {
     let mut acted = Vec::new();
     let collapses = |event: &UiEvent| matches!(event.kind, UiEventKind::Click | UiEventKind::Bool(_) | UiEventKind::Drop(_)) || picked(event, menus);
     events
@@ -221,12 +251,8 @@ impl Retained {
     }
 
     pub fn push(&mut self, events: Vec<UiEvent>, keys: &str) {
-        for id in menu_ids(&self.widgets) {
-            if !self.menus.contains(&id) {
-                self.menus.push(id);
-            }
-        }
-        let (in_flight, level, menus) = (self.in_flight, self.level, self.menus.clone());
+        let (in_flight, level) = (self.in_flight, self.level);
+        let menus = std::mem::take(&mut self.menus);
         for event in events.into_iter().filter(|event| event.kind.ui_level() <= level) {
             if let UiEventKind::List(ListEvent::Show { first, count }) = event.kind {
                 self.show(View { id: event.id, first, count });
@@ -247,6 +273,7 @@ impl Retained {
                 }
             }
         }
+        self.menus = menus;
         while self.events.len() > MAX_BACKLOG
             && let Some(oldest) = self.events.iter().position(|event| motion(&event.kind))
         {
@@ -296,7 +323,7 @@ impl Retained {
         self.hidden = true;
         self.events.clear();
         self.gestures.clear();
-        self.menus.clear();
+        self.menus.older.clear();
         self.keys.clear();
         self.pressed.clear();
     }
@@ -340,7 +367,7 @@ impl Retained {
         self.gestures.drain(..end);
         let mut events: Vec<UiEvent> = self.events.drain(..end).collect();
         if self.events.is_empty() {
-            self.menus.clear();
+            self.menus.older.clear();
         }
         if self.legacy {
             events.retain(|event| event.kind.known_to_every_sdk());
@@ -401,6 +428,7 @@ impl Retained {
         };
         self.error = None;
         self.follow_rows(&reply.widgets);
+        self.menus.redrawn(&reply.widgets, !self.events.is_empty());
         self.widgets = reply.widgets;
         self.menu = reply.menu;
         self.topics = reply.topics;
@@ -636,6 +664,23 @@ mod tests {
         assert_eq!(events(&mut panel, 48), Some(vec![pick(5, 1.0)]));
         assert_eq!(events(&mut panel, 64), Some(vec![pick(5, 3.0), pick(PANEL_MENU, 0.0)]));
         assert_eq!(events(&mut panel, 80), Some(vec![pick(PANEL_MENU, 2.0)]));
+    }
+
+    #[test]
+    fn push_with_events_does_not_walk_the_tree() {
+        let mut panel = Retained::new();
+        panel.start(SIZE, ms(0));
+        let menu = Widget::Column { children: vec![Widget::Menu { id: 5, text: Some("Actions".into()), items: Vec::new() }] };
+        panel.finish(Ok(PanelReply { widgets: vec![menu], ..Default::default() }), ms(0));
+        let walks = MENU_WALKS.with(std::cell::Cell::get);
+        slow_call(&mut panel);
+        for x in 0..100 {
+            panel.push(vec![pointer(3, x as f32, PointerPhase::Hover), UiEvent { id: 5, kind: UiEventKind::Number(1.0) }], "");
+        }
+        assert_eq!(MENU_WALKS.with(std::cell::Cell::get), walks);
+        panel.finish(reply(vec![], vec![]), ms(40));
+        assert_eq!(MENU_WALKS.with(std::cell::Cell::get), walks + 1);
+        assert!(events(&mut panel, 48).is_some_and(|events| events.contains(&UiEvent { id: 5, kind: UiEventKind::Number(1.0) })));
     }
 
     #[test]
