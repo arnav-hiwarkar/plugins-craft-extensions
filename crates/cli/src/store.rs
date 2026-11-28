@@ -1,9 +1,9 @@
-use craft_ext_core::catalogue::{Index, PackageFile, Release, Severity};
+use craft_ext_core::catalogue::{Index, PackageFile, Release};
 use craft_ext_core::id::{AppId, ExtensionId};
 use craft_ext_core::signature::{PublicKey, SecretKey, verify};
-use craft_ext_market::{Catalogue, Curl, index_url, keys, sha256_hex};
+use craft_ext_market::{Catalogue, Curl, MarketError, Offer, checked_manifest, index_url, keys, offer, sha256_hex};
 use craft_ext_store::location::{Os, root_for};
-use craft_ext_store::{Origin, Registry, Source};
+use craft_ext_store::{App, Origin, Registry, Source};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -12,10 +12,10 @@ const USAGE: &str = "craft-ext store index keygen --out <file>
 craft-ext store index build --bundles <dir> --out <dir> --key <seed-file> --vendor <login> [--github-id N] [--tier official|verified|community]
 craft-ext store index sign --key <seed-file> [--dir <dist>]
 craft-ext store index verify --pub <hex> [--dir <dist>]
-craft-ext store install <file|id> --app <app> [--suite <dir>] [--index <url>]
-craft-ext store list --app <app> [--suite <dir>]
-craft-ext store enable <id> --app <app> [--suite <dir>]
-craft-ext store disable <id> --app <app> [--suite <dir>]";
+craft-ext store install <file|id> --app <app> --app-version <version> [--suite <dir>] [--index <url>]
+craft-ext store list --app <app> --app-version <version> [--suite <dir>]
+craft-ext store enable <id> --app <app> --app-version <version> [--suite <dir>]
+craft-ext store disable <id> --app <app> --app-version <version> [--suite <dir>]";
 
 type Outcome = Result<String, String>;
 
@@ -63,13 +63,22 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn registry(&self) -> Result<Registry, String> {
+    fn app(&self) -> Result<App, String> {
         let app = self.need("app")?;
         AppId::new(app).map_err(|e| format!("{app}: {e}"))?;
+        let version = self.need("app-version")?;
+        craft_ext_core::version::Version::parse(version).map_err(|e| format!("--app-version {version}: {e}"))?;
+        Ok(App::new(app, app, version))
+    }
+
+    fn registry(&self) -> Result<Registry, String> {
+        let app = self.app()?;
         let suite = self.suite()?;
-        let mut registry = Registry::for_app(&suite, app);
-        if let Ok(index) = catalogue(self, &suite).cached() {
-            registry.set_revocations(index.revocations);
+        let mut registry = Registry::for_app_at(&suite, &app);
+        match catalogue(self, &suite).cached() {
+            Ok(index) => registry.set_revocations(index.revocations),
+            Err(MarketError::NoCache) => {}
+            Err(e) => return Err(format!("the plugin catalogue cache is damaged, so its revocations are unknown; refresh it ({e})")),
         }
         Ok(registry)
     }
@@ -264,7 +273,7 @@ fn install(a: &Args<'_>, what: &str) -> Outcome {
         ));
     }
     let id = ExtensionId::new(what).map_err(|e| format!("{what}: not a file and not a plugin id ({e})"))?;
-    let app = AppId::new(a.need("app")?).map_err(|e| e.to_string())?;
+    let app = a.app()?;
     let suite = a.suite()?;
     let market = catalogue(a, &suite);
     let snapshot = market.snapshot(now()).map_err(|e| e.to_string())?;
@@ -275,16 +284,15 @@ fn install(a: &Args<'_>, what: &str) -> Outcome {
     registry.set_revocations(index.revocations.clone());
     let row = index.package(&id).ok_or_else(|| format!("{id} is not in the catalogue"))?;
     let file: PackageFile = market.package_file(row).map_err(|e| e.to_string())?;
-    let release = file
-        .releases
-        .iter()
-        .filter(|r| r.apps.is_empty() || r.apps.contains_key(&app))
-        .filter(|r| index.revocation(&id, r.version, None).is_none_or(|rev| rev.severity < Severity::BlockNew))
-        .max_by_key(|r| r.version)
-        .ok_or_else(|| format!("{id} has no release for {app}"))?;
-    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let platform = craft_plugin::native_target();
+    let release = match offer(&index, &file, std::slice::from_ref(&app), &platform) {
+        Offer { best: Some(release), .. } => release,
+        Offer { held: Some((held, why)), .. } => return Err(format!("{id} {}: {why}", held.version)),
+        Offer { .. } => return Err(format!("{id} has no release for {} on {platform}", app.id)),
+    };
     let asset = release.asset_for(&platform).ok_or_else(|| format!("{id} {} has no file for {platform}", release.version))?;
     let download = market.download(asset, &row.repo, &suite.join("downloads")).map_err(|e| e.to_string())?;
+    checked_manifest(download.path(), id.as_str(), &release.version)?;
     let bundle = registry.install_from_store(download.path(), Origin::store(&download.archive_sha256, &row.vendor)).map_err(|e| e.to_string())?;
     Ok(format!("installed {} {} from the store; enable it with `enable {}`", bundle.manifest.id, bundle.manifest.version, bundle.manifest.id))
 }
@@ -377,9 +385,21 @@ mod tests {
         assert!(call(&["index", "verify", "--pub", &public, "--dir", out.to_str().unwrap()]).unwrap().starts_with("signature ok"));
         let suite = dir.path().join("suite");
         let url = format!("file://{}/index.json", out.canonicalize().unwrap().display());
-        let installed =
-            call(&["install", "io.github.alice.glow", "--app", "effectcraft", "--suite", suite.to_str().unwrap(), "--index", &url, "--pub", &public])
-                .unwrap();
+        let installed = call(&[
+            "install",
+            "io.github.alice.glow",
+            "--app",
+            "effectcraft",
+            "--app-version",
+            "0.10.0",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--index",
+            &url,
+            "--pub",
+            &public,
+        ])
+        .unwrap();
         assert!(installed.starts_with("installed io.github.alice.glow 1.0.0 from the store"), "{installed}");
     }
 
@@ -391,15 +411,15 @@ mod tests {
         std::fs::write(source.path().join("plugin.json"), manifest).unwrap();
         std::fs::write(source.path().join("glow.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let s = suite.path().to_str().unwrap();
-        let installed = call(&["install", source.path().to_str().unwrap(), "--app", "effectcraft", "--suite", s]).unwrap();
+        let installed = call(&["install", source.path().to_str().unwrap(), "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
         assert!(installed.starts_with("installed io.github.alice.glow 1.0.0 from a file"), "{installed}");
-        call(&["enable", "io.github.alice.glow", "--app", "effectcraft", "--suite", s]).unwrap();
-        let ec = call(&["list", "--app", "effectcraft", "--suite", s]).unwrap();
-        let pc = call(&["list", "--app", "photocraft", "--suite", s]).unwrap();
+        call(&["enable", "io.github.alice.glow", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
+        let ec = call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
+        let pc = call(&["list", "--app", "photocraft", "--app-version", "0.1.0", "--suite", s]).unwrap();
         assert_eq!(ec, "io.github.alice.glow 1.0.0 (file) enabled");
         assert_eq!(pc, "io.github.alice.glow 1.0.0 (file) off: it has not been approved yet");
-        call(&["disable", "io.github.alice.glow", "--app", "effectcraft", "--suite", s]).unwrap();
-        assert!(call(&["list", "--app", "effectcraft", "--suite", s]).unwrap().ends_with("off: it is turned off"));
-        assert!(call(&["enable", "io.github.alice.glow", "--app", "Bad App", "--suite", s]).is_err());
+        call(&["disable", "io.github.alice.glow", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
+        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().ends_with("off: it is turned off"));
+        assert!(call(&["enable", "io.github.alice.glow", "--app", "Bad App", "--app-version", "1.0.0", "--suite", s]).is_err());
     }
 }

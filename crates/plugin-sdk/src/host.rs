@@ -29,6 +29,12 @@ pub fn notify(message: impl Display) {
     let _ = call::<serde_json::Value>(&HostCall::Notify { message: message.to_string() }, &[]);
 }
 
+/// The app's locale, such as `en`, `de` or `pt-BR`. Text written with [`crate::tr`] or as `"@key"` is already translated;
+/// read this only to format numbers, dates or other text the plugin makes itself.
+pub fn locale() -> String {
+    call::<String>(&HostCall::Locale, &[]).map_or_else(|_| "en".to_string(), |(locale, _)| locale)
+}
+
 pub fn command(id: &str, params: impl Serialize) -> Result<serde_json::Value> {
     let params = serde_json::to_value(params)?;
     call(&HostCall::Command { id: id.into(), params }, &[]).map(|(value, _)| value)

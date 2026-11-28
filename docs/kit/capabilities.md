@@ -98,3 +98,27 @@ EffectSpec::new("glow", "@glow.name", "@category.light").param(Param::slider("am
 When the plugin loads, the app looks the key up in the table for its locale (`de-AT`), then its language (`de`), then
 `en`. A key found nowhere shows as the key without `@`. Apps set the locale once with
 `craft_plugin_host::set_locale("de")` before loading plugins.
+
+### Text in panels, forms and overlays
+
+The same keys work in everything a plugin sends while it runs: panel and effect-control widgets (labels, buttons,
+sliders, hints, options, tabs, group titles, list columns and cells, menus, tooltips, progress text), the panel menu,
+canvas and overlay text, handle names, form titles, field names and options, notifications, task progress and a hook's
+veto reason. The app translates them with the plugin's tables when the reply arrives, so the plugin writes no
+lookup code. Text the user typed (`text_edit`, `text_area` values) is never translated.
+
+Add arguments with `tr`, which fills `{0}`, `{1}` in the table text in order:
+
+```rust
+ui.label(&craft_plugin::tr("export.saved", &[&path, &frames]));
+```
+
+```json
+{ "export.saved": "Saved {1} frames to {0}" }
+```
+
+At run time a string is replaced only when the whole string is a key that a table has. A key found nowhere shows as
+written, with its `@`, so user data such as a layer called `@ash` is never changed. Widget ids come from the
+untranslated key, so a widget keeps its state and clicks in every language. `craft_plugin::host::locale()` returns
+the app's locale (`en` by default) for text the plugin formats itself, such as numbers and dates. Changing the
+locale takes a plugin reload.

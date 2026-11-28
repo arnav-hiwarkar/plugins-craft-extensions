@@ -2,10 +2,13 @@ mod app;
 #[cfg(not(target_family = "wasm"))]
 mod cache;
 pub mod data;
+pub mod forward;
 mod host;
 mod images;
 mod journal;
 pub mod kernels;
+#[cfg(not(target_family = "wasm"))]
+pub mod lifecycle;
 mod locale;
 mod measure;
 mod panel;

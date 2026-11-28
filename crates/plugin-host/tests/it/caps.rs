@@ -129,3 +129,141 @@ fn localised_labels_use_the_app_locale_then_its_language_then_english_then_the_k
     assert_eq!(shown, ["glow", "light", "amount", "hello"]);
     assert!(logs.iter().any(|line| line.starts_with("string table `strings/en.json` was not read: ")), "{logs:?}");
 }
+
+struct Marked;
+
+impl Effect for Marked {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("marked", "@glow", "@light")
+    }
+
+    fn overlay(&self, _cx: &Cx, overlay: &mut craft_plugin::Overlay) {
+        overlay.text([0.0, 0.0], "@mark").text([0.0, 1.0], "@ash");
+    }
+}
+
+#[derive(Default)]
+struct Settings {
+    answered: Option<String>,
+}
+
+impl craft_plugin::Panel for Settings {
+    fn ui(&mut self, ui: &mut craft_plugin::Ui) {
+        ui.label(&craft_plugin::tr("count", &[&3, &"Ash"]));
+        ui.label(&craft_plugin::host::locale());
+        if ui.button("@go") {
+            let form = craft_plugin::Form::new("@settings").field(Param::popup("mode", "@mode", &["@fast", "@ash"], 0));
+            self.answered = Some(format!("{:?}", craft_plugin::host::form(form)));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Forms {
+    shown: Vec<craft_plugin::Form>,
+}
+
+impl Host for Forms {
+    fn form(&mut self, form: &craft_plugin::Form) -> Result<Option<BTreeMap<String, Value>>, String> {
+        self.shown.push(form.clone());
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_form_shows_its_labels_from_the_plugins_string_table() {
+    craft_plugin_host::set_locale("de");
+    let mut manifest = manifest("test.localform");
+    manifest["strings"] = json!({"de": "strings/de.json"});
+    let ask = || {
+        let form = craft_plugin::Form::new("@title").field(Param::popup("mode", "@mode", &["@soft", "Hard"], 0)).field(Param::slider(
+            "size",
+            "@size",
+            1.0,
+            0.0..=2.0,
+        ));
+        craft_plugin::host::form(form).map(drop)
+    };
+    let table = r#"{"title": "Einstellungen", "mode": "Modus", "soft": "Weich"}"#;
+    let (_dir, loaded) = load(manifest, craft_plugin::Plugin::new().command("ask", "Ask", ask), &[("strings/de.json", table)]);
+    let mut asked = Forms::default();
+    loaded.unwrap().call::<()>(&craft_plugin::Call::Command { command: "ask".into() }, None, &mut asked).unwrap();
+    let form = &asked.shown[0];
+    assert_eq!(form.title, "Einstellungen");
+    assert_eq!(
+        [form.fields[0].name.as_str(), form.fields[1].name.as_str()],
+        ["Modus", "@size"],
+        "a key no table has stays as written, as kit forms do"
+    );
+    assert!(matches!(&form.fields[0].kind, craft_plugin::ParamKind::Popup { options, .. } if options == &["Weich", "Hard"]));
+    assert_eq!([form.fields[0].id.as_str(), form.fields[1].id.as_str()], ["mode", "size"], "ids stay as the plugin wrote them");
+}
+
+const MARKED_EN: &str =
+    r#"{"go": "Go", "count": "{0} items for {1}", "mark": "Centre", "settings": "Settings", "mode": "Mode", "fast": "Fast", "late": "Too late"}"#;
+const MARKED_DE: &str =
+    r#"{"go": "Los", "count": "{1}: {0} Dinge", "mark": "Mitte", "settings": "Einstellungen", "mode": "Modus", "fast": "Schnell"}"#;
+
+struct Shown {
+    texts: Vec<String>,
+    go: u64,
+    form: craft_plugin::Form,
+    marks: Vec<String>,
+    veto: HookReply,
+}
+
+fn shown(locale: &str) -> Shown {
+    use craft_plugin::{Call, PanelReply, Shape, UiEvent, UiEventKind, UiInput, Widget};
+    craft_plugin_host::set_locale(locale);
+    let mut manifest = manifest("test.replies");
+    manifest["strings"] = json!({"en": "strings/en.json", "de": "strings/de.json"});
+    let plugin = craft_plugin::Plugin::new()
+        .effect(Marked)
+        .panel("settings", "@settings", Settings::default())
+        .hook(HookKind::BeforeExport, |_| Ok(HookReply::Veto { reason: "@late".into() }));
+    let (_dir, loaded) = load(manifest, plugin, &[("strings/en.json", MARKED_EN), ("strings/de.json", MARKED_DE)]);
+    let plugin = loaded.unwrap();
+    let mut host = Forms::default();
+    let panel =
+        |input: UiInput, host: &mut Forms| -> PanelReply { plugin.call(&Call::Panel { panel: "settings".into(), input }, None, host).unwrap() };
+    let first = panel(UiInput::default(), &mut host);
+    let mut texts = Vec::new();
+    let mut go = 0;
+    for widget in &first.widgets {
+        match widget {
+            Widget::Label { text, .. } => texts.push(text.clone()),
+            Widget::Button { id, text, .. } => {
+                go = *id;
+                texts.push(text.clone());
+            }
+            _ => {}
+        }
+    }
+    panel(UiInput { events: vec![UiEvent { id: go, kind: UiEventKind::Click }], ..Default::default() }, &mut host);
+    let overlay: craft_plugin::Overlay = plugin.call(&Call::Overlay { effect: "marked".into(), cx: RenderCx::default() }, None, &mut Quiet).unwrap();
+    let marks = overlay.marks.iter().filter_map(|mark| if let Shape::Text { text, .. } = &mark.shape { Some(text.clone()) } else { None }).collect();
+    let veto = plugin.hook(&mut Quiet, HookKind::BeforeExport, "/out/a.gif").unwrap();
+    Shown { texts, go, form: host.shown.pop().expect("the click opened a form"), marks, veto }
+}
+
+#[test]
+fn a_panel_form_and_overlay_from_the_plugin_show_german_text_under_de() {
+    let (en, de) = (shown("en"), shown("de"));
+    assert_eq!(en.texts, ["3 items for Ash", "en", "Go"]);
+    assert_eq!(de.texts, ["Ash: 3 Dinge", "de", "Los"]);
+    assert_eq!(en.go, de.go, "a localised button keeps its id in every language");
+    let fields = |form: &craft_plugin::Form| {
+        let craft_plugin::ParamKind::Popup { options, .. } = &form.fields[0].kind else { panic!("a popup") };
+        (form.title.clone(), form.fields[0].name.clone(), options.clone())
+    };
+    assert_eq!(fields(&de.form), ("Einstellungen".into(), "Modus".into(), vec!["Schnell".to_string(), "@ash".into()]));
+    assert_eq!(fields(&en.form).0, "Settings");
+    assert_eq!(de.marks, ["Mitte", "@ash"]);
+    assert_eq!(en.veto, HookReply::Veto { reason: "Too late".into() });
+    assert_eq!(de.veto, HookReply::Veto { reason: "Too late".into() }, "a key the locale lacks falls back to English");
+}
+
+#[test]
+fn host_locale_returns_the_app_locale() {
+    assert_eq!(shown("pt-BR").texts[1], "pt-BR");
+}

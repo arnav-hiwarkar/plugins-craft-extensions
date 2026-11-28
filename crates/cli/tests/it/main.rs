@@ -60,9 +60,19 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     assert_eq!(packed, WASM);
 }
 
+fn with_simd(module: &[u8]) -> Vec<u8> {
+    let mut section = vec![15];
+    section.extend_from_slice(b"target_features\x01+\x07simd128");
+    let mut module = module.to_vec();
+    module.push(0);
+    module.push(u8::try_from(section.len()).unwrap());
+    module.extend_from_slice(&section);
+    module
+}
+
 fn fixture(dir: &Path, manifest: &str) {
     fs::write(dir.join("plugin.json"), manifest).unwrap();
-    fs::write(dir.join("shared.wasm"), WASM).unwrap();
+    fs::write(dir.join("shared.wasm"), with_simd(WASM)).unwrap();
 }
 
 #[test]
@@ -74,6 +84,11 @@ fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("fixture compare: no fixtures to bless"), "{error}");
+    fs::write(dir.path().join("shared.wasm"), WASM).unwrap();
+    let output = invoke(dir.path(), &["check"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("plugin `test.shared`, bundle, load: `shared.wasm` was built without simd128"), "{error}");
     fs::write(dir.path().join("shared.wasm"), b"broken wasm").unwrap();
     let output = invoke(dir.path(), &["check"]);
     assert!(!output.status.success());
@@ -119,6 +134,7 @@ fn build_packages_the_wasm_artifact_reported_by_cargo() {
     fs::write(&cargo, r#"#!/bin/sh
 test "$1|$2|$3|$4|$5|$6|$7" = "build|--target|wasm32-unknown-unknown|--release|--lib|--message-format=json-render-diagnostics|--manifest-path" || exit 2
 test "$8" = "$PWD/Cargo.toml" || exit 3
+case "$CARGO_ENCODED_RUSTFLAGS" in *target-feature=+simd128,*) ;; *) exit 4 ;; esac
 cat "$CRAFT_EXT_TEST_CARGO_REPORT"
 "#).unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
@@ -213,4 +229,122 @@ fn check_rejects_symlinked_fixture_directories_and_baselines() {
         assert!(error.contains("fixture compare:") && error.contains("expected.png is a symlink"), "{error}");
         assert_eq!(fs::read_link(&expected).unwrap(), Path::new("golden.png"));
     }
+}
+
+const KIT: &str = "https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta";
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+const NEXT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn kit_tree(root: &Path, url: &str, pin: &str, lock: &str) {
+    write(
+        &root.join("Cargo.toml"),
+        &format!("[workspace]\n\n[workspace.dependencies]\ncraft-plugin = {{ git = \"{url}\", {pin} }}\nserde = \"1\"\n"),
+    );
+    write(&root.join("crates/app/Cargo.toml"), "[package]\nname = \"app\"\n\n[dependencies]\ncraft-plugin.workspace = true\n");
+    write(
+        &root.join("plugins/glow/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"glow\"\n\n[dependencies.craft-plugin]\ngit = \"{url}\"\n{pin}\n\n[target.'cfg(unix)'.dev-dependencies]\nhost = {{ package = \"craft-plugin-host\", git = \"{url}\", {pin}, features = [\"testing\"] }}\n"
+        ),
+    );
+    write(&root.join("plugins/glow/target/debug/Cargo.toml"), "[dependencies]\ncraft-plugin = { git = \"elsewhere\", branch = \"main\" }\n");
+    write(
+        &root.join("Cargo.lock"),
+        &format!(
+            "version = 4\n\n[[package]]\nname = \"craft-plugin\"\nversion = \"0.1.0\"\nsource = \"git+{url}?{lock}\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ),
+    );
+}
+
+fn pinned_tree(root: &Path, rev: &str) {
+    kit_tree(root, KIT, &format!("rev = \"{rev}\""), &format!("rev={rev}#{rev}"));
+}
+
+fn check_fails(dir: &Path, args: &[&str], needle: &str) {
+    let output = invoke(dir, args);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(needle), "{error}");
+}
+
+#[test]
+fn a_tree_pinned_by_one_rev_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    pinned_tree(dir.path(), REV);
+    let template = "[dependencies]\ncraft-plugin = { {{kit}} }\n";
+    write(&dir.path().join("xtask/templates/Cargo.toml"), template);
+    assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {REV}\n"));
+    assert_eq!(succeeds(dir.path(), &["pin", REV]), "");
+    assert_eq!(fs::read_to_string(dir.path().join("xtask/templates/Cargo.toml")).unwrap(), template);
+}
+
+#[test]
+fn a_branch_pin_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    kit_tree(dir.path(), KIT, "branch = \"kit\"", &format!("branch=kit#{REV}"));
+    check_fails(dir.path(), &["pin", "--check", "."], "craft-plugin uses branch");
+    kit_tree(dir.path(), KIT, "tag = \"v1\"", &format!("tag=v1#{REV}"));
+    check_fails(dir.path(), &["pin", "--check"], "craft-plugin uses tag");
+    write(&dir.path().join("Cargo.toml"), &format!("[workspace.dependencies]\ncraft-plugin = {{ git = \"{KIT}\" }}\n"));
+    check_fails(dir.path(), &["pin", "--check"], "craft-plugin has no rev");
+}
+
+#[test]
+fn a_craft_libs_url_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let libs = "https://github.com/arnav-hiwarkar/craft-libs-plugin-beta";
+    kit_tree(dir.path(), libs, &format!("rev = \"{REV}\""), &format!("rev={REV}#{REV}"));
+    check_fails(dir.path(), &["pin", "--check"], &format!("kit crate from {libs}"));
+}
+
+#[test]
+fn a_lock_at_another_rev_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    kit_tree(dir.path(), KIT, &format!("rev = \"{REV}\""), &format!("rev={NEXT}#{NEXT}"));
+    check_fails(dir.path(), &["pin", "--check"], &format!("Cargo.lock: rev {NEXT} differs from {REV}"));
+}
+
+#[test]
+fn two_roots_with_different_revs_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ec, launcher) = (dir.path().join("ec"), dir.path().join("launcher"));
+    pinned_tree(&ec, REV);
+    pinned_tree(&launcher, NEXT);
+    succeeds(dir.path(), &["pin", "--check", "ec"]);
+    succeeds(dir.path(), &["pin", "--check", "launcher"]);
+    check_fails(dir.path(), &["pin", "--check", "ec", "launcher"], &format!("rev {NEXT} differs from {REV}"));
+    pinned_tree(&launcher, REV);
+    succeeds(dir.path(), &["pin", "--check", "ec", "launcher"]);
+}
+
+#[test]
+fn bump_rewrites_every_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let libs = "https://github.com/arnav-hiwarkar/craft-libs-plugin-beta";
+    kit_tree(dir.path(), libs, "branch = \"kit\"", &format!("branch=kit#{REV}"));
+    let app = fs::read_to_string(dir.path().join("crates/app/Cargo.toml")).unwrap();
+    let ignored = fs::read_to_string(dir.path().join("plugins/glow/target/debug/Cargo.toml")).unwrap();
+    let printed = succeeds(dir.path(), &["pin", NEXT]);
+    assert!(printed.contains("rewrote ./Cargo.toml\n") && printed.contains("rewrote ./plugins/glow/Cargo.toml\n"), "{printed}");
+    assert!(printed.contains(&format!("./Cargo.lock: run `cargo update -p craft-plugin --precise {NEXT}` in .")), "{printed}");
+    let root = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+    assert!(root.contains(&format!("craft-plugin = {{ git = \"{KIT}\", rev = \"{NEXT}\" }}\nserde = \"1\"\n")), "{root}");
+    let glow = fs::read_to_string(dir.path().join("plugins/glow/Cargo.toml")).unwrap();
+    assert!(glow.contains(&format!("[dependencies.craft-plugin]\ngit = \"{KIT}\"\nrev = \"{NEXT}\"\n")), "{glow}");
+    assert!(glow.contains(&format!("package = \"craft-plugin-host\", git = \"{KIT}\", rev = \"{NEXT}\", features = [\"testing\"]")), "{glow}");
+    assert_eq!(fs::read_to_string(dir.path().join("crates/app/Cargo.toml")).unwrap(), app);
+    assert_eq!(fs::read_to_string(dir.path().join("plugins/glow/target/debug/Cargo.toml")).unwrap(), ignored);
+    check_fails(dir.path(), &["pin", "--check"], "Cargo.lock: craft-plugin is locked by branch=kit");
+    write(
+        &dir.path().join("Cargo.lock"),
+        &format!("version = 4\n\n[[package]]\nname = \"craft-plugin\"\nsource = \"git+{KIT}?rev={NEXT}#{NEXT}\"\n"),
+    );
+    assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {NEXT}\n"));
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
+    check_fails(dir.path(), &["pin", "abc"], "a full 40-character lowercase hex commit");
 }

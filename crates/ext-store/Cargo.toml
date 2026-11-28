@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 craft-ext-core.workspace = true
 craft-plugin.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.11", default-features = false }

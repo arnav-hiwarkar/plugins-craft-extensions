@@ -221,6 +221,16 @@ impl EffectSpec {
             {
                 return Err(format!("effect `{}`: parameter `{}` has the range {min}..={max}; give the smaller end first", self.id, param.id));
             }
+            if let ParamKind::Slider { default, min, max, .. } = param.kind
+                && !(min..=max).contains(&default)
+            {
+                return Err(format!("effect `{}`: parameter `{}` defaults to {default}, outside its range {min}..={max}", self.id, param.id));
+            }
+            if let ParamKind::Popup { options, default } = &param.kind
+                && *default as usize >= options.len()
+            {
+                return Err(format!("effect `{}`: popup `{}` defaults to option {default}, but it has {} options", self.id, param.id, options.len()));
+            }
             if let ParamKind::Gradient { default } = &param.kind {
                 default.check().map_err(|error| format!("effect `{}`: gradient `{}` {error}", self.id, param.id))?;
             }
@@ -236,6 +246,16 @@ impl EffectSpec {
                     return Err(format!("effect `{}`: preset `{}` sets `{id}`, which is not one of its parameters {known:?}", self.id, preset.name));
                 };
                 param.fit(value.clone()).map_err(|error| format!("effect `{}`: preset `{}`: {error}", self.id, preset.name))?;
+                if let (ParamKind::Popup { options, .. }, Value::Number(at)) = (&param.kind, value)
+                    && !(at.fract() == 0.0 && (0.0..options.len() as f64).contains(at))
+                {
+                    return Err(format!(
+                        "effect `{}`: preset `{}` picks option {at} of popup `{id}`, which has {} options",
+                        self.id,
+                        preset.name,
+                        options.len()
+                    ));
+                }
             }
         }
         Ok(())

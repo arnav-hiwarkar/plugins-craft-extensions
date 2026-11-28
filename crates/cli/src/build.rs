@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::{Result, pack, read_manifest};
 
 const TARGET: &str = "wasm32-unknown-unknown";
+const TARGET_FEATURES: &str = "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint";
 
 #[derive(Deserialize)]
 #[serde(tag = "reason")]
@@ -37,8 +38,10 @@ pub(crate) fn run(directory: &Path) -> Result<()> {
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let manifest_path = dir.join("Cargo.toml");
+    let flags = rustflags(inherited("CARGO_ENCODED_RUSTFLAGS")?.as_deref(), inherited("RUSTFLAGS")?.as_deref());
     let mut child = Command::new(cargo)
         .current_dir(&dir)
+        .env("CARGO_ENCODED_RUSTFLAGS", flags)
         .args(["build", "--target", TARGET, "--release", "--lib", "--message-format=json-render-diagnostics", "--manifest-path"])
         .arg(&manifest_path)
         .stdout(Stdio::piped())
@@ -59,6 +62,23 @@ pub(crate) fn run(directory: &Path) -> Result<()> {
     pack::run(&dir)
 }
 
+fn inherited(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8").into()),
+    }
+}
+
+fn rustflags(encoded: Option<&str>, plain: Option<&str>) -> String {
+    let inherited: Vec<&str> = match (encoded, plain) {
+        (Some(encoded), _) => encoded.split('\x1f').filter(|flag| !flag.is_empty()).collect(),
+        (None, Some(plain)) => plain.split_whitespace().collect(),
+        (None, None) => Vec::new(),
+    };
+    inherited.into_iter().chain(["-C", TARGET_FEATURES]).collect::<Vec<_>>().join("\x1f")
+}
+
 fn artifacts(stdout: impl BufRead, manifest_path: &Path) -> Result<Vec<PathBuf>> {
     let mut artifacts = Vec::new();
     for line in stdout.lines() {
@@ -73,4 +93,18 @@ fn artifacts(stdout: impl BufRead, manifest_path: &Path) -> Result<Vec<PathBuf>>
         }
     }
     Ok(artifacts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rustflags;
+
+    #[test]
+    fn build_passes_simd128_and_keeps_inherited_rustflags() {
+        let features = "-C\x1ftarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint";
+        assert_eq!(rustflags(None, None), features);
+        assert_eq!(rustflags(None, Some("  -C opt-level=2\t--cfg x ")), format!("-C\x1fopt-level=2\x1f--cfg\x1fx\x1f{features}"));
+        assert_eq!(rustflags(Some("--cfg\x1fa b"), Some("--cfg ignored")), format!("--cfg\x1fa b\x1f{features}"));
+        assert_eq!(rustflags(Some(""), Some("--cfg ignored")), features);
+    }
 }
