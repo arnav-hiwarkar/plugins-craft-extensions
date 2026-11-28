@@ -102,45 +102,105 @@ fn load(kind: Kind, permissions: &[&str]) -> Loaded {
     open(dir, bundle)
 }
 
-#[test]
-fn supervised_params_round_trip_through_the_wasm_probe_and_cache_formatting() {
-    use craft_plugin::{ParamChange, Value};
-    use std::collections::BTreeMap;
+const SUPERVISED: &str = "supervised";
+const RADIUS: &str = "Detail/radius";
+const EXTRA: &str = "Detail/extra";
 
+fn supervise(plugin: &Plugin, instance: u64, values: &[(&str, craft_plugin::Value)]) -> Result<Vec<craft_plugin::ParamChange>, PluginError> {
+    let values = values.iter().map(|(id, value)| (id.to_string(), value.clone())).collect();
+    plugin.param_changed(SUPERVISED, instance, "mode", values)
+}
+
+fn shown_radius() -> Vec<craft_plugin::ParamChange> {
+    use craft_plugin::ParamChange;
+    vec![ParamChange::Show { param: RADIUS.into() }, ParamChange::Enable { param: RADIUS.into() }, ParamChange::Hide { param: EXTRA.into() }]
+}
+
+#[test]
+fn set_13_on_0_to_10_stores_10() {
+    use craft_plugin::{ParamChange, Value};
+    let loaded = load(Kind::Wasm, &[]);
+    let changes = supervise(&loaded.plugin, 1, &[("mode", Value::Bool(true)), (RADIUS, Value::Number(3.0))]).unwrap();
+    assert_eq!(changes, [shown_radius(), vec![ParamChange::Set { param: RADIUS.into(), value: Value::Number(10.0) }]].concat());
+    assert_eq!(supervise(&loaded.plugin, 1, &[("mode", Value::Bool(false))]).unwrap(), vec![ParamChange::Disable { param: RADIUS.into() }]);
+    assert!(loaded.plugin.param_changed(SUPERVISED, 1, RADIUS, std::collections::BTreeMap::new()).unwrap().is_empty());
+}
+
+#[test]
+fn the_supervision_call_carries_the_instance() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    supervise(&loaded.plugin, 41, &[("mode", Value::Bool(true))]).unwrap();
+    assert!(loaded.plugin.logs(0).iter().any(|line| line.message.ends_with(": probe supervising instance 41")));
+}
+
+#[test]
+fn typed_13_px_parses_to_10() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    assert_eq!(loaded.plugin.parse_value(SUPERVISED, 1, RADIUS, "13 px").unwrap(), Some(Value::Number(10.0)));
+    assert_eq!(loaded.plugin.parse_value(SUPERVISED, 1, RADIUS, "3 px").unwrap(), Some(Value::Number(3.0)));
+    assert!(loaded.plugin.parse_value(SUPERVISED, 1, RADIUS, "bad").is_err());
+    assert_eq!(loaded.plugin.parse_value(SUPERVISED, 1, "mode", "bad").unwrap(), None);
+}
+
+#[test]
+fn a_range_bounds_later_values_of_its_own_instance_only() {
+    use craft_plugin::{ParamChange, Value};
     let loaded = load(Kind::Wasm, &[]);
     let plugin = &loaded.plugin;
-    let effect = "supervised";
-    let radius = "Detail/radius";
-    let extra = "Detail/extra";
-    let values = BTreeMap::from([(String::from("mode"), Value::Bool(true)), (radius.into(), Value::Number(3.0))]);
+    let narrowed =
+        supervise(plugin, 1, &[("mode", Value::Bool(true)), ("lo", Value::Number(2.0)), ("hi", Value::Number(8.0)), (RADIUS, Value::Number(3.0))]);
     assert_eq!(
-        plugin.param_changed(effect, "mode", values).unwrap(),
-        vec![
-            ParamChange::Show { param: radius.into() },
-            ParamChange::Enable { param: radius.into() },
-            ParamChange::Hide { param: extra.into() },
-            ParamChange::Range { param: radius.into(), min: 2.0, max: 20.0 },
-            ParamChange::Set { param: radius.into(), value: Value::Number(13.0) },
+        narrowed.unwrap(),
+        [
+            shown_radius(),
+            vec![
+                ParamChange::Range { param: RADIUS.into(), min: 2.0, max: 8.0 },
+                ParamChange::Set { param: RADIUS.into(), value: Value::Number(8.0) }
+            ]
         ]
+        .concat()
     );
-    assert_eq!(
-        plugin.param_changed(effect, "mode", BTreeMap::from([("mode".into(), Value::Bool(false))])).unwrap(),
-        vec![ParamChange::Disable { param: radius.into() }],
-    );
-    assert!(plugin.param_changed(effect, radius, BTreeMap::new()).unwrap().is_empty());
-    for n in [3.0, 13.0, 3.0] {
-        let value = Value::Number(n);
-        let text = plugin.format_value(effect, radius, &value).unwrap();
-        assert_eq!(text, format!("{n} px"));
-        assert_eq!(plugin.parse_value(effect, radius, &text).unwrap(), Some(value));
-    }
-    for _ in 0..2 {
-        assert_eq!(plugin.format_value(effect, radius, &Value::Number(0.0)), None);
-    }
-    assert_eq!(plugin.logs(0).iter().filter(|line| line.message.contains("probe formatting")).count(), 3);
-    assert!(plugin.parse_value(effect, radius, "bad").is_err());
-    assert_eq!(plugin.parse_value(effect, "mode", "bad").unwrap(), None);
-    assert_eq!(plugin.format_value(effect, "mode", &Value::Bool(true)), None);
+    let later = supervise(plugin, 1, &[("mode", Value::Bool(true)), (RADIUS, Value::Number(0.0))]).unwrap();
+    assert_eq!(later.last(), Some(&ParamChange::Set { param: RADIUS.into(), value: Value::Number(8.0) }));
+    assert_eq!(plugin.parse_value(SUPERVISED, 1, RADIUS, "13 px").unwrap(), Some(Value::Number(8.0)));
+    assert_eq!(plugin.parse_value(SUPERVISED, 1, RADIUS, "1 px").unwrap(), Some(Value::Number(2.0)));
+    assert_eq!(plugin.parse_value(SUPERVISED, 2, RADIUS, "13 px").unwrap(), Some(Value::Number(10.0)));
+}
+
+#[test]
+fn range_outside_declared_is_refused() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    let wider = supervise(&loaded.plugin, 1, &[("mode", Value::Bool(true)), ("lo", Value::Number(2.0)), ("hi", Value::Number(20.0))]);
+    assert!(matches!(wider, Err(PluginError::Protocol(ref message)) if message.contains("inside the declared 0..=10")), "{wider:?}");
+    let reversed = supervise(&loaded.plugin, 1, &[("mode", Value::Bool(true)), ("lo", Value::Number(6.0)), ("hi", Value::Number(4.0))]);
+    assert!(matches!(reversed, Err(PluginError::Protocol(_))), "{reversed:?}");
+    assert_eq!(loaded.plugin.parse_value(SUPERVISED, 1, RADIUS, "13 px").unwrap(), Some(Value::Number(10.0)));
+}
+
+#[test]
+fn nan_set_is_refused() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    let nan = supervise(&loaded.plugin, 1, &[("mode", Value::Bool(true)), (RADIUS, Value::Number(-1.0))]);
+    assert!(matches!(nan, Err(PluginError::Protocol(_))), "{nan:?}");
+}
+
+#[test]
+fn a_failed_format_is_retried() {
+    use craft_plugin::Value;
+    let loaded = load(Kind::Wasm, &[]);
+    let plugin = &loaded.plugin;
+    let asked = || plugin.logs(0).iter().filter(|line| line.message.contains("probe formatting")).count();
+    let seven = Value::Number(7.0);
+    assert_eq!(plugin.format_value(SUPERVISED, RADIUS, &seven), None);
+    assert_eq!(plugin.format_value(SUPERVISED, RADIUS, &seven).as_deref(), Some("7 px"));
+    assert_eq!(plugin.format_value(SUPERVISED, RADIUS, &seven).as_deref(), Some("7 px"));
+    assert_eq!(asked(), 2);
+    assert_eq!(plugin.format_value(SUPERVISED, "mode", &Value::Bool(true)), None);
+    assert_eq!(asked(), 2);
 }
 
 fn load_before_regions() -> Loaded {

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -35,6 +35,13 @@ struct FormatKey {
     effect: String,
     param: String,
     value: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct RangeKey {
+    effect: String,
+    instance: u64,
+    param: String,
 }
 
 mod frames {
@@ -234,7 +241,8 @@ pub struct Plugin {
     limits: Limits,
     contributions: Contributions,
     warned_gradients: Mutex<HashMap<String, u64>>,
-    formatted_values: Mutex<HashMap<FormatKey, Option<String>>>,
+    formatted_values: Mutex<HashMap<FormatKey, String>>,
+    ranges: Mutex<HashMap<RangeKey, [f64; 2]>>,
 }
 
 struct NoHost;
@@ -283,6 +291,7 @@ impl Plugin {
             contributions: Contributions::default(),
             warned_gradients: Mutex::default(),
             formatted_values: Mutex::default(),
+            ranges: Mutex::default(),
         };
         let kept = plugin.engine.described().and_then(|reply| parse::<Contributions>(&reply).ok().filter(|found| found.check().is_ok()));
         plugin.contributions = match kept {
@@ -370,29 +379,46 @@ impl Plugin {
         self.contributions.effects.iter().find(|spec| spec.id == effect)?.params.iter().find(|spec| spec.id == param)
     }
 
-    pub fn param_changed(&self, effect: &str, param: &str, values: BTreeMap<String, Value>) -> Result<Vec<ParamChange>, PluginError> {
+    pub fn param_changed(&self, effect: &str, instance: u64, param: &str, values: BTreeMap<String, Value>) -> Result<Vec<ParamChange>, PluginError> {
         if !self.param(effect, param).is_some_and(|p| p.supervises) {
             return Ok(Vec::new());
         }
-        let call = Call::ParamChanged { effect: effect.into(), param: param.into(), values };
+        let call = Call::ParamChanged { effect: effect.into(), instance, param: param.into(), values };
         let changes: Vec<ParamChange> = self.call(&call, None, &mut NoHost)?;
-        for change in &changes {
-            let param = change.param();
-            let target =
-                self.param(effect, param).ok_or_else(|| PluginError::Protocol(format!("supervision targets unknown parameter `{param}`")))?;
-            match change {
-                ParamChange::Set { value, .. } => {
-                    target.fit(value.clone()).map_err(PluginError::Protocol)?;
+        let mut ranges = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut narrowed = BTreeMap::new();
+        let mut checked = Vec::with_capacity(changes.len());
+        for change in changes {
+            let target = self
+                .param(effect, change.param())
+                .ok_or_else(|| PluginError::Protocol(format!("supervision targets unknown parameter `{}`", change.param())))?;
+            checked.push(match change {
+                ParamChange::Set { param, value } => {
+                    let bounds = narrowed
+                        .get(&param)
+                        .copied()
+                        .or_else(|| ranges.get(&RangeKey { effect: effect.into(), instance, param: param.clone() }).copied());
+                    ParamChange::Set { value: fit_within(target, value, bounds)?, param }
                 }
-                ParamChange::Range { min, max, .. }
-                    if !matches!(target.kind, ParamKind::Slider { .. }) || !min.is_finite() || !max.is_finite() || min > max =>
-                {
-                    return Err(PluginError::Protocol(format!("supervision requires finite ordered slider bounds for `{param}`")));
+                ParamChange::Range { param, min, max } => {
+                    let ParamKind::Slider { min: low, max: high, .. } = target.kind else {
+                        return Err(PluginError::Protocol(format!("supervision sets a range on `{param}`, which is not a slider")));
+                    };
+                    if !(min.is_finite() && max.is_finite() && low <= min && min <= max && max <= high) {
+                        return Err(PluginError::Protocol(format!(
+                            "supervision sets the range {min}..={max} on `{param}`; it must be ordered and inside the declared {low}..={high}"
+                        )));
+                    }
+                    narrowed.insert(param.clone(), [min, max]);
+                    ParamChange::Range { param, min, max }
                 }
-                _ => {}
-            }
+                other => other,
+            });
         }
-        Ok(changes)
+        for (param, bounds) in narrowed {
+            ranges.insert(RangeKey { effect: effect.into(), instance, param }, bounds);
+        }
+        Ok(checked)
     }
 
     pub fn format_value(&self, effect: &str, param: &str, value: &Value) -> Option<String> {
@@ -401,10 +427,10 @@ impl Plugin {
         }
         let key = FormatKey { effect: effect.into(), param: param.into(), value: serde_json::to_vec(value).ok()? };
         if let Some(text) = self.formatted_values.lock().ok()?.get(&key) {
-            return text.clone();
+            return Some(text.clone());
         }
         let call = Call::FormatValue { effect: effect.into(), param: param.into(), value: value.clone() };
-        let text = self.call::<String>(&call, None, &mut NoHost).ok().filter(|text| text.len() <= FORMAT_TEXT_BYTES);
+        let text = self.call::<String>(&call, None, &mut NoHost).ok().filter(|text| text.len() <= FORMAT_TEXT_BYTES)?;
         if key.value.len() <= FORMAT_TEXT_BYTES
             && let Ok(mut values) = self.formatted_values.lock()
         {
@@ -413,15 +439,16 @@ impl Plugin {
             }
             values.insert(key, text.clone());
         }
-        text
+        Some(text)
     }
 
-    pub fn parse_value(&self, effect: &str, param: &str, text: &str) -> Result<Option<Value>, PluginError> {
+    pub fn parse_value(&self, effect: &str, instance: u64, param: &str, text: &str) -> Result<Option<Value>, PluginError> {
         let Some(target) = self.param(effect, param).filter(|p| p.format) else { return Ok(None) };
         let call = Call::ParseValue { effect: effect.into(), param: param.into(), text: text.into() };
         let value: Value = self.call(&call, None, &mut NoHost)?;
-        target.fit(value.clone()).map_err(PluginError::Protocol)?;
-        Ok(Some(value))
+        let key = RangeKey { effect: effect.into(), instance, param: param.into() };
+        let bounds = self.ranges.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
+        fit_within(target, value, bounds).map(Some)
     }
 
     /// Asks the plugin before a save or export to `path`. A plugin that did not declare `kind` is not called.
@@ -894,6 +921,13 @@ impl Plugin {
         let request = serde_json::to_vec(call).map_err(|e| PluginError::Protocol(e.to_string()))?;
         let cancel = if matches!(call, Call::Render { .. } | Call::Pass { .. }) { host.cancel() } else { None };
         self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), self.budget(call), Scope { cancel, memo })
+    }
+}
+
+fn fit_within(target: &Param, value: Value, bounds: Option<[f64; 2]>) -> Result<Value, PluginError> {
+    match (target.fit(value).map_err(PluginError::Protocol)?, bounds) {
+        (Value::Number(n), Some([min, max])) => Ok(Value::Number(n.clamp(min, max))),
+        (value, _) => Ok(value),
     }
 }
 

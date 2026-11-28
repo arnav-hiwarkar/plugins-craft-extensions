@@ -123,6 +123,8 @@ impl Param {
     pub fn fit(&self, value: Value) -> Result<Value, String> {
         let list = |items: &[f64], n: usize| (items.len() == n).then(|| Value::List(items.to_vec()));
         let fitted = match (&self.kind, &value) {
+            (_, Value::Number(n)) if !n.is_finite() => None,
+            (_, Value::List(items)) if !items.iter().all(|n| n.is_finite()) => None,
             (ParamKind::Slider { min, max, .. }, Value::Number(n)) => Some(Value::Number(n.max(*min).min(*max))),
             (ParamKind::Percent { .. } | ParamKind::Angle { .. }, Value::Number(n)) => Some(Value::Number(*n)),
             (ParamKind::Popup { .. } | ParamKind::Mask, Value::Number(n)) => Some(Value::Number(n.max(0.0).trunc())),
@@ -153,6 +155,8 @@ impl Param {
                 ParamKind::Button => "no value, as it is a button",
             };
             let given = match value {
+                Value::Number(n) if !n.is_finite() => format!("{n}, which is not finite"),
+                Value::List(items) if !items.iter().all(|n| n.is_finite()) => "a list holding a number that is not finite".into(),
                 Value::Number(n) => format!("the number {n}"),
                 Value::Bool(b) => format!("{b}"),
                 Value::Text(text) => format!("the text {text:?}"),
@@ -467,6 +471,39 @@ mod tests {
         let spec = EffectSpec::new("glow", "Glow", "Stylize").param(Param::slider("gain", "Gain", 1.0, 10.0..=1.0));
         assert_eq!(spec.check(), Err("effect `glow`: parameter `gain` has the range 10..=1; give the smaller end first".to_string()));
         assert_eq!(EffectSpec::new("glow", "Glow", "Stylize").params(Glow::params()).check(), Ok(()));
+    }
+
+    #[test]
+    fn nan_and_infinity_are_refused_for_every_numeric_kind() {
+        let params = [
+            Param::slider("radius", "Radius", 1.0, 0.0..=10.0),
+            Param::percent("mix", "Mix", 50.0),
+            Param::angle("turn", "Turn", 0.0),
+            Param::popup("mode", "Mode", &["a", "b"], 0),
+            Param::mask("mask", "Mask"),
+        ];
+        for param in &params {
+            for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(
+                    param.fit(Value::Number(n)),
+                    Err(format!("parameter `{}` takes {}, not {n}, which is not finite", param.id, wanted(param)))
+                );
+            }
+            assert!(param.fit(Value::Number(1.0)).is_ok());
+        }
+        let lists = [
+            (Param::point("at", "At", [0.0, 0.0]), vec![0.0, f64::NAN]),
+            (Param::point3("at3", "At", [0.0, 0.0, 0.0]), vec![f64::INFINITY, 0.0, 0.0]),
+            (Param::color("tint", "Tint", [1.0, 1.0, 1.0, 1.0]), vec![1.0, 1.0, f64::NEG_INFINITY, 1.0]),
+        ];
+        for (param, items) in lists {
+            let error = param.fit(Value::List(items)).unwrap_err();
+            assert!(error.ends_with("not a list holding a number that is not finite"), "{error}");
+        }
+    }
+
+    fn wanted(param: &Param) -> &'static str {
+        if matches!(param.kind, ParamKind::Popup { .. } | ParamKind::Mask) { "an index" } else { "a number" }
     }
 
     #[test]

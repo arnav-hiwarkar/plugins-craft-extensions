@@ -30,7 +30,7 @@ pub trait Effect: Send + Sync + 'static {
 
     fn controls(&self, _instance: u64, _param: &str, _value: &mut String, _ui: &mut Ui) {}
 
-    fn param_changed(&self, _param: &str, _values: &BTreeMap<String, Value>) -> Result<Vec<ParamChange>> {
+    fn param_changed(&self, _instance: u64, _param: &str, _values: &BTreeMap<String, Value>) -> Result<Vec<ParamChange>> {
         Ok(Vec::new())
     }
 

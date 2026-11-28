@@ -16,23 +16,96 @@ pub type Pixel = [f32; 4];
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum Call {
     Describe,
-    Layout { effect: String, cx: RenderCx },
-    Render { effect: String, cx: RenderCx, frame: FrameDesc },
-    Input { effect: String, cx: RenderCx, out: Rect },
-    Pass { effect: String, cx: RenderCx, kernel: String, f: Vec<f32>, u: Vec<u32>, src: Window, aux: Option<Window>, out: Window, spread: bool },
-    Panel { panel: String, input: UiInput },
-    Command { command: String },
-    Task { task: String, args: serde_json::Value },
-    Controls { effect: String, param: String, instance: u64, value: String, input: UiInput },
-    Overlay { effect: String, cx: RenderCx },
-    Drag { effect: String, cx: RenderCx, key: String, to: [f64; 2], value: String },
-    Tool { tool: String, event: ToolEvent },
-    Button { effect: String, param: String, instance: u64, layer: u64 },
-    Migrate { effect: String, from: u32, values: BTreeMap<String, Value> },
-    Hook { kind: HookKind, path: String },
-    ParamChanged { effect: String, param: String, values: BTreeMap<String, Value> },
-    FormatValue { effect: String, param: String, value: Value },
-    ParseValue { effect: String, param: String, text: String },
+    Layout {
+        effect: String,
+        cx: RenderCx,
+    },
+    Render {
+        effect: String,
+        cx: RenderCx,
+        frame: FrameDesc,
+    },
+    Input {
+        effect: String,
+        cx: RenderCx,
+        out: Rect,
+    },
+    Pass {
+        effect: String,
+        cx: RenderCx,
+        kernel: String,
+        f: Vec<f32>,
+        u: Vec<u32>,
+        src: Window,
+        aux: Option<Window>,
+        out: Window,
+        spread: bool,
+    },
+    Panel {
+        panel: String,
+        input: UiInput,
+    },
+    Command {
+        command: String,
+    },
+    Task {
+        task: String,
+        args: serde_json::Value,
+    },
+    Controls {
+        effect: String,
+        param: String,
+        instance: u64,
+        value: String,
+        input: UiInput,
+    },
+    Overlay {
+        effect: String,
+        cx: RenderCx,
+    },
+    Drag {
+        effect: String,
+        cx: RenderCx,
+        key: String,
+        to: [f64; 2],
+        value: String,
+    },
+    Tool {
+        tool: String,
+        event: ToolEvent,
+    },
+    Button {
+        effect: String,
+        param: String,
+        instance: u64,
+        layer: u64,
+    },
+    Migrate {
+        effect: String,
+        from: u32,
+        values: BTreeMap<String, Value>,
+    },
+    Hook {
+        kind: HookKind,
+        path: String,
+    },
+    ParamChanged {
+        effect: String,
+        #[serde(default)]
+        instance: u64,
+        param: String,
+        values: BTreeMap<String, Value>,
+    },
+    FormatValue {
+        effect: String,
+        param: String,
+        value: Value,
+    },
+    ParseValue {
+        effect: String,
+        param: String,
+        text: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -827,34 +827,42 @@ params! {
 
 struct Supervised;
 
+static SEVEN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Effect for Supervised {
     fn spec(&self) -> EffectSpec {
         EffectSpec::new("supervised", "Supervised", "Probe").params(SupervisedParams::params())
     }
 
-    fn param_changed(&self, param: &str, values: &BTreeMap<String, Value>) -> Result<Vec<ParamChange>> {
+    fn param_changed(&self, instance: u64, param: &str, values: &BTreeMap<String, Value>) -> Result<Vec<ParamChange>> {
         if param != "mode" {
             return Err("unexpected supervisor".into());
         }
-        let param = SupervisedParams::IDS[1].to_string();
+        log!(info, "probe supervising instance {instance}");
+        let radius = SupervisedParams::IDS[1].to_string();
         let extra = SupervisedParams::IDS[2].to_string();
-        let current = SupervisedParams::read(&Cx::new(craft_plugin::RenderCx { params: values.clone(), ..Default::default() }));
-        if current.mode {
-            Ok(vec![
-                ParamChange::Show { param: param.clone() },
-                ParamChange::Enable { param: param.clone() },
-                ParamChange::Hide { param: extra },
-                ParamChange::Range { param: param.clone(), min: 2.0, max: 20.0 },
-                ParamChange::Set { param, value: Value::Number(current.radius + 10.0) },
-            ])
-        } else {
-            Ok(vec![ParamChange::Disable { param }])
+        let number = |id: &str| match values.get(id) {
+            Some(Value::Number(n)) => Some(*n),
+            _ => None,
+        };
+        if values.get("mode") != Some(&Value::Bool(true)) {
+            return Ok(vec![ParamChange::Disable { param: radius }]);
         }
+        let mut changes =
+            vec![ParamChange::Show { param: radius.clone() }, ParamChange::Enable { param: radius.clone() }, ParamChange::Hide { param: extra }];
+        if let (Some(min), Some(max)) = (number("lo"), number("hi")) {
+            changes.push(ParamChange::Range { param: radius.clone(), min, max });
+        }
+        if let Some(n) = number(&radius) {
+            changes.push(ParamChange::Set { value: Value::Number(if n < 0.0 { f64::NAN } else { n + 10.0 }), param: radius });
+        }
+        Ok(changes)
     }
 
     fn format_value(&self, param: &str, value: &Value) -> Result<String> {
         log!(info, "probe formatting {param}");
         match value {
+            Value::Number(n) if *n == 7.0 && !SEVEN_FAILED.swap(true, std::sync::atomic::Ordering::Relaxed) => Err("the first try at 7 fails".into()),
             Value::Number(n) if *n > 0.0 => Ok(format!("{n} px")),
             _ => Err("expected a positive radius".into()),
         }
@@ -1915,10 +1923,9 @@ impl Panel for Tree {
         }
         let options = ListOptions { columns: &["Take", "Length", "Rating"], rename: true, sortable: true, sorted: self.sorted, ..Default::default() };
         let (order, names) = (&self.order, &self.names);
-        let takes =
-            ui.list_with("takes", &options, TAKES, &mut self.takes, |row| {
-                Item::cells(&take_cells(order[row], names).each_ref().map(String::as_str)).key(&format!("take-{}", order[row]))
-            });
+        let takes = ui.list_with("takes", &options, TAKES, &mut self.takes, |row| {
+            Item::cells(&take_cells(order[row], names).each_ref().map(String::as_str)).key(&format!("take-{}", order[row]))
+        });
         if let Some(row) = takes.activated {
             self.said = format!("activated {}", take_cells(self.order[row], &self.names)[0]);
         }
