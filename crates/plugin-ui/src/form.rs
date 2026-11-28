@@ -44,7 +44,10 @@ pub fn draw_form<H: Host>(ui: &mut egui::Ui, form: &Form, values: &mut BTreeMap<
 
 fn field<H: Host>(ui: &mut egui::Ui, kind: &ParamKind, value: &mut Value, host: &H, id: egui::IdSalt) -> egui::Response {
     match (kind, value) {
-        (ParamKind::Slider { min, max, .. }, Value::Number(n)) => ui.add(egui::Slider::new(n, finite_or(*min, 0.0)..=finite_or(*max, 1.0))),
+        (ParamKind::Slider { min, max, integer, .. }, Value::Number(n)) => {
+            let slider = egui::Slider::new(n, finite_or(*min, 0.0)..=finite_or(*max, 1.0));
+            ui.add(if *integer { slider.integer() } else { slider })
+        }
         (ParamKind::Percent { .. }, Value::Number(n)) => ui.add(egui::DragValue::new(n).suffix("%")),
         (ParamKind::Angle { .. }, Value::Number(n)) => ui.add(egui::DragValue::new(n).suffix("°")),
         (ParamKind::Checkbox { .. }, Value::Bool(on)) => ui.checkbox(on, ""),

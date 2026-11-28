@@ -15,6 +15,7 @@ testing = ["conformance", "egui/default_fonts"]
 
 [dependencies]
 craft-plugin = { workspace = true }
+craft-plugin-host = { workspace = true }
 egui = { workspace = true }
 egui_kittest = { version = "0.37", optional = true }
 

@@ -1,10 +1,11 @@
-use craft_plugin::{Drag, Dropped, Gradient, Paint};
+use craft_plugin::{Drag, Dropped, Gradient, Paint, PanelSize};
 use egui::{Color32, FontFamily};
 
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod controls;
 mod form;
+mod images;
 mod list;
 mod marks;
 mod panel;
@@ -15,6 +16,7 @@ pub mod testing;
 mod tests;
 
 pub use form::{Answer, draw_form, param_button};
+pub use images::Images;
 pub use marks::{draw_marks, filled_polygon};
 pub use panel::{draw, draw_panel_menu, paint_icon};
 pub use pen::PenSource;
@@ -36,6 +38,48 @@ pub struct Theme {
     pub selected: Color32,
     pub series: [Color32; 8],
     pub heading: FontFamily,
+    pub sizes: TextSizes,
+}
+
+/// The point sizes plugin text is drawn at, from the app's type scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSizes {
+    pub body: f32,
+    pub small: f32,
+    pub heading: f32,
+    pub title: f32,
+}
+
+impl Default for TextSizes {
+    fn default() -> Self {
+        TextSizes { body: 12.0, small: 10.5, heading: 15.0, title: 13.0 }
+    }
+}
+
+/// The text typed this frame, for the plugin panel that has the app's focus: nothing while an egui widget has the keyboard.
+pub fn typed_text(ctx: &egui::Context) -> String {
+    if ctx.memory(|memory| memory.focused().is_some()) {
+        return String::new();
+    }
+    ctx.input(|input| input.events.iter().filter_map(|event| if let egui::Event::Text(text) = event { Some(text.as_str()) } else { None }).collect())
+}
+
+/// The size a floating plugin panel opens at.
+pub fn float_size(size: PanelSize) -> egui::Vec2 {
+    match size {
+        PanelSize::Small => egui::vec2(260.0, 220.0),
+        PanelSize::Medium => egui::vec2(360.0, 320.0),
+        PanelSize::Large => egui::vec2(520.0, 440.0),
+    }
+}
+
+/// The width of a plugin panel shown as a row.
+pub fn row_width(size: PanelSize) -> f32 {
+    match size {
+        PanelSize::Small => 160.0,
+        PanelSize::Medium => 280.0,
+        PanelSize::Large => 440.0,
+    }
 }
 
 impl Theme {

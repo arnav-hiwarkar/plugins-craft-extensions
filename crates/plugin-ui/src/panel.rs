@@ -123,16 +123,16 @@ impl<H: Host> Renderer<'_, H> {
     }
 
     pub(crate) fn text(&self, text: &str, style: TextStyle) -> RichText {
-        let t = self.theme;
+        let (t, sizes) = (self.theme, self.theme.sizes);
         match style {
-            TextStyle::Body => RichText::new(text).font(FontId::proportional(12.0)).color(t.text),
-            TextStyle::Heading => RichText::new(text).font(FontId::new(15.0, t.heading.clone())).color(t.text),
-            TextStyle::Weak => RichText::new(text).font(FontId::proportional(12.0)).color(t.weak),
-            TextStyle::Mono => RichText::new(text).font(FontId::monospace(12.0)).color(t.text),
-            TextStyle::Error => RichText::new(text).font(FontId::proportional(12.0)).color(t.error),
-            TextStyle::Caption => RichText::new(text).font(FontId::proportional(10.5)).color(t.weak),
-            TextStyle::Strong => RichText::new(text).font(FontId::new(12.0, t.heading.clone())).color(t.text),
-            TextStyle::Title => RichText::new(text).font(FontId::new(13.0, t.heading.clone())).color(t.text),
+            TextStyle::Body => RichText::new(text).font(FontId::proportional(sizes.body)).color(t.text),
+            TextStyle::Heading => RichText::new(text).font(FontId::new(sizes.heading, t.heading.clone())).color(t.text),
+            TextStyle::Weak => RichText::new(text).font(FontId::proportional(sizes.body)).color(t.weak),
+            TextStyle::Mono => RichText::new(text).font(FontId::monospace(sizes.body)).color(t.text),
+            TextStyle::Error => RichText::new(text).font(FontId::proportional(sizes.body)).color(t.error),
+            TextStyle::Caption => RichText::new(text).font(FontId::proportional(sizes.small)).color(t.weak),
+            TextStyle::Strong => RichText::new(text).font(FontId::new(sizes.body, t.heading.clone())).color(t.text),
+            TextStyle::Title => RichText::new(text).font(FontId::new(sizes.title, t.heading.clone())).color(t.text),
         }
     }
 
