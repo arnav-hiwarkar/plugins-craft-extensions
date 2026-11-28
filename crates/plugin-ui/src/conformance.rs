@@ -59,6 +59,7 @@ pub fn theme() -> Theme {
         selected: Color32::DARK_BLUE,
         series: [grey(40), grey(60), grey(80), grey(100), grey(120), grey(140), grey(160), grey(180)],
         heading: FontFamily::Proportional,
+        sizes: crate::TextSizes::default(),
     }
 }
 

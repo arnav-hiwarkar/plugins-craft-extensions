@@ -671,3 +671,34 @@ fn a_tree_painted_headless_exposes_its_widgets_and_sends_a_users_click() {
     harness.run();
     assert_eq!(harness.state(), &[UiEvent { id: 9, kind: UiEventKind::Click }]);
 }
+
+#[test]
+fn body_text_uses_the_theme_size() {
+    let height = |body: f32| {
+        let theme = crate::Theme { sizes: crate::TextSizes { body, ..Default::default() }, ..theme() };
+        let label = vec![Widget::Label { text: "Exposure".into(), style: TextStyle::Body }];
+        let mut harness = Harness::new_ui(move |ui| {
+            draw(ui, &label, &theme, "plugin.test.panel", &mut Bare::default());
+        });
+        harness.run();
+        harness.get_by_label("Exposure").rect().height()
+    };
+    assert!(height(24.0) > height(12.0) * 1.5);
+}
+
+#[test]
+fn a_plugin_image_is_uploaded_again_only_when_it_changes() {
+    let ctx = egui::Context::default();
+    let mut images = crate::Images::default();
+    let image = |generation| craft_plugin_host::PluginImage { width: 1, height: 1, rgba: vec![255; 4], generation };
+    let first = images.texture(&ctx, "test.a", "thumb", Some(&image(1))).unwrap();
+    assert_eq!(images.texture(&ctx, "test.a", "thumb", Some(&image(1))), Some(first));
+    let changed = images.texture(&ctx, "test.a", "thumb", Some(&image(2))).unwrap();
+    assert_ne!(changed, first);
+    assert_ne!(images.texture(&ctx, "test.b", "thumb", Some(&image(2))), Some(changed));
+    images.prune(|plugin| plugin == "test.b");
+    assert_ne!(images.texture(&ctx, "test.a", "thumb", Some(&image(2))), Some(changed), "a pruned plugin's texture is gone");
+    let short = craft_plugin_host::PluginImage { rgba: vec![255; 3], ..image(3) };
+    assert_eq!(images.texture(&ctx, "test.a", "thumb", Some(&short)), None);
+    assert_eq!(images.texture(&ctx, "test.a", "thumb", None), None);
+}
