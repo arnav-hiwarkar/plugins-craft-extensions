@@ -16,7 +16,7 @@ mod doc;
 pub use doc::{FakeDoc, FakeProp};
 
 use crate::panel::walk;
-use crate::{Access, AuxPlanes, Bundle, Host, Limits, Pixels, Plugin, Retained};
+use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, Retained};
 
 pub const MAX_PADDING: u32 = 4096;
 const TASK_WAIT: Duration = Duration::from_secs(60);
@@ -359,16 +359,16 @@ impl<'a> TestHost<'a> {
     }
 }
 
-impl Host for TestHost<'_> {
-    fn effect(&self) -> Option<&EffectSpec> {
+impl TestHost<'_> {
+    fn host_effect(&self) -> Option<&EffectSpec> {
         self.spec
     }
 
-    fn access(&self, _command: &str, _params: &serde_json::Value) -> Access {
+    fn host_access(&self, _command: &str, _params: &serde_json::Value) -> Access {
         Access::Free
     }
 
-    fn command(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn host_command(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
         let reply = {
             let mut recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
             recorder.commands.push((id.to_string(), params.clone()));
@@ -377,43 +377,43 @@ impl Host for TestHost<'_> {
         reply.map_or(Ok(serde_json::Value::Null), |reply| reply(&params))
     }
 
-    fn notify(&mut self, message: &str) {
+    fn host_notify(&mut self, message: &str) {
         if let Ok(mut recorder) = self.recorder.lock() {
             recorder.notes.push(message.to_string());
         }
     }
 
-    fn panel(&mut self, panel: &str, instance: Option<&str>, open: bool) -> Result<(), String> {
+    fn host_panel(&mut self, panel: &str, instance: Option<&str>, open: bool) -> Result<(), String> {
         let request = PanelRequest { panel: panel.into(), instance: instance.map(str::to_string), open };
         self.recorder.lock().map(|mut recorder| recorder.panels.push(request)).map_err(|_| "the test host panicked earlier".into())
     }
 
-    fn command_state(&mut self, command: &str, enabled: bool, checked: Option<bool>) -> Result<(), String> {
+    fn host_command_state(&mut self, command: &str, enabled: bool, checked: Option<bool>) -> Result<(), String> {
         let state = CommandState { command: command.into(), enabled, checked };
         self.recorder.lock().map(|mut recorder| recorder.command_states.push(state)).map_err(|_| "the test host panicked earlier".into())
     }
 
-    fn layer(&mut self, param: &str, _comp_time: Option<f64>) -> Option<Pixels> {
+    fn host_layer(&mut self, param: &str, _comp_time: Option<f64>) -> Option<Pixels> {
         self.layers?.get(param).map(Picture::pixels)
     }
 
-    fn source(&mut self, layer_time: f64) -> Option<Pixels> {
+    fn host_source(&mut self, layer_time: f64) -> Option<Pixels> {
         match self.other_frames {
             Some((frames, pad)) => Some(frames(layer_time).padded(pad).pixels()),
             None => self.source.map(Picture::pixels),
         }
     }
 
-    fn masks(&mut self) -> Vec<MaskPath> {
+    fn host_masks(&mut self) -> Vec<MaskPath> {
         self.masks.to_vec()
     }
 
-    fn mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String> {
+    fn host_mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String> {
         let frame = self.source.map_or([0, 0], |source| [source.width, source.height]);
         Ok(crate::combine_masks(self.masks, mask, frame, rows, size))
     }
 
-    fn aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
+    fn host_aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
         let Some(aux) = self.aux else { return Ok(None) };
         let [width, height] = size.unwrap_or([aux.width, aux.height]);
         let [first, count] = rows.unwrap_or([0, height]);
@@ -434,7 +434,7 @@ impl Host for TestHost<'_> {
         Ok(Some(AuxPlanes { width, height: rows.len() as u32, planes }))
     }
 
-    fn frame(&mut self, request: &FrameRequest) -> Result<Pixels, String> {
+    fn host_frame(&mut self, request: &FrameRequest) -> Result<Pixels, String> {
         crate::check_frame(request)?;
         let frames = self.recorder.lock().map_err(|_| "the test host panicked earlier")?.frames.clone();
         if let Some(frames) = frames {
@@ -445,36 +445,36 @@ impl Host for TestHost<'_> {
         Ok(Pattern::Photo.picture(width, height).pixels())
     }
 
-    fn scene(&mut self) -> Option<Scene> {
+    fn host_scene(&mut self) -> Option<Scene> {
         Some(Scene::centred(self.layer_size))
     }
 
-    fn scene_at(&mut self, _comp_time: f64) -> Option<Scene> {
+    fn host_scene_at(&mut self, _comp_time: f64) -> Option<Scene> {
         Some(Scene::centred(self.layer_size))
     }
 
-    fn params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
+    fn host_params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
         Some(ParamsAt { params: self.params?.clone(), history: Some(0), comp_time: None })
     }
 
-    fn cancel(&self) -> Option<Arc<AtomicBool>> {
+    fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
         self.cancel.cloned()
     }
 
-    fn clipboard(&mut self) -> Result<String, String> {
+    fn host_clipboard(&mut self) -> Result<String, String> {
         self.recorder.lock().map(|recorder| recorder.clipboard.clone()).map_err(|_| "the test host panicked earlier".into())
     }
 
-    fn set_clipboard(&mut self, text: &str) -> Result<(), String> {
+    fn host_set_clipboard(&mut self, text: &str) -> Result<(), String> {
         self.recorder.lock().map(|mut recorder| recorder.clipboard = text.to_string()).map_err(|_| "the test host panicked earlier".into())
     }
 
-    fn data(&mut self, _plugin: &str, place: Place, key: &str) -> Result<Option<Vec<u8>>, String> {
+    fn host_data(&mut self, _plugin: &str, place: Place, key: &str) -> Result<Option<Vec<u8>>, String> {
         let recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
         Ok(recorder.data.iter().find(|(at, _)| *at == own(place)).and_then(|(_, keys)| keys.get(key)).map(|value| value.to_vec()))
     }
 
-    fn set_data(&mut self, _plugin: &str, place: Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String> {
+    fn host_set_data(&mut self, _plugin: &str, place: Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String> {
         let mut recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
         let place = own(place);
         let elsewhere = recorder.data.iter().filter(|(at, _)| *at != place).map(|(_, keys)| crate::data::size(keys)).sum();
@@ -485,17 +485,182 @@ impl Host for TestHost<'_> {
         crate::data::write(keys, elsewhere, key, value.map(Into::into))
     }
 
-    fn doc_read(&mut self, reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
+    fn host_doc_read(&mut self, reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
         self.recorder.lock().map_err(|_| "the test host panicked earlier")?.doc.read(reads)
     }
 
-    fn doc_edit(&mut self, edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
+    fn host_doc_edit(&mut self, edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
         let mut recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
         let Recorder { doc, commands, answers, .. } = &mut *recorder;
         doc.edit(edit, |id, params| {
             commands.push((id.to_string(), params.clone()));
             answers.get(id).map_or(Ok(serde_json::Value::Null), |reply| reply(params))
         })
+    }
+}
+
+impl crate::CoreHost for TestHost<'_> {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> crate::Access {
+        self.host_access(_a_command, _a_params)
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> crate::Answer<serde_json::Value> {
+        crate::Answer::from(self.host_command(_a_id, _a_params))
+    }
+
+    fn notify(&mut self, _a_message: &str) {
+        self.host_notify(_a_message)
+    }
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> crate::Answer<Option<std::path::PathBuf>> {
+        crate::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> crate::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        crate::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        self.host_command_state(_a_command, _a_enabled, _a_checked)
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        self.host_panel(_a_panel, _a_instance, _a_open)
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.host_cancel()
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        self.host_clipboard()
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        self.host_set_clipboard(_a_text)
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.host_data(_a_plugin, _a_place, _a_key)
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        self.host_set_data(_a_plugin, _a_place, _a_key, _a_value)
+    }
+}
+
+impl crate::DocHost for TestHost<'_> {
+    fn read(&mut self, _a_reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {
+        self.host_doc_read(_a_reads)
+    }
+
+    fn edit(&mut self, _a_edit: &craft_plugin::doc::DocEdit) -> Result<Vec<craft_plugin::doc::DocMade>, String> {
+        self.host_doc_edit(_a_edit)
+    }
+}
+
+impl crate::RasterHost for TestHost<'_> {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        match self.host_effect() {
+            Some(spec) => spec,
+            None => any_effect(),
+        }
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<crate::Pixels> {
+        self.host_layer(_a_param, None)
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        self.host_masks()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<crate::Coverage>, String> {
+        self.host_mask_coverage(_a_mask, _a_rows, _a_size)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<crate::AuxPlanes>, String> {
+        self.host_aux(_a_channels, _a_rows, _a_size)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl crate::TimeReadsHost for TestHost<'_> {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<crate::Pixels> {
+        self.host_layer(_a_param, Some(_a_comp_time))
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<crate::Pixels> {
+        self.host_source(_a_layer_time)
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        self.host_params_at(_a_layer_time)
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<crate::Pixels, String> {
+        self.host_frame(_a_request)
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<crate::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl crate::SceneHost for TestHost<'_> {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        self.host_scene()
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        self.host_scene_at(_a_comp_time)
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl crate::CoreCallHost for TestHost<'_> {
+    fn doc(&mut self) -> Option<&mut dyn crate::DocHost> {
+        Some(self)
+    }
+
+    fn time(&mut self) -> Option<&mut dyn crate::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl crate::RasterCallHost for TestHost<'_> {
+    fn time(&mut self) -> Option<&mut dyn crate::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn crate::SceneHost> {
+        Some(self)
     }
 }
 
@@ -627,7 +792,7 @@ impl TestPlugin {
             .call::<serde_json::Value>(
                 &Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }),
                 None,
-                &mut TestHost::bare(&self.recorder),
+                crate::CallHost::Core(&mut TestHost::bare(&self.recorder)),
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -635,7 +800,10 @@ impl TestPlugin {
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {
         let call = Call::Raster(RasterCall::Button { effect: effect.into(), param: param.into(), instance: 1, layer: 1 });
-        self.plugin.call::<serde_json::Value>(&call, None, &mut TestHost::bare(&self.recorder)).map(|_| ()).map_err(|e| e.to_string())
+        self.plugin
+            .call::<serde_json::Value>(&call, None, crate::CallHost::Raster(&mut TestHost::bare(&self.recorder)))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn task(&self, id: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -668,11 +836,13 @@ impl TestPlugin {
 
     pub fn migrate(&self, effect: &str, from: u32, values: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, String> {
         let call = Call::Core(CoreCall::Migrate { effect: effect.into(), from, values });
-        self.plugin.call(&call, None, &mut TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
+        self.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder))).map_err(|e| e.to_string())
     }
 
     pub fn tool(&self, id: &str, event: ToolEvent) -> Result<Overlay, String> {
-        self.plugin.call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, &mut TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
+        self.plugin
+            .call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder)))
+            .map_err(|e| e.to_string())
     }
 
     pub fn panel(&self, id: &str) -> Result<PanelTest<'_>, String> {
@@ -910,7 +1080,7 @@ impl Render<'_> {
         let layout: Layout = self
             .plugin
             .plugin
-            .call(&Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }), None, &mut host)
+            .call(&Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
             .map_err(|e| e.to_string())?;
         Ok(Layout { padding: layout.padding.map(|side| side.min(MAX_PADDING)), ..layout })
     }
@@ -922,7 +1092,7 @@ impl Render<'_> {
         let mut host = self.host(&source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
         self.plugin
             .plugin
-            .call(&Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }), None, &mut host)
+            .call(&Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
             .map_err(|e| e.to_string())
     }
 
@@ -1083,7 +1253,7 @@ impl<'a> PanelTest<'a> {
         self.calls += 1;
         let call = Call::Core(CoreCall::Panel { panel: self.id.clone(), input });
         let reply: Result<PanelReply, String> =
-            self.plugin.plugin.call(&call, None, &mut TestHost::bare(&self.plugin.recorder)).map_err(|e| e.to_string());
+            self.plugin.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.plugin.recorder))).map_err(|e| e.to_string());
         let failed = reply.as_ref().err().cloned();
         self.retained.finish(reply, self.now);
         for event in self.state.iter().filter(|event| event.topic() != Topic::Edit && !subscribed.contains(&event.topic())) {
@@ -1463,4 +1633,15 @@ pub fn check_frame(dir: &Path, name: &str, render: &Render) -> Result<(), String
         actual_path.display(),
         diff_path.display()
     ))
+}
+
+fn any_effect() -> &'static craft_plugin::EffectSpec {
+    static ANY: std::sync::LazyLock<craft_plugin::EffectSpec> = std::sync::LazyLock::new(|| {
+        use craft_plugin::{Channel, Read};
+        let channels = [Channel::Depth, Channel::Normal, Channel::Uv, Channel::ObjectId, Channel::MaterialId, Channel::Coverage, Channel::Background];
+        craft_plugin::EffectSpec::default()
+            .reads([Read::OtherFrames, Read::Scene, Read::Masks, Read::ParamHistory])
+            .reads(channels.into_iter().map(Read::Aux))
+    });
+    &ANY
 }

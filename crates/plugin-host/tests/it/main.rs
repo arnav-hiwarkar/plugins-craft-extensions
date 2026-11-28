@@ -11,7 +11,7 @@ use craft_plugin::{
     TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Widget, native_target,
 };
 use craft_plugin_host::testing::probe_dir;
-use craft_plugin_host::{Access, AuxPlanes, Bundle, Coverage, Host, Limits, Memo, Pixels, Plugin, PluginError, Rect, Refusal, Registry, Retained};
+use craft_plugin_host::{Access, AuxPlanes, Bundle, Coverage, Limits, Memo, Pixels, Plugin, PluginError, Rect, Refusal, Registry, Retained};
 use serde_json::{Value, json};
 
 mod caps;
@@ -182,8 +182,8 @@ struct Recorder {
     stall: Duration,
 }
 
-impl Host for Recorder {
-    fn access(&self, command: &str, _params: &Value) -> Access {
+impl Recorder {
+    fn host_access(&self, command: &str, _params: &Value) -> Access {
         match command {
             "comp.info" => Access::Needs(vec![Permission::DocumentRead]),
             "script.run" => Access::Refused("plugins cannot run scripts".into()),
@@ -191,55 +191,205 @@ impl Host for Recorder {
         }
     }
 
-    fn command(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    fn host_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
         std::thread::sleep(self.stall);
         self.commands.push(id.to_string());
         Ok(json!({"echo": params}))
     }
 
-    fn layer(&mut self, param: &str, _comp_time: Option<f64>) -> Option<Pixels> {
+    fn host_layer(&mut self, param: &str, _comp_time: Option<f64>) -> Option<Pixels> {
         (param == "matte").then(|| Pixels { width: 2, height: 1, data: vec![[0.0; 4], [0.625, 0.0, 0.0, 1.0]] })
     }
 
-    fn source(&mut self, layer_time: f64) -> Option<Pixels> {
+    fn host_source(&mut self, layer_time: f64) -> Option<Pixels> {
         Some(Pixels { width: 1, height: 1, data: vec![[0.0, 0.0, 0.0, layer_time as f32]] })
     }
 
-    fn masks(&mut self) -> Vec<MaskPath> {
+    fn host_masks(&mut self) -> Vec<MaskPath> {
         vec![MaskPath::polyline("m", &[[0.0, 0.0], [42.0, 7.0]], true)]
     }
 
-    fn frame(&mut self, request: &craft_plugin::FrameRequest) -> Result<Pixels, String> {
+    fn host_frame(&mut self, request: &craft_plugin::FrameRequest) -> Result<Pixels, String> {
         let width = (4.0 * request.scale) as u32;
         Ok(Pixels { width, height: 1, data: vec![[request.time as f32, 0.0, 0.0, 1.0]; width as usize] })
     }
 
-    fn pick_file(&mut self, _request: &craft_plugin::PickFile) -> Result<Option<PathBuf>, String> {
+    fn host_pick_file(&mut self, _request: &craft_plugin::PickFile) -> Result<Option<PathBuf>, String> {
         Ok(self.picked.clone())
     }
 
-    fn form(&mut self, form: &craft_plugin::Form) -> Result<Option<std::collections::BTreeMap<String, craft_plugin::Value>>, String> {
+    fn host_form(&mut self, form: &craft_plugin::Form) -> Result<Option<std::collections::BTreeMap<String, craft_plugin::Value>>, String> {
         self.commands.push(form.title.clone());
         Ok(self.answer.clone().map(|answer| serde_json::from_value(answer).unwrap()))
     }
 
-    fn params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
+    fn host_params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
         let params = [("level".to_string(), craft_plugin::Value::Number(10.0 + 10.0 * layer_time))].into();
         Some(ParamsAt { params, history: Some(7), comp_time: None })
     }
 
-    fn clipboard(&mut self) -> Result<String, String> {
+    fn host_clipboard(&mut self) -> Result<String, String> {
         Ok(self.clipboard.clone())
     }
 
-    fn panel(&mut self, panel: &str, _instance: Option<&str>, open: bool) -> Result<(), String> {
+    fn host_panel(&mut self, panel: &str, _instance: Option<&str>, open: bool) -> Result<(), String> {
         self.panels.push((panel.to_string(), open));
         Ok(())
     }
 
-    fn set_clipboard(&mut self, text: &str) -> Result<(), String> {
+    fn host_set_clipboard(&mut self, text: &str) -> Result<(), String> {
         self.clipboard = text.to_string();
         Ok(())
+    }
+}
+
+impl craft_plugin_host::CoreHost for Recorder {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        self.host_access(_a_command, _a_params)
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::from(self.host_command(_a_id, _a_params))
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::from(self.host_pick_file(_a_request))
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::from(self.host_form(_a_form))
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        self.host_panel(_a_panel, _a_instance, _a_open)
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        self.host_clipboard()
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        self.host_set_clipboard(_a_text)
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for Recorder {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        self.host_layer(_a_param, None)
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        self.host_masks()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for Recorder {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        self.host_layer(_a_param, Some(_a_comp_time))
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        self.host_source(_a_layer_time)
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        self.host_params_at(_a_layer_time)
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        self.host_frame(_a_request)
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for Recorder {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for Recorder {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for Recorder {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -248,7 +398,11 @@ fn cx(width: u32, height: u32) -> RasterCx {
 }
 
 fn command(loaded: &Loaded, id: &str, host: &mut Recorder) -> Result<(), PluginError> {
-    loaded.plugin.call(&Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }), None, host)
+    loaded.plugin.call(
+        &Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }),
+        None,
+        craft_plugin_host::CallHost::Core(host),
+    )
 }
 
 fn each_kind(test: impl Fn(Kind)) {
@@ -575,7 +729,7 @@ fn a_panel_keeps_its_state_between_frames_and_reacts_to_events() {
         let loaded = load(kind, &[]);
         let frame = |events: Vec<UiEvent>| -> Vec<Widget> {
             let call = Call::Core(CoreCall::Panel { panel: "counter".into(), input: UiInput { events, size: [300.0, 200.0], ..Default::default() } });
-            loaded.plugin.call::<craft_plugin::PanelReply>(&call, None, &mut Recorder::default()).unwrap().widgets
+            loaded.plugin.call::<craft_plugin::PanelReply>(&call, None, craft_plugin_host::CallHost::Core(&mut Recorder::default())).unwrap().widgets
         };
         let first = frame(vec![]);
         let (Widget::Button { id: button, .. }, Widget::Slider { id: slider, .. }) = (&first[0], &first[1]) else {
@@ -591,7 +745,10 @@ fn a_panel_keeps_its_state_between_frames_and_reacts_to_events() {
 fn panel_frame(loaded: &Loaded, panel: &str, retained: &mut Retained, now: Duration) -> bool {
     let Some(input) = retained.start([300.0, 200.0], now) else { return false };
     let call = Call::Core(CoreCall::Panel { panel: panel.into(), input: input.clone() });
-    let reply = loaded.plugin.call::<craft_plugin::PanelReply>(&call, None, &mut Recorder::default()).map_err(|e| e.to_string());
+    let reply = loaded
+        .plugin
+        .call::<craft_plugin::PanelReply>(&call, None, craft_plugin_host::CallHost::Core(&mut Recorder::default()))
+        .map_err(|e| e.to_string());
     retained.finish(reply, now);
     true
 }
@@ -642,7 +799,7 @@ fn two_clicks_on_one_button_made_during_a_call_are_counted_twice() {
         let reply = loaded.plugin.call::<craft_plugin::PanelReply>(
             &Call::Core(CoreCall::Panel { panel: "counter".into(), input: slow }),
             None,
-            &mut Recorder::default(),
+            craft_plugin_host::CallHost::Core(&mut Recorder::default()),
         );
         counter.finish(reply.map_err(|e| e.to_string()), Duration::from_millis(16));
         let called = (2..6).filter(|frame| panel_frame(&loaded, "counter", &mut counter, Duration::from_millis(16 * frame))).count();
@@ -738,20 +895,179 @@ fn the_private_data_folder_cannot_be_escaped_and_the_bundle_is_read_only() {
 #[test]
 fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
     struct Slow;
-    impl Host for Slow {
-        fn access(&self, _command: &str, _params: &Value) -> Access {
+    impl Slow {
+        fn host_access(&self, _command: &str, _params: &Value) -> Access {
             Access::Needs(vec![])
         }
-        fn command(&mut self, _id: &str, _params: Value) -> Result<Value, String> {
+
+        fn host_command(&mut self, _id: &str, _params: Value) -> Result<Value, String> {
             std::thread::sleep(Duration::from_millis(700));
             Ok(Value::Null)
         }
     }
+
+    impl craft_plugin_host::CoreHost for Slow {
+        fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+            self.host_access(_a_command, _a_params)
+        }
+
+        fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+            craft_plugin_host::Answer::from(self.host_command(_a_id, _a_params))
+        }
+
+        fn notify(&mut self, _a_message: &str) {}
+
+        fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+            craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+        }
+
+        fn form(
+            &mut self,
+            _a_form: &craft_plugin::Form,
+        ) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+            craft_plugin_host::Answer::Refused("a form cannot open here".into())
+        }
+
+        fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+            Err("this app does not show plugin command state".into())
+        }
+
+        fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+            Err("this app cannot open or close plugin panels".into())
+        }
+
+        fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn clipboard(&mut self) -> Result<String, String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("this app keeps no plugin data here".into())
+        }
+
+        fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+            Err("this app keeps no plugin data here".into())
+        }
+    }
+
+    impl craft_plugin_host::RasterHost for Slow {
+        fn effect(&self) -> &craft_plugin::EffectSpec {
+            any_effect()
+        }
+
+        fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            Vec::new()
+        }
+
+        fn mask_coverage(
+            &mut self,
+            _a_mask: Option<u32>,
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+            Ok(None)
+        }
+
+        fn aux(
+            &mut self,
+            _a_channels: &[craft_plugin::Channel],
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+            Ok(None)
+        }
+
+        fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+            0
+        }
+
+        fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+        fn finish_writes(&self) -> bool {
+            true
+        }
+    }
+
+    impl craft_plugin_host::TimeReadsHost for Slow {
+        fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+            None
+        }
+
+        fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+            Err("frames are not available here".into())
+        }
+
+        fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+            Err("audio is not available here".into())
+        }
+    }
+
+    impl craft_plugin_host::SceneHost for Slow {
+        fn scene(&mut self) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+            None
+        }
+    }
+
+    impl craft_plugin_host::CoreCallHost for Slow {
+        fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+            None
+        }
+
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+    }
+
+    impl craft_plugin_host::RasterCallHost for Slow {
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+
+        fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+            Some(self)
+        }
+    }
+
     let loaded = load_with_short_work(Kind::Wasm, &[]);
     std::fs::write(loaded._dir.path().join("relay.json"), json!({"command": "comp.info", "params": {}}).to_string()).unwrap();
     let late = loaded
         .plugin
-        .call::<()>(&Call::Core(CoreCall::Command { command: "relay".into(), invoke: Default::default() }), None, &mut Slow)
+        .call::<()>(
+            &Call::Core(CoreCall::Command { command: "relay".into(), invoke: Default::default() }),
+            None,
+            craft_plugin_host::CallHost::Core(&mut Slow),
+        )
         .unwrap_err();
     assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
 }
@@ -771,9 +1087,159 @@ fn a_sandboxed_plugin_that_never_returns_is_stopped_and_the_next_call_still_work
 
 struct CalledOff(Arc<AtomicBool>);
 
-impl Host for CalledOff {
-    fn cancel(&self) -> Option<Arc<AtomicBool>> {
+impl CalledOff {
+    fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
         Some(self.0.clone())
+    }
+}
+
+impl craft_plugin_host::CoreHost for CalledOff {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.host_cancel()
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for CalledOff {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for CalledOff {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for CalledOff {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for CalledOff {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for CalledOff {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -810,11 +1276,165 @@ fn a_render_called_off_stops_at_the_next_pass_and_keeps_its_input() {
     let loaded = load(Kind::Native, &[]);
     let cancel = Arc::new(AtomicBool::new(false));
     struct CallsOffWhenDone(Arc<AtomicBool>, bool);
-    impl Host for CallsOffWhenDone {
-        fn cancel(&self) -> Option<Arc<AtomicBool>> {
+    impl CallsOffWhenDone {
+        fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
             Some(self.0.clone())
         }
     }
+
+    impl craft_plugin_host::CoreHost for CallsOffWhenDone {
+        fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+            craft_plugin_host::Access::Refused("commands are not available here".into())
+        }
+
+        fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+            craft_plugin_host::Answer::Refused("commands are not available here".into())
+        }
+
+        fn notify(&mut self, _a_message: &str) {}
+
+        fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+            craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+        }
+
+        fn form(
+            &mut self,
+            _a_form: &craft_plugin::Form,
+        ) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+            craft_plugin_host::Answer::Refused("a form cannot open here".into())
+        }
+
+        fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+            Err("this app does not show plugin command state".into())
+        }
+
+        fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+            Err("this app cannot open or close plugin panels".into())
+        }
+
+        fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            self.host_cancel()
+        }
+
+        fn clipboard(&mut self) -> Result<String, String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("this app keeps no plugin data here".into())
+        }
+
+        fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+            Err("this app keeps no plugin data here".into())
+        }
+    }
+
+    impl craft_plugin_host::RasterHost for CallsOffWhenDone {
+        fn effect(&self) -> &craft_plugin::EffectSpec {
+            any_effect()
+        }
+
+        fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            Vec::new()
+        }
+
+        fn mask_coverage(
+            &mut self,
+            _a_mask: Option<u32>,
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+            Ok(None)
+        }
+
+        fn aux(
+            &mut self,
+            _a_channels: &[craft_plugin::Channel],
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+            Ok(None)
+        }
+
+        fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+            0
+        }
+
+        fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+        fn finish_writes(&self) -> bool {
+            true
+        }
+    }
+
+    impl craft_plugin_host::TimeReadsHost for CallsOffWhenDone {
+        fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+            None
+        }
+
+        fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+            Err("frames are not available here".into())
+        }
+
+        fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+            Err("audio is not available here".into())
+        }
+    }
+
+    impl craft_plugin_host::SceneHost for CallsOffWhenDone {
+        fn scene(&mut self) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+            None
+        }
+    }
+
+    impl craft_plugin_host::CoreCallHost for CallsOffWhenDone {
+        fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+            None
+        }
+
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+    }
+
+    impl craft_plugin_host::RasterCallHost for CallsOffWhenDone {
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+
+        fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+            Some(self)
+        }
+    }
+
     impl Drop for CallsOffWhenDone {
         fn drop(&mut self) {
             if self.1 {
@@ -838,13 +1458,165 @@ fn a_render_called_off_stops_at_the_next_pass_and_keeps_its_input() {
 
 struct CallsOffAfterABand(Arc<AtomicBool>);
 
-impl Host for CallsOffAfterABand {
-    fn cancel(&self) -> Option<Arc<AtomicBool>> {
+impl CallsOffAfterABand {
+    fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
         Some(self.0.clone())
     }
 
-    fn finish(&mut self, _written: &mut [Pixel]) {
+    fn host_finish(&mut self, _written: &mut [Pixel]) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl craft_plugin_host::CoreHost for CallsOffAfterABand {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.host_cancel()
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for CallsOffAfterABand {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {
+        self.host_finish(_a_written)
+    }
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for CallsOffAfterABand {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for CallsOffAfterABand {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for CallsOffAfterABand {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for CallsOffAfterABand {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -882,17 +1654,171 @@ fn a_render_called_off_after_a_band_leaves_no_cache_entry_behind() {
 #[test]
 fn a_render_called_off_during_a_host_callback_gets_no_more_answers_from_the_app() {
     struct CallsOffInMasks(Arc<AtomicBool>, Arc<AtomicUsize>);
-    impl Host for CallsOffInMasks {
-        fn cancel(&self) -> Option<Arc<AtomicBool>> {
+    impl CallsOffInMasks {
+        fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
             Some(self.0.clone())
         }
 
-        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        fn host_masks(&mut self) -> Vec<craft_plugin::MaskPath> {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.store(true, Ordering::Relaxed);
             Vec::new()
         }
     }
+
+    impl craft_plugin_host::CoreHost for CallsOffInMasks {
+        fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+            craft_plugin_host::Access::Refused("commands are not available here".into())
+        }
+
+        fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+            craft_plugin_host::Answer::Refused("commands are not available here".into())
+        }
+
+        fn notify(&mut self, _a_message: &str) {}
+
+        fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+            craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+        }
+
+        fn form(
+            &mut self,
+            _a_form: &craft_plugin::Form,
+        ) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+            craft_plugin_host::Answer::Refused("a form cannot open here".into())
+        }
+
+        fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+            Err("this app does not show plugin command state".into())
+        }
+
+        fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+            Err("this app cannot open or close plugin panels".into())
+        }
+
+        fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            self.host_cancel()
+        }
+
+        fn clipboard(&mut self) -> Result<String, String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("this app keeps no plugin data here".into())
+        }
+
+        fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+            Err("this app keeps no plugin data here".into())
+        }
+    }
+
+    impl craft_plugin_host::RasterHost for CallsOffInMasks {
+        fn effect(&self) -> &craft_plugin::EffectSpec {
+            any_effect()
+        }
+
+        fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            self.host_masks()
+        }
+
+        fn mask_coverage(
+            &mut self,
+            _a_mask: Option<u32>,
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+            Ok(None)
+        }
+
+        fn aux(
+            &mut self,
+            _a_channels: &[craft_plugin::Channel],
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+            Ok(None)
+        }
+
+        fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+            0
+        }
+
+        fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+        fn finish_writes(&self) -> bool {
+            true
+        }
+    }
+
+    impl craft_plugin_host::TimeReadsHost for CallsOffInMasks {
+        fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+            None
+        }
+
+        fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+            Err("frames are not available here".into())
+        }
+
+        fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+            Err("audio is not available here".into())
+        }
+    }
+
+    impl craft_plugin_host::SceneHost for CallsOffInMasks {
+        fn scene(&mut self) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+            None
+        }
+    }
+
+    impl craft_plugin_host::CoreCallHost for CallsOffInMasks {
+        fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+            None
+        }
+
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+    }
+
+    impl craft_plugin_host::RasterCallHost for CallsOffInMasks {
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+
+        fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+            Some(self)
+        }
+    }
+
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let (cancel, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
@@ -1173,7 +2099,11 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
         let attempt = |command: &str, target: &Path| {
             aim_at(&registry.data_dir("test.probe"), target);
             plugin
-                .call::<()>(&Call::Core(CoreCall::Command { command: command.into(), invoke: Default::default() }), None, &mut Recorder::default())
+                .call::<()>(
+                    &Call::Core(CoreCall::Command { command: command.into(), invoke: Default::default() }),
+                    None,
+                    craft_plugin_host::CallHost::Core(&mut Recorder::default()),
+                )
                 .unwrap_err()
                 .to_string()
         };
@@ -1192,12 +2122,166 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
 #[test]
 fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     struct SlowPicker(PathBuf);
-    impl Host for SlowPicker {
-        fn pick_file(&mut self, _request: &craft_plugin::PickFile) -> Result<Option<PathBuf>, String> {
+    impl SlowPicker {
+        fn host_pick_file(&mut self, _request: &craft_plugin::PickFile) -> Result<Option<PathBuf>, String> {
             std::thread::sleep(Duration::from_millis(900));
             Ok(Some(self.0.clone()))
         }
     }
+
+    impl craft_plugin_host::CoreHost for SlowPicker {
+        fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+            craft_plugin_host::Access::Refused("commands are not available here".into())
+        }
+
+        fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+            craft_plugin_host::Answer::Refused("commands are not available here".into())
+        }
+
+        fn notify(&mut self, _a_message: &str) {}
+
+        fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+            craft_plugin_host::Answer::from(self.host_pick_file(_a_request))
+        }
+
+        fn form(
+            &mut self,
+            _a_form: &craft_plugin::Form,
+        ) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+            craft_plugin_host::Answer::Refused("a form cannot open here".into())
+        }
+
+        fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+            Err("this app does not show plugin command state".into())
+        }
+
+        fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+            Err("this app cannot open or close plugin panels".into())
+        }
+
+        fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            None
+        }
+
+        fn clipboard(&mut self) -> Result<String, String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+            Err("the clipboard is not available here".into())
+        }
+
+        fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+            Err("this app keeps no plugin data here".into())
+        }
+
+        fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+            Err("this app keeps no plugin data here".into())
+        }
+    }
+
+    impl craft_plugin_host::RasterHost for SlowPicker {
+        fn effect(&self) -> &craft_plugin::EffectSpec {
+            any_effect()
+        }
+
+        fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+            Vec::new()
+        }
+
+        fn mask_coverage(
+            &mut self,
+            _a_mask: Option<u32>,
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+            Ok(None)
+        }
+
+        fn aux(
+            &mut self,
+            _a_channels: &[craft_plugin::Channel],
+            _a_rows: Option<[u32; 2]>,
+            _a_size: Option<[u32; 2]>,
+        ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+            Ok(None)
+        }
+
+        fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+            0
+        }
+
+        fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+        fn finish_writes(&self) -> bool {
+            true
+        }
+    }
+
+    impl craft_plugin_host::TimeReadsHost for SlowPicker {
+        fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+            None
+        }
+
+        fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+            None
+        }
+
+        fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+            Err("frames are not available here".into())
+        }
+
+        fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+            Err("audio is not available here".into())
+        }
+    }
+
+    impl craft_plugin_host::SceneHost for SlowPicker {
+        fn scene(&mut self) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+            None
+        }
+
+        fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+            None
+        }
+    }
+
+    impl craft_plugin_host::CoreCallHost for SlowPicker {
+        fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+            None
+        }
+
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+    }
+
+    impl craft_plugin_host::RasterCallHost for SlowPicker {
+        fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+            Some(self)
+        }
+
+        fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+            Some(self)
+        }
+    }
+
     let outside = tempfile::tempdir().unwrap();
     let chosen = outside.path().join("chosen.txt");
     std::fs::write(&chosen, "chosen slowly").unwrap();
@@ -1207,7 +2291,7 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
         .call::<()>(
             &Call::Core(CoreCall::Command { command: "pick-and-read".into(), invoke: Default::default() }),
             None,
-            &mut SlowPicker(chosen.clone()),
+            craft_plugin_host::CallHost::Core(&mut SlowPicker(chosen.clone())),
         )
         .unwrap();
     assert_eq!(std::fs::read_to_string(loaded.data.path().join("data/picked.txt")).unwrap(), "chosen slowly");
@@ -1238,7 +2322,7 @@ fn a_staged_call_keeps_its_cache_writes_apart_until_they_are_kept() {
             .plugin
             .call_staged::<()>(
                 &Call::Core(CoreCall::Command { command: "put-table".into(), invoke: Default::default() }),
-                &mut Recorder::default(),
+                craft_plugin_host::CallHost::Core(&mut Recorder::default()),
                 &memo,
             )
             .unwrap();
@@ -1425,7 +2509,11 @@ fn a_picked_file_replaced_by_a_link_is_refused_and_a_new_save_target_is_not_foll
         let mut host = Recorder { picked: Some(target.clone()), ..Default::default() };
         saver
             .plugin
-            .call::<()>(&Call::Core(CoreCall::Command { command: "pick-and-save".into(), invoke: Default::default() }), None, &mut host)
+            .call::<()>(
+                &Call::Core(CoreCall::Command { command: "pick-and-save".into(), invoke: Default::default() }),
+                None,
+                craft_plugin_host::CallHost::Core(&mut host),
+            )
             .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved", "{kind:?}");
         std::fs::remove_file(&target).unwrap();
@@ -1433,7 +2521,11 @@ fn a_picked_file_replaced_by_a_link_is_refused_and_a_new_save_target_is_not_foll
         aim(&saver, &target);
         let error = saver
             .plugin
-            .call::<()>(&Call::Core(CoreCall::Command { command: "write-user".into(), invoke: Default::default() }), None, &mut host)
+            .call::<()>(
+                &Call::Core(CoreCall::Command { command: "write-user".into(), invoke: Default::default() }),
+                None,
+                craft_plugin_host::CallHost::Core(&mut host),
+            )
             .unwrap_err()
             .to_string();
         assert!(error.contains("is no longer the file the user picked"), "{kind:?} {error}");
@@ -1636,7 +2728,7 @@ fn a_render_call_through_the_generic_entry_point_is_refused_and_writes_nothing()
         let frame = FrameDesc { width: 2, height: 1, origin: [0, 0], ..Default::default() };
         let call = Call::Raster(RasterCall::Render { effect: "passes".into(), cx: cx(2, 1), frame });
         let mut pixels = vec![[0.25; 4]; 2];
-        let error = loaded.plugin.call::<()>(&call, Some(&mut pixels), &mut Recorder::default()).unwrap_err();
+        let error = loaded.plugin.call::<()>(&call, Some(&mut pixels), craft_plugin_host::CallHost::Raster(&mut Recorder::default())).unwrap_err();
         assert_eq!(error, PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()), "{kind:?}");
         assert_eq!(pixels, vec![[0.25; 4]; 2], "{kind:?}");
     });
@@ -1769,7 +2861,11 @@ fn sprite(kind: Kind, whole: bool, drawn: bool, size: [u32; 2], part: Option<Rec
     cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(drawn));
     let layout = loaded
         .plugin
-        .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+        .call::<Layout>(
+            &Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }),
+            None,
+            craft_plugin_host::CallHost::Raster(&mut Recorder::default()),
+        )
         .unwrap();
     assert_eq!(layout.ignores_input, drawn);
     let mut pixels = vec![[0.5; 4]; size[0] as usize * size[1] as usize];
@@ -1810,7 +2906,11 @@ fn several_generator_plugins_rendering_alternately_share_at_most_two_buffers_and
         for loaded in &others {
             let layout = loaded
                 .plugin
-                .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+                .call::<Layout>(
+                    &Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }),
+                    None,
+                    craft_plugin_host::CallHost::Raster(&mut Recorder::default()),
+                )
                 .unwrap();
             let mut pixels = vec![[0.5; 4]; 300 * 260];
             pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut pixels, Recorder::default)).unwrap();
@@ -1822,14 +2922,166 @@ fn several_generator_plugins_rendering_alternately_share_at_most_two_buffers_and
 
 struct Scribbles(Option<Arc<AtomicUsize>>);
 
-impl Host for Scribbles {
-    fn finish(&mut self, written: &mut [Pixel]) {
+impl Scribbles {
+    fn host_finish(&mut self, written: &mut [Pixel]) {
         match &self.0 {
             None => written.fill([9.0; 4]),
             Some(seen) => {
                 seen.fetch_add(written.iter().filter(|pixel| pixel[3] != 0.0 && pixel[3] != 1.0).count(), Ordering::Relaxed);
             }
         }
+    }
+}
+
+impl craft_plugin_host::CoreHost for Scribbles {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for Scribbles {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {
+        self.host_finish(_a_written)
+    }
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for Scribbles {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for Scribbles {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for Scribbles {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for Scribbles {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -1842,7 +3094,11 @@ fn a_generator_band_never_shows_what_an_earlier_finish_wrote_outside_its_rectang
         cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(true));
         let layout = loaded
             .plugin
-            .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+            .call::<Layout>(
+                &Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }),
+                None,
+                craft_plugin_host::CallHost::Raster(&mut Recorder::default()),
+            )
             .unwrap();
         let mut first = vec![[0.5; 4]; 300 * 260];
         pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut first, || Scribbles(None))).unwrap();
@@ -1866,7 +3122,11 @@ fn a_generator_whose_last_band_fails_leaves_its_input_whole() {
         cx.params.insert("fails".into(), craft_plugin_host::Value::Bool(true));
         let layout = loaded
             .plugin
-            .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+            .call::<Layout>(
+                &Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }),
+                None,
+                craft_plugin_host::CallHost::Raster(&mut Recorder::default()),
+            )
             .unwrap();
         let mut pixels = vec![[0.5; 4]; 300 * 260];
         let rendered = pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut pixels, Recorder::default));
@@ -1903,13 +3163,163 @@ type AuxAsked = (Vec<Channel>, Option<[u32; 2]>, Option<[u32; 2]>);
 #[derive(Clone, Default)]
 struct AuxGrid(Arc<Mutex<Vec<AuxAsked>>>);
 
-impl Host for AuxGrid {
-    fn aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
+impl AuxGrid {
+    fn host_aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
         self.0.lock().unwrap().push((channels.to_vec(), rows, size));
         let [width, height] = size.unwrap_or(PASS_FRAME);
         let [first, count] = rows.unwrap_or([0, height]);
         let depth = (first..first + count).flat_map(|y| (0..width).map(move |_| y as f32)).collect();
         Ok(Some(AuxPlanes { width, height: count, planes: vec![(Channel::Depth, depth)] }))
+    }
+}
+
+impl craft_plugin_host::CoreHost for AuxGrid {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for AuxGrid {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        self.host_aux(_a_channels, _a_rows, _a_size)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for AuxGrid {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for AuxGrid {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for AuxGrid {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for AuxGrid {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -2067,7 +3477,6 @@ fn an_approved_start_reads_its_manifest_from_the_bytes_it_hashed_not_from_an_old
 
 #[derive(Clone)]
 struct OtherFrames {
-    declared: bool,
     short: bool,
     cancel: Arc<AtomicBool>,
     asked: Arc<AtomicUsize>,
@@ -2078,7 +3487,7 @@ impl OtherFrames {
     fn new(declared: bool, short: bool) -> OtherFrames {
         let spec = craft_plugin::EffectSpec::new("passes", "Passes", "Probe");
         let spec = if declared { spec.reads_other_frames() } else { spec };
-        OtherFrames { declared, short, cancel: Arc::default(), asked: Arc::default(), spec }
+        OtherFrames { short, cancel: Arc::default(), asked: Arc::default(), spec }
     }
 
     fn run(&self, times: &[f64]) -> Result<Vec<Pixel>, PluginError> {
@@ -2093,20 +3502,173 @@ impl OtherFrames {
     }
 }
 
-impl Host for OtherFrames {
-    fn effect(&self) -> Option<&craft_plugin::EffectSpec> {
-        self.declared.then_some(&self.spec)
+impl OtherFrames {
+    fn host_effect(&self) -> Option<&craft_plugin::EffectSpec> {
+        Some(&self.spec)
     }
 
-    fn cancel(&self) -> Option<Arc<AtomicBool>> {
+    fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
         Some(self.cancel.clone())
     }
 
-    fn source(&mut self, layer_time: f64) -> Option<Pixels> {
+    fn host_source(&mut self, layer_time: f64) -> Option<Pixels> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         let [width, height] = PASS_FRAME;
         let count = (width * height) as usize - usize::from(self.short);
         Some(Pixels { width, height, data: vec![[layer_time as f32, 0.0, 0.0, 1.0]; count] })
+    }
+}
+
+impl craft_plugin_host::CoreHost for OtherFrames {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.host_cancel()
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for OtherFrames {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        match self.host_effect() {
+            Some(spec) => spec,
+            None => any_effect(),
+        }
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        Ok(None)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for OtherFrames {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        self.host_source(_a_layer_time)
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for OtherFrames {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for OtherFrames {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for OtherFrames {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -2143,7 +3705,11 @@ fn a_list_of_a_hundred_thousand_rows_builds_only_its_view_and_activating_a_row_o
         let (mut files, mut host) = (Retained::new(), Recorder::default());
         let frame = |files: &mut Retained, host: &mut Recorder, now: u64| {
             let input = files.start([300.0, 200.0], Duration::from_millis(now))?;
-            let reply = loaded.plugin.call::<craft_plugin::PanelReply>(&Call::Core(CoreCall::Panel { panel: "files".into(), input }), None, host);
+            let reply = loaded.plugin.call::<craft_plugin::PanelReply>(
+                &Call::Core(CoreCall::Panel { panel: "files".into(), input }),
+                None,
+                craft_plugin_host::CallHost::Core(host),
+            );
             files.finish(reply.map_err(|e| e.to_string()), Duration::from_millis(now));
             Some(())
         };
@@ -2169,13 +3735,163 @@ type CoverAsked = (Option<u32>, Option<[u32; 2]>, Option<[u32; 2]>);
 #[derive(Clone, Default)]
 struct CoverGrid(Arc<Mutex<Vec<CoverAsked>>>);
 
-impl Host for CoverGrid {
-    fn mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<Coverage>, String> {
+impl CoverGrid {
+    fn host_mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<Coverage>, String> {
         self.0.lock().unwrap().push((mask, rows, size));
         let [width, height] = size.unwrap_or([3, 600]);
         let [first, count] = rows.unwrap_or([0, height]);
         let values = (first..first + count).flat_map(|y| (0..width).map(move |_| y as f32)).collect();
         Ok(Some(Coverage { width, height: count, values }))
+    }
+}
+
+impl craft_plugin_host::CoreHost for CoverGrid {
+    fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
+        craft_plugin_host::Access::Refused("commands are not available here".into())
+    }
+
+    fn command(&mut self, _a_id: &str, _a_params: serde_json::Value) -> craft_plugin_host::Answer<serde_json::Value> {
+        craft_plugin_host::Answer::Refused("commands are not available here".into())
+    }
+
+    fn notify(&mut self, _a_message: &str) {}
+
+    fn pick_file(&mut self, _a_request: &craft_plugin::PickFile) -> craft_plugin_host::Answer<Option<std::path::PathBuf>> {
+        craft_plugin_host::Answer::Refused("a file dialog is not available here".into())
+    }
+
+    fn form(&mut self, _a_form: &craft_plugin::Form) -> craft_plugin_host::Answer<Option<std::collections::BTreeMap<String, craft_plugin::Value>>> {
+        craft_plugin_host::Answer::Refused("a form cannot open here".into())
+    }
+
+    fn command_state(&mut self, _a_command: &str, _a_enabled: bool, _a_checked: Option<bool>) -> Result<(), String> {
+        Err("this app does not show plugin command state".into())
+    }
+
+    fn panel(&mut self, _a_panel: &str, _a_instance: Option<&str>, _a_open: bool) -> Result<(), String> {
+        Err("this app cannot open or close plugin panels".into())
+    }
+
+    fn project_closed(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn cancel(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn clipboard(&mut self) -> Result<String, String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn set_clipboard(&mut self, _a_text: &str) -> Result<(), String> {
+        Err("the clipboard is not available here".into())
+    }
+
+    fn data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("this app keeps no plugin data here".into())
+    }
+
+    fn set_data(&mut self, _a_plugin: &str, _a_place: craft_plugin::Place, _a_key: &str, _a_value: Option<Vec<u8>>) -> Result<(), String> {
+        Err("this app keeps no plugin data here".into())
+    }
+}
+
+impl craft_plugin_host::RasterHost for CoverGrid {
+    fn effect(&self) -> &craft_plugin::EffectSpec {
+        any_effect()
+    }
+
+    fn layer(&mut self, _a_param: &str) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn masks(&mut self) -> Vec<craft_plugin::MaskPath> {
+        Vec::new()
+    }
+
+    fn mask_coverage(
+        &mut self,
+        _a_mask: Option<u32>,
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::Coverage>, String> {
+        self.host_mask_coverage(_a_mask, _a_rows, _a_size)
+    }
+
+    fn aux(
+        &mut self,
+        _a_channels: &[craft_plugin::Channel],
+        _a_rows: Option<[u32; 2]>,
+        _a_size: Option<[u32; 2]>,
+    ) -> Result<Option<craft_plugin_host::AuxPlanes>, String> {
+        Ok(None)
+    }
+
+    fn read_key(&mut self, _a_read: &craft_plugin::Read) -> u64 {
+        0
+    }
+
+    fn finish(&mut self, _a_written: &mut [craft_plugin::Pixel]) {}
+
+    fn finish_writes(&self) -> bool {
+        true
+    }
+}
+
+impl craft_plugin_host::TimeReadsHost for CoverGrid {
+    fn layer_at(&mut self, _a_param: &str, _a_comp_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn source(&mut self, _a_layer_time: f64) -> Option<craft_plugin_host::Pixels> {
+        None
+    }
+
+    fn params_at(&mut self, _a_layer_time: f64) -> Option<craft_plugin::ParamsAt> {
+        None
+    }
+
+    fn frame(&mut self, _a_request: &craft_plugin::FrameRequest) -> Result<craft_plugin_host::Pixels, String> {
+        Err("frames are not available here".into())
+    }
+
+    fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<craft_plugin_host::Samples, String> {
+        Err("audio is not available here".into())
+    }
+}
+
+impl craft_plugin_host::SceneHost for CoverGrid {
+    fn scene(&mut self) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn scene_at(&mut self, _a_comp_time: f64) -> Option<craft_plugin::Scene> {
+        None
+    }
+
+    fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
+        None
+    }
+}
+
+impl craft_plugin_host::CoreCallHost for CoverGrid {
+    fn doc(&mut self) -> Option<&mut dyn craft_plugin_host::DocHost> {
+        None
+    }
+
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+}
+
+impl craft_plugin_host::RasterCallHost for CoverGrid {
+    fn time(&mut self) -> Option<&mut dyn craft_plugin_host::TimeReadsHost> {
+        Some(self)
+    }
+
+    fn scene(&mut self) -> Option<&mut dyn craft_plugin_host::SceneHost> {
+        Some(self)
     }
 }
 
@@ -2249,4 +3965,15 @@ fn one_render_shares_one_work_budget_across_bands_and_passes() {
         assert!(untouched, "a render past its budget keeps its input");
     }
     banded(None).0.unwrap();
+}
+
+fn any_effect() -> &'static craft_plugin::EffectSpec {
+    static ANY: std::sync::LazyLock<craft_plugin::EffectSpec> = std::sync::LazyLock::new(|| {
+        use craft_plugin::{Channel, Read};
+        let channels = [Channel::Depth, Channel::Normal, Channel::Uv, Channel::ObjectId, Channel::MaterialId, Channel::Coverage, Channel::Background];
+        craft_plugin::EffectSpec::default()
+            .reads([Read::OtherFrames, Read::Scene, Read::Masks, Read::ParamHistory])
+            .reads(channels.into_iter().map(Read::Aux))
+    });
+    &ANY
 }

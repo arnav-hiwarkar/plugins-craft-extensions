@@ -23,7 +23,7 @@ use self::tasks::{PROJECT_CLOSED, Project, Slot, Tasks};
 use self::wasm::{WasmGuest, WasmModule};
 pub(crate) use crate::cache::Staged;
 use crate::cache::{BUDGET, Cache};
-use crate::host::{Host, Origin};
+use crate::host::{CallHost, CoreCallHost, Headless, Origin};
 use crate::images::{IMAGE_BUDGET, Images, PluginImage};
 use crate::plugin::{Instance, Io, Limits, PluginError, Scope};
 use crate::registry::Bundle;
@@ -250,7 +250,7 @@ impl Engine {
         self: &Arc<Self>,
         request: &[u8],
         io: Io,
-        host: &mut dyn Host,
+        host: CallHost<'_>,
         (origin, instance): (Origin, Instance),
         budget: Duration,
         Scope { cancel, memo }: Scope,
@@ -267,7 +267,7 @@ impl Engine {
         self: &Arc<Self>,
         request: &[u8],
         io: Io,
-        host: &mut dyn Host,
+        host: CallHost<'_>,
         (origin, instance): (Origin, Instance),
         budget: Duration,
         Scope { cancel, memo }: Scope,
@@ -348,9 +348,9 @@ impl Engine {
     }
 
     fn run_task(self: &Arc<Self>, request: &[u8], slot: &Arc<Slot>) -> Result<Value, String> {
-        let mut detached = Detached;
+        let mut detached = Headless;
         let mut cx = HostCx {
-            host: &mut detached,
+            host: CallHost::Core(&mut detached),
             plugin: &self.identity,
             engine: self,
             origin: Origin::Task,
@@ -391,7 +391,7 @@ impl Engine {
         self.identity.tasks.cancel_all();
     }
 
-    pub fn pump(self: &Arc<Self>, host: &mut dyn Host) -> usize {
+    pub fn pump(self: &Arc<Self>, host: &mut dyn CoreCallHost) -> usize {
         let queue = self.identity.tasks.take_queue();
         let served = queue.len();
         for forwarded in queue {
@@ -404,7 +404,7 @@ impl Engine {
                 continue;
             }
             let mut cx = HostCx {
-                host: &mut *host,
+                host: CallHost::Core(&mut *host),
                 plugin: &self.identity,
                 engine: self,
                 origin: Origin::Task,
@@ -422,11 +422,8 @@ impl Engine {
     }
 }
 
-struct Detached;
-impl Host for Detached {}
-
 #[cfg(feature = "testing")]
-fn test_guest(plugin: &craft_plugin::Plugin, request: &[u8], io: Io<'_>, cx: &mut HostCx<'_>) -> Vec<u8> {
+fn test_guest(plugin: &craft_plugin::Plugin, request: &[u8], io: Io<'_>, cx: &mut HostCx<'_, '_>) -> Vec<u8> {
     let mut io = pixels::Pixels::from(io);
     let (parts, blank) = io.parts(true);
     let mut pixels = parts.concat();

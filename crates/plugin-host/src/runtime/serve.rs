@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::tasks::{Slot, Tasks};
 use super::{Engine, gate};
 use crate::cache::{Cache, Staged};
-use crate::host::{Host, Origin, Pixels};
+use crate::host::{Answer, CallHost, Origin, Pixels};
 use crate::images::Images;
 
 pub(crate) struct Identity {
@@ -135,8 +135,8 @@ impl Identity {
     }
 }
 
-pub(crate) struct HostCx<'a> {
-    pub host: &'a mut dyn Host,
+pub(crate) struct HostCx<'a, 'h> {
+    pub host: CallHost<'h>,
     pub plugin: &'a Identity,
     pub engine: &'a Arc<Engine>,
     pub origin: Origin,
@@ -208,7 +208,7 @@ fn serve(cx: &mut HostCx, request: &[u8], bulk: &[u8]) -> (Vec<u8>, Bulk) {
     }
     if cx.origin == Origin::Render
         && !matches!(call, HostCall::Core(CoreHostCall::Cancelled))
-        && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
+        && cx.host.core_ref().cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
     {
         return reply(Err("the render was called off".into()));
     }
@@ -298,7 +298,7 @@ fn reply(answered: Result<(Value, Bulk), String>) -> (Vec<u8>, Bulk) {
 }
 
 fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk), String> {
-    gate::check(&call, cx.host, cx.plugin, cx.origin)?;
+    gate::check(&call, &cx.host, cx.plugin, cx.origin)?;
     let plain = |value: Value| Ok((value, Bulk::None));
     match call {
         HostCall::Core(CoreHostCall::Log { level: asked, message }) => {
@@ -312,31 +312,33 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             plain(Value::Null)
         }
         HostCall::Core(CoreHostCall::Notify { message }) => {
-            cx.host.notify(&cx.plugin.text(message));
+            cx.host.core().notify(&cx.plugin.text(message));
             plain(Value::Null)
         }
-        HostCall::Core(CoreHostCall::Command { id, params }) => cx.host.command(&id, params).map(|value| (value, Bulk::None)),
-        HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.layer(&param, None)),
-        HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.layer(&param, Some(time))),
-        HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.source(time)),
-        HostCall::Raster(RasterHostCall::Masks) if !reads_masks(cx.host) => plain(json!([])),
-        HostCall::Raster(RasterHostCall::MaskCoverage { .. }) if !reads_masks(cx.host) => plain(Value::Null),
-        HostCall::Raster(RasterHostCall::Masks) => plain(json!(cx.host.masks())),
+        HostCall::Core(CoreHostCall::Command { id, params }) => {
+            answered("a command", cx.host.core().command(&id, params)).map(|value| (value, Bulk::None))
+        }
+        HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.raster()?.layer(&param)),
+        HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.time()?.layer_at(&param, time)),
+        HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.time()?.source(time)),
+        HostCall::Raster(RasterHostCall::Masks) if !reads_masks(&cx.host) => plain(json!([])),
+        HostCall::Raster(RasterHostCall::MaskCoverage { .. }) if !reads_masks(&cx.host) => plain(Value::Null),
+        HostCall::Raster(RasterHostCall::Masks) => plain(json!(cx.host.raster()?.masks())),
         HostCall::Raster(RasterHostCall::MaskCoverage { mask, rows, size }) => {
             let first_row = rows.map_or(0, |[first, _]| first);
-            cx.host.mask_coverage(mask, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| coverage_reply(found, first_row))
+            cx.host.raster()?.mask_coverage(mask, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| coverage_reply(found, first_row))
         }
         HostCall::Raster(RasterHostCall::Aux { channels, rows, size }) => {
             let channels = Channel::unique(&channels);
             let first_row = rows.map_or(0, |[first, _]| first);
-            cx.host.aux(&channels, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| aux_reply(found, &channels, first_row))
+            cx.host.raster()?.aux(&channels, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| aux_reply(found, &channels, first_row))
         }
-        HostCall::Scene(SceneHostCall::Scene) => cx.host.scene().map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into()),
+        HostCall::Scene(SceneHostCall::Scene) => cx.host.scene()?.scene().map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into()),
         HostCall::Scene(SceneHostCall::SceneAt { time }) => {
-            cx.host.scene_at(time).map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into())
+            cx.host.scene()?.scene_at(time).map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into())
         }
         HostCall::Scene(SceneHostCall::Placement { param, time }) => {
-            cx.host.placement(&param, time).map(|placement| (json!(placement), Bulk::None)).ok_or(format!("no layer is chosen in {param}"))
+            cx.host.scene()?.placement(&param, time).map(|placement| (json!(placement), Bulk::None)).ok_or(format!("no layer is chosen in {param}"))
         }
         HostCall::Core(CoreHostCall::ReadFile { root, path, error_kind }) => {
             let file = if root == Root::User && !cx.plugin.grants.contains(&Permission::FilesRead) {
@@ -394,7 +396,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             plain(Value::Null)
         }
         HostCall::Core(CoreHostCall::Start { task, args }) => {
-            let project = cx.task.as_ref().map_or_else(|| cx.host.project_closed(), |task| task.project());
+            let project = cx.task.as_ref().map_or_else(|| cx.host.core_ref().project_closed(), |task| task.project());
             cx.engine.start(&task, args, project).map(|id| (json!(id), Bulk::None))
         }
         HostCall::Core(CoreHostCall::Task { id }) => {
@@ -408,14 +410,14 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             let task = cx.task.as_ref().ok_or("only a task reports progress; run the work with host::start so it is a task")?;
             task.progress(fraction, cx.plugin.text(message)).map(|()| (Value::Null, Bulk::None))
         }
-        HostCall::TimeReads(TimeReadsHostCall::Frame { request }) => image(Some(cx.host.frame(&request)?)),
+        HostCall::TimeReads(TimeReadsHostCall::Frame { request }) => image(Some(cx.host.time()?.frame(&request)?)),
         HostCall::TimeReads(TimeReadsHostCall::Audio { request }) => {
-            let audio = cx.host.audio(&request)?;
+            let audio = cx.host.time()?.audio(&request)?;
             Ok((json!(AudioDesc { channels: audio.channels, rate: audio.rate }), Bulk::Floats(audio.samples)))
         }
         HostCall::Core(CoreHostCall::PickFile { request }) => {
             let started = Instant::now();
-            let chosen = cx.host.pick_file(&request);
+            let chosen = answered("a file dialog", cx.host.core().pick_file(&request));
             cx.paused += started.elapsed();
             let chosen = chosen?;
             if let Some(path) = &chosen {
@@ -429,46 +431,55 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
                 form.localise(words);
             }
             let started = Instant::now();
-            let answer = cx.host.form(&form);
+            let answer = answered("a form", cx.host.core().form(&form));
             cx.paused += started.elapsed();
             plain(json!(answer?.map(|values| form.answer(values)).transpose()?))
         }
         HostCall::Core(CoreHostCall::Locale) => plain(json!(crate::locale::locale())),
         HostCall::Core(CoreHostCall::CommandState { command, enabled, checked }) => {
-            cx.host.command_state(&command, enabled, checked).map(|()| (Value::Null, Bulk::None))
+            cx.host.core().command_state(&command, enabled, checked).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Core(CoreHostCall::ShowPanel { panel, instance }) => {
-            cx.host.panel(&panel, instance.as_deref(), true).map(|()| (Value::Null, Bulk::None))
+            cx.host.core().panel(&panel, instance.as_deref(), true).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Core(CoreHostCall::ClosePanel { panel, instance }) => {
-            cx.host.panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None))
+            cx.host.core().panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Core(CoreHostCall::UploadImage { key, width, height }) => {
             cx.plugin.images.put(key, width, height, bulk).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Core(CoreHostCall::RemoveImage { key }) => plain(json!(cx.plugin.images.remove(&key))),
         HostCall::Core(CoreHostCall::Cancelled) => {
-            plain(json!(cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))))
+            plain(json!(cx.host.core_ref().cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))))
         }
         HostCall::TimeReads(TimeReadsHostCall::ParamsAt { time }) => {
-            cx.host.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into())
+            cx.host.time()?.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into())
         }
-        HostCall::Core(CoreHostCall::ClipboardRead) => cx.host.clipboard().map(|text| (json!(text), Bulk::None)),
-        HostCall::Core(CoreHostCall::ClipboardWrite { text }) => cx.host.set_clipboard(&text).map(|()| (Value::Null, Bulk::None)),
-        HostCall::Core(CoreHostCall::DataGet { place, key }) => Ok(match cx.host.data(&cx.plugin.id, place, &key)? {
+        HostCall::Core(CoreHostCall::ClipboardRead) => cx.host.core().clipboard().map(|text| (json!(text), Bulk::None)),
+        HostCall::Core(CoreHostCall::ClipboardWrite { text }) => cx.host.core().set_clipboard(&text).map(|()| (Value::Null, Bulk::None)),
+        HostCall::Core(CoreHostCall::DataGet { place, key }) => Ok(match cx.host.core().data(&cx.plugin.id, place, &key)? {
             Some(bytes) => (Value::Bool(true), Bulk::Bytes(bytes)),
             None => (Value::Bool(false), Bulk::None),
         }),
         HostCall::Core(CoreHostCall::DataSet { place, key, remove }) => {
-            cx.host.set_data(&cx.plugin.id, place, &key, (!remove).then(|| bulk.to_vec()))?;
+            cx.host.core().set_data(&cx.plugin.id, place, &key, (!remove).then(|| bulk.to_vec()))?;
             plain(Value::Null)
         }
-        HostCall::Doc(DocHostCall::Read { reads }) => super::doc::read(cx.host, &reads).map(|answers| (json!(answers), Bulk::None)),
-        HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host, &edit).map(|made| (json!(made), Bulk::None)),
+        HostCall::Doc(DocHostCall::Read { reads }) => super::doc::read(cx.host.doc()?, &reads).map(|answers| (json!(answers), Bulk::None)),
+        HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host.doc()?, &edit).map(|made| (json!(made), Bulk::None)),
     }
 }
 
-fn reads_masks(host: &dyn Host) -> bool {
+/// A `Later` answer outside a lane: this run cannot wait for a window.
+fn answered<T>(call: &str, answer: Answer<T>) -> Result<T, String> {
+    match answer {
+        Answer::Now(value) => Ok(value),
+        Answer::Refused(why) => Err(why),
+        Answer::Later(_) => Err(format!("{call} needs a window, and this run has none")),
+    }
+}
+
+fn reads_masks(host: &CallHost) -> bool {
     host.effect().is_none_or(|spec| spec.reads.contains(&craft_plugin::Read::Masks))
 }
 

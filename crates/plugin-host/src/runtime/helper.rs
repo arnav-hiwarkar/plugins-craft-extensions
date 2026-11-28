@@ -89,7 +89,7 @@ impl Helper {
         &self,
         request: &[u8],
         pixels: Io<'_>,
-        cx: &mut HostCx<'_>,
+        cx: &mut HostCx<'_, '_>,
         budget: Duration,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Vec<u8>, PluginError> {
@@ -291,7 +291,7 @@ impl Process {
         &mut self,
         request: &[u8],
         pixels: Io<'_>,
-        cx: &mut HostCx<'_>,
+        cx: &mut HostCx<'_, '_>,
         deadline: Instant,
         cancelled: Option<&dyn Fn() -> bool>,
         helper: &Helper,
@@ -317,7 +317,7 @@ impl Process {
         }
     }
 
-    fn answer_host(socket: &mut Timed<'_>, header: wire::Header, cx: &mut HostCx<'_>, helper: &Helper) -> io::Result<()> {
+    fn answer_host(socket: &mut Timed<'_>, header: wire::Header, cx: &mut HostCx<'_, '_>, helper: &Helper) -> io::Result<()> {
         let request = wire::read_bytes(&mut *socket, header.json)?;
         let (reply, bulk) = match serve::refuse_oversized(&request, header.bulk) {
             Some(refusal) => {

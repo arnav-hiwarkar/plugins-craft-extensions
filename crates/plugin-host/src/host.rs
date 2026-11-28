@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use craft_plugin::doc::{DocEdit, DocInfo, DocMade, DocRead};
+use std::collections::BTreeMap;
+
 use craft_plugin::{
-    AudioRequest, Channel, EffectSpec, Form, FrameRequest, LayerPlacement, MaskPath, ParamsAt, Permission, PickFile, Pixel, Place, Scene,
+    AudioRequest, Channel, EffectSpec, Form, FrameRequest, LayerPlacement, MaskPath, ParamsAt, Permission, PickFile, Pixel, Place, Read, Scene,
 };
 use serde_json::Value;
 
@@ -56,79 +58,127 @@ pub struct AuxPlanes {
     pub planes: Vec<(Channel, Vec<f32>)>,
 }
 
-pub trait Host {
-    fn effect(&self) -> Option<&EffectSpec> {
-        None
-    }
+/// How the app answers a host call that may need a window: now, later on a ticket, or not at all.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer<T> {
+    Now(T),
+    Later(Ticket),
+    Refused(String),
+}
 
+impl<T> From<Result<T, String>> for Answer<T> {
+    fn from(result: Result<T, String>) -> Self {
+        match result {
+            Ok(value) => Answer::Now(value),
+            Err(why) => Answer::Refused(why),
+        }
+    }
+}
+
+/// A host call the app answers later through [`crate::lifecycle::Lifecycle::answer`]. Numbered per lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(pub u64);
+
+/// What every app answers: commands, notices, dialogs, panels, the clipboard, plugin data and the call-off flags.
+pub trait CoreHost {
+    fn access(&self, command: &str, params: &Value) -> Access;
+    fn command(&mut self, id: &str, params: Value) -> Answer<Value>;
+    fn notify(&mut self, message: &str);
+    fn pick_file(&mut self, request: &PickFile) -> Answer<Option<PathBuf>>;
+    fn form(&mut self, form: &Form) -> Answer<Option<BTreeMap<String, craft_plugin::Value>>>;
+    fn command_state(&mut self, command: &str, enabled: bool, checked: Option<bool>) -> Result<(), String>;
+    fn panel(&mut self, panel: &str, instance: Option<&str>, open: bool) -> Result<(), String>;
+    fn project_closed(&self) -> Option<Arc<AtomicBool>>;
+    fn cancel(&self) -> Option<Arc<AtomicBool>>;
+    fn clipboard(&mut self) -> Result<String, String>;
+    fn set_clipboard(&mut self, text: &str) -> Result<(), String>;
+    fn data(&mut self, plugin: &str, place: Place, key: &str) -> Result<Option<Vec<u8>>, String>;
+    fn set_data(&mut self, plugin: &str, place: Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String>;
+}
+
+/// The document profile.
+pub trait DocHost {
+    /// Answers each read in order. The kit has checked the plugin may read the document.
+    fn read(&mut self, reads: &[DocRead]) -> Result<Vec<DocInfo>, String>;
+    /// Applies every step as one undo step named `edit.label`, or none of them, and says what each step made.
+    /// The kit has checked permissions, each nested command's access, and that every `{"made": n}` names an earlier step of the right kind.
+    fn edit(&mut self, edit: &DocEdit) -> Result<Vec<DocMade>, String>;
+}
+
+/// The raster profile, for one render of one effect at the current time.
+pub trait RasterHost {
+    fn effect(&self) -> &EffectSpec;
+    fn layer(&mut self, param: &str) -> Option<Pixels>;
+    fn masks(&mut self) -> Vec<MaskPath>;
+    fn mask_coverage(&mut self, mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String>;
+    fn aux(&mut self, channels: &[Channel], rows: Option<[u32; 2]>, size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String>;
+    /// What the app already tracks about `read` (a revision, a digest), so a change to it changes the cache key.
+    fn read_key(&mut self, read: &Read) -> u64;
+    fn finish(&mut self, written: &mut [Pixel]);
+    /// Whether `finish` may change pixels outside the rows a band reported drawing; a host whose `finish` does nothing returns false.
+    fn finish_writes(&self) -> bool;
+}
+
+/// The time-reads profile: other layers, frames and parameters at other times, and audio.
+pub trait TimeReadsHost {
+    fn layer_at(&mut self, param: &str, comp_time: f64) -> Option<Pixels>;
+    fn source(&mut self, layer_time: f64) -> Option<Pixels>;
+    fn params_at(&mut self, layer_time: f64) -> Option<ParamsAt>;
+    fn frame(&mut self, request: &FrameRequest) -> Result<Pixels, String>;
+    fn audio(&mut self, request: &AudioRequest) -> Result<Samples, String>;
+}
+
+/// The scene profile: cameras, lights and layer placements.
+pub trait SceneHost {
+    fn scene(&mut self) -> Option<Scene>;
+    fn scene_at(&mut self, comp_time: f64) -> Option<Scene>;
+    fn placement(&mut self, param: &str, comp_time: Option<f64>) -> Option<LayerPlacement>;
+}
+
+/// The host a core call (panel, command, task, tool, migration, hook) is served with.
+pub trait CoreCallHost: CoreHost {
+    fn doc(&mut self) -> Option<&mut dyn DocHost>;
+    /// Frames and audio a panel, command or task reads; renders read other times through [`RasterCallHost::time`].
+    fn time(&mut self) -> Option<&mut dyn TimeReadsHost>;
+}
+
+/// The host a raster call (layout, render, pass, overlay, drag, button) is served with.
+pub trait RasterCallHost: CoreHost + RasterHost {
+    fn time(&mut self) -> Option<&mut dyn TimeReadsHost>;
+    fn scene(&mut self) -> Option<&mut dyn SceneHost>;
+}
+
+/// A host for a run with no window and no app: dialogs, panels and the clipboard are refused, commands too.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Headless;
+
+const NO_WINDOW: &str = "this run has no window";
+
+impl CoreHost for Headless {
     fn access(&self, _command: &str, _params: &Value) -> Access {
         Access::Refused("commands are not available here".into())
     }
 
-    fn command(&mut self, _id: &str, _params: Value) -> Result<Value, String> {
-        Err("commands are not available here".into())
+    fn command(&mut self, _id: &str, _params: Value) -> Answer<Value> {
+        Answer::Refused("commands are not available here".into())
     }
 
     fn notify(&mut self, _message: &str) {}
 
-    fn layer(&mut self, _param: &str, _comp_time: Option<f64>) -> Option<Pixels> {
-        None
+    fn pick_file(&mut self, _request: &PickFile) -> Answer<Option<PathBuf>> {
+        Answer::Refused(NO_WINDOW.into())
     }
 
-    fn source(&mut self, _layer_time: f64) -> Option<Pixels> {
-        None
-    }
-
-    fn masks(&mut self) -> Vec<MaskPath> {
-        Vec::new()
-    }
-
-    fn mask_coverage(&mut self, _mask: Option<u32>, _rows: Option<[u32; 2]>, _size: Option<[u32; 2]>) -> Result<Option<crate::Coverage>, String> {
-        Ok(None)
-    }
-
-    fn aux(&mut self, _channels: &[Channel], _rows: Option<[u32; 2]>, _size: Option<[u32; 2]>) -> Result<Option<AuxPlanes>, String> {
-        Ok(None)
-    }
-
-    fn scene(&mut self) -> Option<Scene> {
-        None
-    }
-
-    fn scene_at(&mut self, _comp_time: f64) -> Option<Scene> {
-        None
-    }
-
-    fn placement(&mut self, _param: &str, _comp_time: Option<f64>) -> Option<LayerPlacement> {
-        None
-    }
-
-    fn frame(&mut self, _request: &FrameRequest) -> Result<Pixels, String> {
-        Err("frames are not available here".into())
-    }
-
-    fn audio(&mut self, _request: &AudioRequest) -> Result<Samples, String> {
-        Err("audio is not available here".into())
-    }
-
-    fn pick_file(&mut self, _request: &PickFile) -> Result<Option<PathBuf>, String> {
-        Err("a file dialog is not available here".into())
-    }
-
-    fn form(&mut self, _form: &Form) -> Result<Option<std::collections::BTreeMap<String, craft_plugin::Value>>, String> {
-        Err("a form cannot open here".into())
+    fn form(&mut self, _form: &Form) -> Answer<Option<BTreeMap<String, craft_plugin::Value>>> {
+        Answer::Refused(NO_WINDOW.into())
     }
 
     fn command_state(&mut self, _command: &str, _enabled: bool, _checked: Option<bool>) -> Result<(), String> {
-        Err("this app does not show plugin command state".into())
+        Err(NO_WINDOW.into())
     }
 
     fn panel(&mut self, _panel: &str, _instance: Option<&str>, _open: bool) -> Result<(), String> {
-        Err("this app cannot open or close plugin panels".into())
-    }
-
-    fn params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
-        None
+        Err(NO_WINDOW.into())
     }
 
     fn project_closed(&self) -> Option<Arc<AtomicBool>> {
@@ -139,37 +189,96 @@ pub trait Host {
         None
     }
 
-    fn finish(&mut self, _written: &mut [Pixel]) {}
-
-    /// Whether `finish` may change pixels outside the rows a band reported drawing; a host whose `finish` does nothing returns false.
-    fn finish_writes(&self) -> bool {
-        true
-    }
-
     fn clipboard(&mut self) -> Result<String, String> {
-        Err("the clipboard is not available here".into())
+        Err(NO_WINDOW.into())
     }
 
     fn set_clipboard(&mut self, _text: &str) -> Result<(), String> {
-        Err("the clipboard is not available here".into())
+        Err(NO_WINDOW.into())
     }
 
     fn data(&mut self, _plugin: &str, _place: Place, _key: &str) -> Result<Option<Vec<u8>>, String> {
-        Err("this app keeps no plugin data here".into())
+        Err("this run keeps no plugin data".into())
     }
 
     fn set_data(&mut self, _plugin: &str, _place: Place, _key: &str, _value: Option<Vec<u8>>) -> Result<(), String> {
-        Err("this app keeps no plugin data here".into())
+        Err("this run keeps no plugin data".into())
+    }
+}
+
+impl CoreCallHost for Headless {
+    fn doc(&mut self) -> Option<&mut dyn DocHost> {
+        None
     }
 
-    /// Answers each read in order. The kit has checked the plugin may read the document.
-    fn doc_read(&mut self, _reads: &[DocRead]) -> Result<Vec<DocInfo>, String> {
-        Err("this app has no document API".into())
+    fn time(&mut self) -> Option<&mut dyn TimeReadsHost> {
+        None
+    }
+}
+
+/// The host one call is served with: a core call gets a [`CoreCallHost`], a raster call a [`RasterCallHost`].
+pub enum CallHost<'a> {
+    Core(&'a mut dyn CoreCallHost),
+    Raster(&'a mut dyn RasterCallHost),
+}
+
+pub(crate) const APP_ERROR: &str = "app error";
+
+impl CallHost<'_> {
+    pub(crate) fn reborrow(&mut self) -> CallHost<'_> {
+        match self {
+            CallHost::Core(host) => CallHost::Core(&mut **host),
+            CallHost::Raster(host) => CallHost::Raster(&mut **host),
+        }
     }
 
-    /// Applies every step as one undo step named `edit.label`, or none of them, and says what each step made.
-    /// The kit has checked permissions, each nested command's access, and that every `{"made": n}` names an earlier step of the right kind.
-    fn doc_edit(&mut self, _edit: &DocEdit) -> Result<Vec<DocMade>, String> {
-        Err("this app has no document API".into())
+    pub(crate) fn core(&mut self) -> &mut dyn CoreHost {
+        match self {
+            CallHost::Core(host) => &mut **host,
+            CallHost::Raster(host) => &mut **host,
+        }
+    }
+
+    pub(crate) fn core_ref(&self) -> &dyn CoreHost {
+        match self {
+            CallHost::Core(host) => &**host,
+            CallHost::Raster(host) => &**host,
+        }
+    }
+
+    pub(crate) fn effect(&self) -> Option<&EffectSpec> {
+        match self {
+            CallHost::Core(_) => None,
+            CallHost::Raster(host) => Some(host.effect()),
+        }
+    }
+
+    pub(crate) fn raster(&mut self) -> Result<&mut dyn RasterHost, String> {
+        match self {
+            CallHost::Core(_) => Err("only a rendering effect reads its layer, masks and aux".into()),
+            CallHost::Raster(host) => Ok(&mut **host),
+        }
+    }
+
+    pub(crate) fn doc(&mut self) -> Result<&mut dyn DocHost, String> {
+        match self {
+            CallHost::Core(host) => host.doc().ok_or_else(|| "this app has no document API".into()),
+            CallHost::Raster(_) => Err("an effect cannot read or edit the document while it renders; do it from a command, panel or task".into()),
+        }
+    }
+
+    pub(crate) fn time(&mut self) -> Result<&mut dyn TimeReadsHost, String> {
+        let time = match self {
+            CallHost::Core(host) => host.time(),
+            CallHost::Raster(host) => host.time(),
+        };
+        time.ok_or_else(|| APP_ERROR.into())
+    }
+
+    pub(crate) fn scene(&mut self) -> Result<&mut dyn SceneHost, String> {
+        match self {
+            CallHost::Core(_) => Err("only a rendering effect reads the scene".into()),
+            CallHost::Raster(host) => host.scene().ok_or_else(|| APP_ERROR.into()),
+        }
     }
 }

@@ -2,9 +2,9 @@ use craft_plugin::{CoreHostCall, DocHostCall, RasterHostCall, SceneHostCall, Tim
 use craft_plugin::{EffectSpec, HostCall, Permission, Place, Read, Root};
 
 use super::serve::Identity;
-use crate::host::{Access, Host, Origin};
+use crate::host::{Access, CallHost, Origin};
 
-fn access(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -> Access {
+fn access(call: &HostCall, host: &CallHost, plugin: &Identity, origin: Origin) -> Access {
     match call {
         HostCall::Core(CoreHostCall::Start { .. })
         | HostCall::Core(CoreHostCall::Task { .. })
@@ -79,8 +79,8 @@ fn access(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -
         HostCall::Core(CoreHostCall::ClipboardRead) | HostCall::Core(CoreHostCall::ClipboardWrite { .. }) => {
             Access::Needs(vec![Permission::Clipboard])
         }
-        HostCall::Core(CoreHostCall::Command { id, params }) => host.access(id, params),
-        HostCall::Doc(DocHostCall::Read { .. }) | HostCall::Doc(DocHostCall::Edit { .. }) => super::doc::access(call, host, origin),
+        HostCall::Core(CoreHostCall::Command { id, params }) => host.core_ref().access(id, params),
+        HostCall::Doc(DocHostCall::Read { .. }) | HostCall::Doc(DocHostCall::Edit { .. }) => super::doc::access(call, host.core_ref(), origin),
         HostCall::Core(CoreHostCall::ReadFile { root: Root::User, .. }) | HostCall::Core(CoreHostCall::ListFiles { root: Root::User, .. }) => {
             Access::Needs(vec![Permission::FilesRead])
         }
@@ -120,7 +120,7 @@ fn undeclared(call: &HostCall, spec: &EffectSpec) -> Option<String> {
     (!declare.is_empty()).then_some(declare)
 }
 
-pub(crate) fn check(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -> Result<(), String> {
+pub(crate) fn check(call: &HostCall, host: &CallHost, plugin: &Identity, origin: Origin) -> Result<(), String> {
     if let Some(spec) = host.effect()
         && let Some(missing) = undeclared(call, spec)
     {
