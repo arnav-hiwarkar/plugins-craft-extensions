@@ -45,6 +45,8 @@ pub struct FakeDoc {
     pub selection: Selected,
     /// The schema the kit checks this document's reads and edits against; a test adds the effect params it uses.
     pub schema: Schema,
+    /// What the app can run, answered to [`core::DocRead::Catalogue`].
+    pub catalogue: Vec<core::CatalogueItem>,
     project: u64,
     layers: Vec<FakeLayer>,
     items: Vec<Item>,
@@ -131,6 +133,7 @@ impl FakeDoc {
             comp,
             selection: Selected { comp: Some(CompId(2)), ..Selected::default() },
             schema,
+            catalogue: Vec::new(),
             project: 1,
             layers: Vec::new(),
             items: Vec::new(),
@@ -492,6 +495,9 @@ impl FakeDoc {
             }
             core::DocRead::Selection => core::DocInfo::Nodes(self.infos(self.selection.layers.iter().map(|layer| layer.0))),
             core::DocRead::Data { .. } => core::DocInfo::Data(None),
+            core::DocRead::Catalogue { kinds } => {
+                core::DocInfo::Catalogue(self.catalogue.iter().filter(|item| kinds.contains(&item.kind)).cloned().collect())
+            }
         })
     }
 

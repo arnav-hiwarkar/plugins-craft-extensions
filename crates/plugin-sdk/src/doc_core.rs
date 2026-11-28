@@ -300,6 +300,30 @@ pub enum DocRead {
         node: Option<NodeRef>,
         key: String,
     },
+    /// What the app can run, of these kinds: effects, commands, presets and transitions. It needs no permission.
+    Catalogue {
+        kinds: BTreeSet<CatalogueKind>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogueKind {
+    Effect,
+    Command,
+    Preset,
+    Transition,
+}
+
+/// One thing the app can run; `owner` is the plugin that brings it, `None` for the app's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CatalogueItem {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub kind: CatalogueKind,
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -318,6 +342,7 @@ pub enum DocInfo {
     Values(Vec<Option<DocValue>>),
     Keys(Vec<Key>),
     Data(Option<Vec<u8>>),
+    Catalogue(Vec<CatalogueItem>),
 }
 
 impl DocRead {
@@ -328,6 +353,7 @@ impl DocRead {
             (DocRead::Children { .. } | DocRead::Find { .. } | DocRead::Selection, DocInfo::Nodes(_)) => true,
             (DocRead::Get { props, .. }, DocInfo::Values(values)) => props.len().max(1) == values.len(),
             (DocRead::Keys { .. }, DocInfo::Keys(_)) | (DocRead::Data { .. }, DocInfo::Data(_)) => true,
+            (DocRead::Catalogue { kinds }, DocInfo::Catalogue(items)) => items.iter().all(|item| kinds.contains(&item.kind)),
             _ => false,
         }
     }

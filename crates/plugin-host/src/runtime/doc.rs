@@ -8,7 +8,11 @@ pub(super) fn access(call: &HostCall, host: &dyn CoreHost, origin: Origin) -> Ac
     if origin == Origin::Render {
         return Access::Refused("an effect cannot read or edit the document while it renders; do it from a command, panel or task".into());
     }
-    let HostCall::Doc(DocHostCall::Edit { edit }) = call else { return Access::Needs(vec![Permission::DocumentRead]) };
+    let edit = match call {
+        HostCall::Doc(DocHostCall::Read { reads }) if reads.iter().all(|read| matches!(read, DocRead::Catalogue { .. })) => return Access::Free,
+        HostCall::Doc(DocHostCall::Edit { edit }) => edit,
+        _ => return Access::Needs(vec![Permission::DocumentRead]),
+    };
     let mut needed = vec![Permission::DocumentWrite];
     for (at, op) in edit.ops.iter().enumerate() {
         let DocOp::Command { id, params } = op else { continue };
@@ -29,7 +33,13 @@ pub(super) fn read(host: &mut dyn DocHost, plugin: &str, reads: &[DocRead]) -> R
         .iter()
         .map(|read| crate::doc_check::check_read(host.schema(), plugin, read, |node| host.kind_of(node)))
         .collect::<Result<Vec<DocRead>, String>>()?;
-    let answers = host.read(&checked)?;
+    let mut answers = host.read(&checked)?;
+    for answer in &mut answers {
+        if let DocInfo::Catalogue(items) = answer {
+            let mut seen = std::collections::BTreeSet::new();
+            items.retain(|item| seen.insert((item.kind, item.id.clone())));
+        }
+    }
     let fits = answers.len() == checked.len() && checked.iter().zip(&answers).all(|(read, answer)| read.answered_by(answer));
     fits.then_some(answers).ok_or_else(|| "the app answered the document reads out of order".into())
 }

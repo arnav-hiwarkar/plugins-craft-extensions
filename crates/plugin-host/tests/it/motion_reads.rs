@@ -1,5 +1,6 @@
 use craft_plugin::Invoke;
 use craft_plugin::doc::{self, DocEdit, DocInfo, DocOp, DocRead, DocValue, Key, LayerKind, Marker, PropPath, PropRef, Ref};
+use craft_plugin::doc_core::{CatalogueItem, CatalogueKind};
 use craft_plugin::doc_core::{PropSpec, PropType, Unit, motion};
 use craft_plugin_host::testing::{FakeDoc, TestPlugin};
 use serde_json::{Value, json};
@@ -107,4 +108,49 @@ fn a_layers_markers_read_back() {
 #[test]
 fn own_effect_is_none_outside_an_effect_call() {
     assert_eq!(read(DocRead::Effect { instance: 1 }), DocInfo::Effect(None));
+}
+
+fn catalogue() -> craft_plugin::Plugin {
+    craft_plugin::Plugin::new().command_on("list", "List", |invoke: &Invoke| {
+        let kinds: std::collections::BTreeSet<CatalogueKind> = serde_json::from_value(invoke.args.clone())?;
+        Ok(serde_json::to_value(craft_plugin::doc_core::read(vec![craft_plugin::doc_core::DocRead::Catalogue { kinds }])?)?)
+    })
+}
+
+#[test]
+fn catalogue_lists_built_in_and_plugin_effects_once() {
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.catalogue", "name": "Catalogue", "version": "1.0.0", "api": 3, "entry": {"wasm": "c.wasm"}}"#)
+            .unwrap();
+    let plugin = TestPlugin::with_manifest(manifest, catalogue()).unwrap();
+    let item = |id: &str, kind, owner: Option<&str>| CatalogueItem {
+        id: id.into(),
+        name: id.into(),
+        category: "Blur".into(),
+        kind,
+        owner: owner.map(str::to_string),
+    };
+    let mut fake = FakeDoc::new();
+    fake.catalogue = vec![
+        item("app.blur", CatalogueKind::Effect, None),
+        item("acme.glow", CatalogueKind::Effect, Some("acme.glow")),
+        item("acme.glow", CatalogueKind::Effect, Some("acme.glow")),
+        item("layer.precompose", CatalogueKind::Command, None),
+        item("warm", CatalogueKind::Preset, Some("acme.looks")),
+    ];
+    plugin.set_doc(fake);
+    let list = |kinds: Value| -> Vec<CatalogueItem> {
+        let answered = plugin.run("list", Invoke { args: kinds, ..Invoke::default() }).unwrap();
+        let [craft_plugin::doc_core::DocInfo::Catalogue(items)]: [craft_plugin::doc_core::DocInfo; 1] = serde_json::from_value(answered).unwrap()
+        else {
+            panic!("a catalogue")
+        };
+        items
+    };
+    let effects = list(json!(["effect"]));
+    assert_eq!(
+        effects.iter().map(|item| (item.id.as_str(), item.owner.as_deref())).collect::<Vec<_>>(),
+        [("app.blur", None), ("acme.glow", Some("acme.glow"))]
+    );
+    assert_eq!(list(json!(["command", "preset"])).len(), 2, "a plugin with no permission reads what the app can run");
 }

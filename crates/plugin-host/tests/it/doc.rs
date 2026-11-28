@@ -82,6 +82,7 @@ impl Document {
             core::DocRead::Get { props, .. } => core::DocInfo::Values(vec![None; props.len().max(1)]),
             core::DocRead::Keys { .. } => core::DocInfo::Keys(Vec::new()),
             core::DocRead::Data { .. } => core::DocInfo::Data(None),
+            core::DocRead::Catalogue { .. } => core::DocInfo::Catalogue(Vec::new()),
             core::DocRead::Children { .. } | core::DocRead::Find { .. } | core::DocRead::Selection => core::DocInfo::Nodes(Vec::new()),
             core::DocRead::Root | core::DocRead::Own | core::DocRead::Parent { .. } => core::DocInfo::Node(None),
         }
