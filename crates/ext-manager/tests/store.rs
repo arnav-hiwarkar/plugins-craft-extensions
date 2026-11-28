@@ -251,7 +251,7 @@ fn every_change_rereads_the_cached_revocations_and_a_damaged_cache_refuses_it() 
 }
 
 fn running_version(world: &World, app: &App) -> Option<String> {
-    let registry = craft_ext_store::Registry::for_app_at(world.suite.path(), app);
+    let registry = craft_ext_store::Registry::for_app(world.suite.path(), app);
     let bundle = registry.bundle(ID)?;
     registry.approved(&bundle).ok().map(|approved| approved.bundle.manifest.version)
 }
@@ -284,7 +284,7 @@ fn a_wider_update_waits_for_each_apps_approval_and_only_the_app_that_consents_mo
     model.apply_sync(&mut later, Action::Allow);
     assert_eq!(running_version(&world, &ec("1.0.0")).as_deref(), Some("3.0.0"));
     assert_eq!(running_version(&world, &pc("1.0.0")).as_deref(), Some("1.0.0"), "an app without consent stays on its version");
-    let photocraft = craft_ext_store::Registry::for_app(world.suite.path(), "photocraft");
+    let photocraft = craft_ext_store::Registry::for_app(world.suite.path(), &pc("1.0.0"));
     assert_eq!(photocraft.pending(ID).and_then(|b| b.folder_digest()), waiting.digest);
     assert_eq!(photocraft.versions(ID).iter().map(|b| b.manifest.version.as_str()).collect::<Vec<_>>(), ["1.0.0", "3.0.0"]);
 
@@ -295,8 +295,8 @@ fn a_wider_update_waits_for_each_apps_approval_and_only_the_app_that_consents_mo
 
     later.uninstall(ID).unwrap();
     assert!(later.installed().is_empty());
-    for app in ["effectcraft", "photocraft"] {
-        assert_eq!(craft_ext_store::Registry::for_app(world.suite.path(), app).consent(ID), None, "{app}");
+    for app in [ec("1.0.0"), pc("1.0.0")] {
+        assert_eq!(craft_ext_store::Registry::for_app(world.suite.path(), &app).consent(ID), None, "{}", app.id);
     }
 }
 
@@ -325,7 +325,7 @@ fn compat_an_update_for_a_newer_app_keeps_the_installed_release_and_names_the_ve
     assert_eq!(later.installed()[0].card.version, "1.0.0");
 
     let file = world.dist.path().join("assets/glow-2.0.0.craftplugin");
-    let refused = craft_ext_store::Registry::for_app_at(world.suite.path(), &ec("0.9.0")).install(&file).unwrap_err().to_string();
+    let refused = craft_ext_store::Registry::for_app(world.suite.path(), &ec("0.9.0")).install(&file).unwrap_err().to_string();
     assert!(refused.ends_with(NEEDS_NEWER_EC), "{refused}");
 
     world.open_as(vec![ec("0.10.0")]).update(ID).unwrap();
@@ -351,7 +351,7 @@ fn compat_in_the_launcher_an_update_moves_and_turns_on_only_the_apps_that_can_ru
     later.update(ID).unwrap();
     assert_eq!(running_version(&world, &pc("1.2.0")).as_deref(), Some("2.0.0"));
     assert_eq!(running_version(&world, &ec("0.9.0")).as_deref(), Some("1.0.0"), "an app that cannot run the update keeps its release");
-    let effectcraft = craft_ext_store::Registry::for_app_at(world.suite.path(), &ec("0.9.0"));
+    let effectcraft = craft_ext_store::Registry::for_app(world.suite.path(), &ec("0.9.0"));
     assert!(effectcraft.pending(ID).is_none(), "it is not an update waiting for approval");
 
     later.disable(ID, "effectcraft").unwrap();

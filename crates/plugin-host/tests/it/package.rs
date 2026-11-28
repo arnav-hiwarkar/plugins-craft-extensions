@@ -41,7 +41,7 @@ fn crafted(entries: impl FnOnce(&mut zip::ZipWriter<std::fs::File>)) -> (tempfil
 fn refused(entries: impl FnOnce(&mut zip::ZipWriter<std::fs::File>)) -> PackageError {
     let (_dir, file) = crafted(entries);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let Err(BundleError::Package(error)) = registry.install(&file) else { panic!("the archive was accepted") };
     let leftovers: Vec<_> = std::fs::read_dir(root.path())
         .unwrap()
@@ -60,7 +60,7 @@ fn a_packed_plugin_installs_loads_and_renders_a_frame() {
     pack(source.path(), &file);
 
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(&file).unwrap();
     assert_eq!(installed.dir, root.path().join("test.probe").join(installed.digest().unwrap()));
     registry.approve(&installed).unwrap();
@@ -126,7 +126,7 @@ fn a_package_that_unpacks_to_more_than_512_mib_is_refused_while_unpacking() {
 fn a_failed_install_from_a_package_leaves_the_old_version_working() {
     let (source, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let old = registry.install(source.path()).unwrap();
 
     let broken = tempfile::tempdir().unwrap();
@@ -154,7 +154,9 @@ fn a_package_without_a_manifest_is_refused() {
     writer.start_file("probe.wasm", options()).unwrap();
     writer.finish().unwrap();
     let root = tempfile::tempdir().unwrap();
-    assert!(matches!(Registry::open(root.path()).install(&file), Err(BundleError::Io(path, _)) if path.ends_with("plugin.json")));
+    assert!(
+        matches!(Registry::open(root.path(), &super::app("effectcraft")).install(&file), Err(BundleError::Io(path, _)) if path.ends_with("plugin.json"))
+    );
     assert!(!root.path().join(".unpacking").exists());
 }
 
@@ -175,7 +177,7 @@ fn hybrid_source() -> tempfile::TempDir {
 fn a_plugin_with_both_builds_runs_sandboxed_until_the_user_picks_unsandboxed_for_that_version() {
     let source = hybrid_source();
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     let manifest = installed.manifest.clone();
     assert_eq!(registry.grants(&installed), Err(Refusal::NotApproved), "installed plugins start disabled");
@@ -190,7 +192,7 @@ fn a_plugin_with_both_builds_runs_sandboxed_until_the_user_picks_unsandboxed_for
     assert_eq!(registry.grants(&installed), Ok(BTreeSet::new()));
     let native_file = super::native_filename();
     assert_eq!(registry.running(&installed).entry_path().unwrap(), installed.dir.join(native_file));
-    assert_eq!(Registry::open(root.path()).mode(&manifest), RunMode::Unsandboxed, "the choice survives a restart");
+    assert_eq!(Registry::open(root.path(), &super::app("effectcraft")).mode(&manifest), RunMode::Unsandboxed, "the choice survives a restart");
 
     let mut next = manifest.clone();
     next.version = "1.0.1".into();
@@ -204,7 +206,7 @@ fn a_plugin_with_both_builds_runs_sandboxed_until_the_user_picks_unsandboxed_for
 fn both_builds_of_a_plugin_give_the_same_picture() {
     let source = hybrid_source();
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
     let mut cx = RenderCx { size: [2, 1], scale: 1.0, ..Default::default() };
@@ -223,7 +225,7 @@ fn both_builds_of_a_plugin_give_the_same_picture() {
 fn unsandboxed_cannot_be_chosen_without_a_native_build_for_this_machine() {
     let (source, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
     assert!(matches!(registry.set_unsandboxed(&installed.manifest, true), Err(BundleError::NoNativeBuild(id)) if id == "test.probe"));
@@ -251,7 +253,7 @@ fn a_bundle_with_no_entry_installs_and_runs_nothing() {
     let source = tempfile::tempdir().unwrap();
     let dir = data_only(source.path(), &["warm.cube"], &["warm.cube"]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(&dir).unwrap();
     assert!(installed.manifest.is_data_only());
     assert_eq!(installed.manifest.contributes.luts, ["warm.cube"]);
@@ -267,9 +269,11 @@ fn a_data_only_bundle_whose_lut_file_is_missing_is_refused_by_name() {
     let source = tempfile::tempdir().unwrap();
     let dir = data_only(source.path(), &["warm.cube", "cool.cube"], &["warm.cube"]);
     let root = tempfile::tempdir().unwrap();
-    let Err(BundleError::MissingLut(path)) = Registry::open(root.path()).install(&dir) else { panic!("installed with a missing LUT") };
+    let Err(BundleError::MissingLut(path)) = Registry::open(root.path(), &super::app("effectcraft")).install(&dir) else {
+        panic!("installed with a missing LUT")
+    };
     assert!(path.ends_with("cool.cube"));
-    assert!(Registry::open(root.path()).bundles().is_empty());
+    assert!(Registry::open(root.path(), &super::app("effectcraft")).bundles().is_empty());
 }
 
 #[test]
@@ -277,7 +281,7 @@ fn a_check_that_rejects_a_bundle_leaves_the_installed_version_alone() {
     let source = tempfile::tempdir().unwrap();
     let dir = data_only(source.path(), &["warm.cube"], &["warm.cube"]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(&dir).unwrap();
     std::fs::write(dir.join("warm.cube"), "changed\n").unwrap();
     let refused = registry.install_checked(&dir, |_| Err("warm.cube is not a .cube file".into()));

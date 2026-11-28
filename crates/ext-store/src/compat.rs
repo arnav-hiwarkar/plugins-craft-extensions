@@ -34,13 +34,13 @@ impl App {
         App { id: id.to_string(), name: name.to_string(), version: version.to_string(), api: API }
     }
 
-    /// `id` when the caller does not know the app's version: it runs only releases that name no app versions.
-    pub fn unversioned(id: &str) -> App {
+    /// `id` when the store was never told its version: it runs only releases that name no app versions.
+    pub(crate) fn unversioned(id: &str) -> App {
         App { id: id.to_string(), name: id.to_string(), version: String::new(), api: API }
     }
 
     /// Whether the version is known, so the store may remember it for other apps' changes.
-    pub fn is_versioned(&self) -> bool {
+    pub(crate) fn is_versioned(&self) -> bool {
         !self.version.is_empty()
     }
 
