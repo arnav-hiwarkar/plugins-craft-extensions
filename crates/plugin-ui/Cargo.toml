@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 conformance = ["dep:egui_kittest"]
+testing = ["conformance", "egui/default_fonts"]
 
 [dependencies]
 craft-plugin = { workspace = true }
@@ -22,4 +23,4 @@ egui_kittest = "0.37"
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 craft-plugin-host = { workspace = true }
 serde_json = { workspace = true }
-craft-plugin-ui = { path = ".", features = ["conformance"] }
+craft-plugin-ui = { path = ".", features = ["testing"] }

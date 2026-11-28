@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::NamedTempFile;
 
+mod release;
+pub use release::{Offer, checked_manifest, none_runs, offer, unrunnable};
+
 pub const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/arnav-hiwarkar/craft-plugins/main/dist/index.json";
 /// The catalogue address apps use. In debug builds `CRAFT_PLUGIN_INDEX` replaces [`DEFAULT_INDEX`]; release builds ignore it.
 pub fn index_url() -> String {
@@ -48,14 +51,25 @@ pub fn suite_catalogue(suite_root: &Path) -> Catalogue<Curl> {
     Catalogue::new(Curl::default(), index_url(), keys(), suite_root.join(CATALOGUE_DIR))
 }
 
-/// The revocations of the cached signed index of the suite at `suite_root`, verified again with the clock ignored; empty when there is no cache.
-pub fn cached_revocations(suite_root: &Path) -> Vec<Revocation> {
-    suite_catalogue(suite_root).cached().map(|index| index.revocations).unwrap_or_default()
+/// The revocations of the cached signed index of the suite at `suite_root`, verified again with the clock ignored;
+/// empty only when nothing was ever cached. A damaged cache is an error, never an empty list.
+pub fn cached_revocations(suite_root: &Path) -> Result<Vec<Revocation>, MarketError> {
+    match suite_catalogue(suite_root).cached() {
+        Ok(index) => Ok(index.revocations),
+        Err(MarketError::NoCache) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The cached catalogue: the signature line, a newline, then the exact signed index bytes, in one file
-/// replaced atomically, so a reader never pairs one index with another's signature.
+/// replaced atomically, so a reader never pairs one index with another's signature. It lives in a folder named
+/// for the index address and keys, so a catalogue with another source or trust root never shares it.
 pub const SNAPSHOT: &str = "index.signed";
+/// The highest serial ever accepted in a cache folder, kept beside [`SNAPSHOT`] so a damaged snapshot never
+/// lowers the floor.
+const ACCEPTED: &str = "accepted";
+/// Held while a refresh reads the floor and commits, so accepted serials only move forward.
+const LOCK: &str = "index.lock";
 const MAX_SIGNATURE_BYTES: u64 = 1024;
 
 /// Copies what an `https://` `url` names into `dest`, refusing more than `max_bytes`.
@@ -207,12 +221,46 @@ pub struct Catalogue<F: Fetch> {
     fetcher: F,
     index_url: String,
     keys: Vec<PublicKey>,
+    cache_root: PathBuf,
     cache_dir: PathBuf,
 }
 
+/// The cache folder name for an index address and trust root.
+fn namespace(index_url: &str, keys: &[PublicKey]) -> String {
+    let mut keys: Vec<String> = keys.iter().map(PublicKey::to_hex).collect();
+    keys.sort();
+    let text = std::iter::once(index_url.to_string()).chain(keys).collect::<Vec<_>>().join("\n");
+    sha256_hex(text.as_bytes())[..16].to_string()
+}
+
+/// A cached snapshot verified with `keys`, the clock ignored.
+fn read_snapshot(path: &Path, keys: &[PublicKey]) -> Result<Index, MarketError> {
+    let snapshot = read_capped(path, MAX_INDEX_BYTES as u64 + MAX_SIGNATURE_BYTES).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => MarketError::NoCache,
+        _ => MarketError::Io(e),
+    })?;
+    let split = snapshot
+        .iter()
+        .position(|&c| c == b'\n')
+        .ok_or_else(|| MarketError::Io(io::Error::new(io::ErrorKind::InvalidData, "the cached index has no signature line")))?;
+    let (sig, rest) = snapshot.split_at(split);
+    let bytes = rest.get(1..).unwrap_or_default();
+    verify(bytes, sig, keys).map_err(|e| MarketError::Index(SignedIndexError::Signature(e)))?;
+    Index::parse_cached(bytes).map_err(|e| MarketError::Index(SignedIndexError::Index(e)))
+}
+
 impl<F: Fetch> Catalogue<F> {
+    /// Caches under a folder of `cache_dir` named for `index_url` and `keys`.
     pub fn new(fetcher: F, index_url: impl Into<String>, keys: Vec<PublicKey>, cache_dir: impl Into<PathBuf>) -> Self {
-        Self { fetcher, index_url: index_url.into(), keys, cache_dir: cache_dir.into() }
+        let index_url = index_url.into();
+        let cache_root = cache_dir.into();
+        let cache_dir = cache_root.join(namespace(&index_url, &keys));
+        Self { fetcher, index_url, keys, cache_root, cache_dir }
+    }
+
+    /// The file the last accepted index is cached in.
+    pub fn cache_file(&self) -> PathBuf {
+        self.cache_dir.join(SNAPSHOT)
     }
 
     /// The folder the index sits in, without the trailing separator.
@@ -237,37 +285,53 @@ impl<F: Fetch> Catalogue<F> {
         Ok(read_capped(tmp.path(), max)?)
     }
 
-    /// Fetches, verifies and caches the index. Refuses an expired index and one with a lower serial
-    /// than the cached one; the cache is left untouched on any failure.
+    /// Fetches, verifies and caches the index. Refuses an expired index and one with a lower serial than the
+    /// highest one accepted; the cache is left untouched on any failure. Reading the floor and committing happen
+    /// under one lock, so two refreshes never leave the lower serial cached.
     pub fn refresh(&self, now: u64) -> Result<Index, MarketError> {
         let bytes = self.get_bytes(&self.index_url, MAX_INDEX_BYTES as u64)?;
         let sig = self.get_bytes(&format!("{}.sig", self.index_url), MAX_SIGNATURE_BYTES)?;
-        let accepted = self.cached().map(|i| i.serial).unwrap_or(0);
-        let index = open_index(&bytes, &sig, &self.keys, now, accepted).map_err(MarketError::Index)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.cache_dir.join(LOCK))?;
+        lock.lock()?;
+        let index = open_index(&bytes, &sig, &self.keys, now, self.floor()?).map_err(MarketError::Index)?;
+        let mut accepted = NamedTempFile::new_in(&self.cache_dir)?;
+        accepted.write_all(index.serial.to_string().as_bytes())?;
+        accepted.as_file().sync_all()?;
         let mut snapshot = NamedTempFile::new_in(&self.cache_dir)?;
         snapshot.write_all(sig.trim_ascii())?;
         snapshot.write_all(b"\n")?;
         snapshot.write_all(&bytes)?;
         snapshot.as_file().sync_all()?;
-        snapshot.persist(self.cache_dir.join(SNAPSHOT)).map_err(|e| e.error)?;
+        accepted.persist(self.cache_dir.join(ACCEPTED)).map_err(|e| e.error)?;
+        snapshot.persist(self.cache_file()).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.cache_dir)?.sync_all()?;
         Ok(index)
     }
 
-    /// The last good index, verified again, with the clock ignored: the offline view.
-    /// [`MarketError::NoCache`] only when nothing was ever cached; a damaged cache is another error.
+    /// The lowest serial a refresh may accept: the highest of the cached index and the recorded floor. Refused
+    /// when a cache exists but neither can be read.
+    fn floor(&self) -> Result<u64, MarketError> {
+        let recorded = read_capped(&self.cache_dir.join(ACCEPTED), 32).ok().and_then(|b| String::from_utf8(b).ok()?.trim().parse::<u64>().ok());
+        match (self.cached(), recorded) {
+            (Ok(index), recorded) => Ok(index.serial.max(recorded.unwrap_or(0))),
+            (Err(_), Some(recorded)) => Ok(recorded),
+            (Err(MarketError::NoCache), None) => Ok(0),
+            (Err(e), None) => Err(e),
+        }
+    }
+
+    /// The last good index, verified again, with the clock ignored: the offline view. A suite cached before
+    /// caches were kept per address and keys is read from its old place until the first refresh.
+    /// [`MarketError::NoCache`] only when nothing was ever cached; a damaged or deleted cache is another error.
     pub fn cached(&self) -> Result<Index, MarketError> {
-        let snapshot = read_capped(&self.cache_dir.join(SNAPSHOT), MAX_INDEX_BYTES as u64 + MAX_SIGNATURE_BYTES).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => MarketError::NoCache,
-            _ => MarketError::Io(e),
-        })?;
-        let split = snapshot
-            .iter()
-            .position(|&c| c == b'\n')
-            .ok_or_else(|| MarketError::Io(io::Error::new(io::ErrorKind::InvalidData, "the cached index has no signature line")))?;
-        let (sig, rest) = snapshot.split_at(split);
-        let bytes = rest.get(1..).unwrap_or_default();
-        verify(bytes, sig, &self.keys).map_err(|e| MarketError::Index(SignedIndexError::Signature(e)))?;
-        Index::parse_cached(bytes).map_err(|e| MarketError::Index(SignedIndexError::Index(e)))
+        match read_snapshot(&self.cache_file(), &self.keys) {
+            Err(MarketError::NoCache) if self.cache_dir.join(ACCEPTED).exists() => {
+                Err(MarketError::Io(io::Error::new(io::ErrorKind::NotFound, "the cached index is missing")))
+            }
+            Err(MarketError::NoCache) => read_snapshot(&self.cache_root.join(SNAPSHOT), &self.keys),
+            found => found,
+        }
     }
 
     /// A fresh index when the catalogue can be reached, otherwise the cached one marked not fresh.

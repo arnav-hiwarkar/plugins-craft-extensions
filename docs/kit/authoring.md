@@ -43,3 +43,51 @@ craft-ext pack demo
 ```
 
 Pack uses the WebAssembly file and assets referenced by `plugin.json`. Keep fixture files in your source project.
+
+## Test a panel
+
+`TestPlugin::panel` opens a panel through the same scheduler the app runs (`Retained`), with a simulated clock. Each helper queues the input the app would send, then runs calls until the panel is idle. Events made while a call is held coalesce as they do in the app, timers fire by simulated time, and a panel sees the app state it subscribes to on the call after it subscribes.
+
+Find widgets by their text or by their `@key`. Lists, canvases, frames and drop targets are found by their order in the panel, from 0.
+
+```rust
+use craft_plugin::AppEvent;
+use craft_plugin_host::testing::TestPlugin;
+
+#[test]
+fn the_export_button_needs_a_name_and_says_it_started() {
+    let plugin = TestPlugin::of(plugin);
+    let mut panel = plugin.panel("export").unwrap();
+    assert!(panel.texts().contains(&"Give the file a name".to_string()));
+    panel.click("Export at 1x").unwrap();
+    assert_eq!(panel.calls(), 2, "a click on a nameless export does nothing but redraw");
+    panel.type_text("@export.name_hint", "shot-12").unwrap();
+    panel.click("Export at 1x").unwrap();
+    assert!(panel.find("Working…").is_some());
+}
+
+#[test]
+fn a_panel_that_follows_selection_sees_it_when_opened() {
+    let plugin = TestPlugin::of(plugin);
+    let selected = AppEvent::Selection { layers: vec![7], properties: vec![], keyframes: 0 };
+    let panel = plugin.panel("follow").unwrap().with_state(&[selected]).unwrap();
+    assert!(panel.texts().contains(&"1 layer".to_string()));
+}
+```
+
+| Helper | Sends |
+|---|---|
+| `click`, `send` | a click or any event to the widget with that label |
+| `type_text` | text to the text field with that hint |
+| `select`, `activate`, `list_event` | a list event to the nth list |
+| `pointer` | a pointer event to the nth canvas |
+| `pick`, `pick_panel_menu` | a menu item |
+| `drop_files` | files dropped on the nth drop target |
+| `press` | a chord the panel declared with `.keys(..)` |
+| `app_event`, `with_state` | the app state; only subscribed topics reach the panel |
+| `advance` | simulated time, firing due timers in order |
+| `held` | runs the closure while a call is in flight |
+
+`calls()` counts plugin calls, so a test can check that nothing calls the panel more than it should.
+
+To paint a panel's tree headless with the real painter, add `craft-plugin-ui` with the `testing` feature as a dev-dependency and call `craft_plugin_ui::testing::painted(panel.widgets(), [320.0, 480.0])`. The returned kittest harness exposes the AccessKit tree for queries and snapshots, and its state holds the events the painter sent.

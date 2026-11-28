@@ -277,6 +277,7 @@ impl Plugin {
             hooks: self.hooks.iter().map(|(kind, _)| *kind).collect(),
             listens: self.listens(),
             timers: self.timers.iter().map(|(timer, _)| timer.clone()).collect(),
+            api: Some(crate::API),
         }
     }
 

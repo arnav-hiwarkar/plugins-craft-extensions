@@ -16,6 +16,8 @@ mod store;
 pub mod ui;
 
 pub use backend::*;
+#[cfg(feature = "store")]
+pub use craft_ext_store::{App, Incompatible};
 pub use model::*;
 #[cfg(feature = "store")]
 pub use store::StoreBackend;

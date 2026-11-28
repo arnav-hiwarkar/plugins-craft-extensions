@@ -9,6 +9,8 @@ mod list;
 mod marks;
 mod panel;
 mod pen;
+#[cfg(feature = "testing")]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

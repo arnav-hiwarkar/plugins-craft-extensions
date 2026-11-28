@@ -284,3 +284,39 @@ fn find_narrows_discover_to_one_id_and_says_when_it_is_missing() {
     assert_eq!(names(&model.rows(Tab::Discover)), vec!["Blur", "Grain"]);
     assert_eq!(model.find(), None);
 }
+
+#[test]
+fn an_apps_own_manager_offers_turn_on_and_off_in_the_installed_details() {
+    let mut store = store_with_grain();
+    let mut model = app_model();
+    model.apply_sync(&mut store, Action::Refresh);
+    model.apply_sync(&mut store, Action::Install("acme.grain".to_string()));
+    model.apply_sync(&mut store, Action::Select(Some("acme.grain".to_string())));
+    let toggles = model.detail().unwrap().toggles;
+    assert_eq!(toggles, vec![Toggle { app: "effectcraft".to_string(), name: None, on: false, cannot_run: None }]);
+    model.apply_sync(&mut store, Action::Enable { plugin: "acme.grain".to_string(), app: Some(toggles[0].app.clone()) });
+    model.apply_sync(&mut store, Action::Allow);
+    assert_eq!(enabled_apps(&store, "acme.grain"), vec!["effectcraft"]);
+    assert!(model.detail().unwrap().toggles[0].on, "the control now turns it off");
+    model.apply_sync(&mut store, Action::Disable { plugin: "acme.grain".to_string(), app: Some("effectcraft".to_string()) });
+    assert_eq!(enabled_apps(&store, "acme.grain"), Vec::<String>::new());
+}
+
+#[test]
+fn a_permission_without_a_reason_shows_its_built_in_summary() {
+    assert_eq!(perm("clipboard", "Copies the colour").text(), "clipboard: Copies the colour");
+    assert_eq!(perm("clipboard", "  ").text(), "clipboard: Read and replace the text on the system clipboard");
+    assert_eq!(perm("document.read", "").text(), "document.read: Read the open project: compositions, layers, properties and selection");
+    assert_eq!(perm("someday.new", "").text(), "someday.new");
+}
+
+#[test]
+fn a_saved_catalogue_reports_its_age_and_a_fresh_one_none() {
+    let mut store = FakeBackend { saved_age: Some(7_200), ..store_with_grain() };
+    let mut model = app_model();
+    model.apply_sync(&mut store, Action::Refresh);
+    assert_eq!(model.catalogue_age(), Some(7_200));
+    store.saved_age = None;
+    model.apply_sync(&mut store, Action::Refresh);
+    assert_eq!(model.catalogue_age(), None);
+}

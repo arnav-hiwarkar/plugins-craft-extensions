@@ -367,7 +367,7 @@ fn fused(plan: &Plan, source: &[Pixel]) -> Vec<Pixel> {
             .map(|image| Image { size: SIZE, pixels: if *image == PlanImage::Source { source } else { &images[index(*image)] } })
             .collect();
         let mut out = vec![[0.0; 4]; source.len()];
-        run_fused(&group, &inputs, SIZE[0] as usize, &mut out);
+        run_fused(&group, &inputs, SIZE[0] as usize, &mut out, &|| false);
         images[index(group.out)] = out;
     }
     std::mem::take(&mut images[0])
@@ -868,11 +868,32 @@ fn a_flow_stops_between_its_steps_when_called_off() {
     let frame = moved(size, |x, y| (x, y));
     let checks = std::sync::atomic::AtomicUsize::new(0);
     let stop = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
-    let mut out = vec![[0.0; 4]; 64 * 48];
+    let mut out = vec![[f32::NAN; 4]; 64 * 48];
     let image = Image { size, pixels: &frame };
     let finished = run(&HostKernel::Flow { levels: 4, radius: 3, iterations: 2 }, image, Some(image), size, &mut out, &stop);
-    let steps = super::flow::flow_steps(size, 4, 2).0.len();
-    assert!(!finished && checks.into_inner() < steps, "the flow ran on after being called off");
+    assert!(!finished && out.iter().all(|p| p[0].is_nan()), "the flow ran on after being called off");
+}
+
+#[test]
+fn a_heavy_host_kernel_called_off_after_its_first_row_writes_no_more_rows() {
+    let size = [64, 256];
+    let frame = picture(size);
+    let image = Image { size, pixels: &frame };
+    let kernels = [
+        HostKernel::Bilateral { radius: 12, tolerance: 0.2 },
+        HostKernel::Blur { shape: BlurShape::Gaussian, radius: [24.0; 2] },
+        HostKernel::Convolve { taps: Taps::Full { width: 9, weights: vec![1.0 / 81.0; 81] } },
+        HostKernel::Dilate { radius: [6, 6] },
+        HostKernel::Resample { filter: Filter::Bicubic, scale: None },
+    ];
+    for kernel in kernels {
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
+        let mut out = vec![[f32::NAN; 4]; frame.len()];
+        let finished = run(&kernel, image, None, size, &mut out, &stop);
+        let written = out.chunks_exact(size[0] as usize).filter(|row| !row[0][0].is_nan()).count();
+        assert!(!finished && written < size[1] as usize / 2, "{kernel:?} wrote {written} rows after being called off");
+    }
 }
 
 const PADDED: [u32; 2] = [SIZE[0] + 4, SIZE[1] + 6];

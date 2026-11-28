@@ -202,6 +202,9 @@ fn serve(cx: &mut HostCx, request: &[u8], bulk: &[u8]) -> (Vec<u8>, Bulk) {
     if let Some(refused) = oversized(&call, bulk.len()) {
         return reply(Err(refused));
     }
+    if cx.origin == Origin::Render && cx.host.cancel().is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        return reply(Err("the render was called off".into()));
+    }
     if cx.on_task_thread
         && needs_the_app(&call)
         && let Some(task) = cx.task.clone()

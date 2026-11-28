@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use craft_plugin::{HostKernel, Pixel, Plan, PlanImage, PlanPass};
 
-use super::{CLEAR, Image, each_row, pointwise};
+use super::{CLEAR, Image, Stop, each_row, pointwise};
 
 const MAX_FUSED_PASSES: usize = 14;
 const MAX_FUSED_INPUTS: usize = 2;
@@ -105,11 +105,12 @@ pub fn steps(plan: &Plan, frame: [u32; 2]) -> Vec<Step<'_>> {
     steps
 }
 
-pub(crate) fn run(fused: &Fused, inputs: &[Image], width: usize, out: &mut [Pixel]) {
+pub(crate) fn run(fused: &Fused, inputs: &[Image], width: usize, out: &mut [Pixel], stop: Stop) -> bool {
     let last = fused.ops.len() - 1;
     each_row(
         out,
         width,
+        stop,
         || (vec![Vec::new(); last], vec![CLEAR; width]),
         |(held, clear), y, row| {
             for (k, op) in fused.ops.iter().enumerate() {
@@ -129,4 +130,5 @@ pub(crate) fn run(fused: &Fused, inputs: &[Image], width: usize, out: &mut [Pixe
             }
         },
     );
+    !stop()
 }

@@ -1,6 +1,6 @@
 use craft_plugin::{Filter, Pixel, flow_levels};
 
-use super::{CLEAR, Image, each_row, resample, resample_scale};
+use super::{CLEAR, Image, Stop, each_row, resample, resample_scale};
 
 const STEEPEST: f32 = 1e-4;
 const RELATIVE: f32 = 1e-4;
@@ -69,14 +69,7 @@ pub(crate) fn flow_steps(size: [u32; 2], levels: u32, iterations: u32) -> (Vec<F
     (steps, temps)
 }
 
-pub(crate) fn run(
-    [levels, radius, iterations]: [u32; 3],
-    from: Image,
-    to: Image,
-    size: [u32; 2],
-    out: &mut [Pixel],
-    stop: &(dyn Fn() -> bool + Sync),
-) -> bool {
+pub(crate) fn run([levels, radius, iterations]: [u32; 3], from: Image, to: Image, size: [u32; 2], out: &mut [Pixel], stop: Stop) -> bool {
     let (steps, sizes) = flow_steps(size, levels, iterations);
     let mut temps: Vec<Vec<Pixel>> = sizes.iter().map(|_| Vec::new()).collect();
     for step in steps {
@@ -109,15 +102,16 @@ pub(crate) fn run(
     !stop()
 }
 
-fn apply(op: FlowOp, radius: u32, src: Image, aux: Option<Image>, size: [u32; 2], out: &mut [Pixel], stop: &(dyn Fn() -> bool + Sync)) {
+fn apply(op: FlowOp, radius: u32, src: Image, aux: Option<Image>, size: [u32; 2], out: &mut [Pixel], stop: Stop) {
     let width = size[0] as usize;
     match op {
-        FlowOp::Reduce => resample(src, Filter::Bilinear, resample_scale(None, src.size, size), size, out),
+        FlowOp::Reduce => resample(src, Filter::Bilinear, resample_scale(None, src.size, size), size, out, stop),
         FlowOp::Pack => {
             let to = aux.unwrap_or(src);
             each_row(
                 out,
                 width,
+                stop,
                 || (),
                 |_, y, row| {
                     for (x, o) in row.iter_mut().enumerate() {
@@ -129,6 +123,7 @@ fn apply(op: FlowOp, radius: u32, src: Image, aux: Option<Image>, size: [u32; 2]
         FlowOp::Gradient => each_row(
             out,
             width,
+            stop,
             || (),
             |_, y, row| {
                 for (x, o) in row.iter_mut().enumerate() {
@@ -139,11 +134,9 @@ fn apply(op: FlowOp, radius: u32, src: Image, aux: Option<Image>, size: [u32; 2]
         FlowOp::Track(init) => each_row(
             out,
             width,
+            stop,
             || (),
             |_, y, row| {
-                if stop() {
-                    return;
-                }
                 for (x, o) in row.iter_mut().enumerate() {
                     let start = match (init, aux) {
                         (Init::Coarser, Some(coarse)) => coarser(coarse, size, x as f32, y as f32),
