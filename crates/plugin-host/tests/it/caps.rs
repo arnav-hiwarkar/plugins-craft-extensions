@@ -152,7 +152,7 @@ impl craft_plugin::Panel for Settings {
         ui.label(&craft_plugin::tr("count", &[&3, &"Ash"]));
         ui.label(&craft_plugin::host::locale());
         if ui.button("@go") {
-            let form = craft_plugin::Form::new("@settings").field(Param::popup("mode", "@mode", &["@fast", "@ash"], 0));
+            let form = craft_plugin::Form::new("@settings").field(Param::choice("mode", "@mode", &[("fast", "@fast"), ("ash", "@ash")], "fast"));
             self.answered = Some(format!("{:?}", craft_plugin::host::form(form)));
         }
     }
@@ -176,12 +176,9 @@ fn a_form_shows_its_labels_from_the_plugins_string_table() {
     let mut manifest = manifest("test.localform");
     manifest["strings"] = json!({"de": "strings/de.json"});
     let ask = || {
-        let form = craft_plugin::Form::new("@title").field(Param::popup("mode", "@mode", &["@soft", "Hard"], 0)).field(Param::slider(
-            "size",
-            "@size",
-            1.0,
-            0.0..=2.0,
-        ));
+        let form = craft_plugin::Form::new("@title")
+            .field(Param::choice("mode", "@mode", &[("soft", "@soft"), ("hard", "Hard")], "soft"))
+            .field(Param::slider("size", "@size", 1.0, 0.0..=2.0));
         craft_plugin::host::form(form).map(drop)
     };
     let table = r#"{"title": "Einstellungen", "mode": "Modus", "soft": "Weich"}"#;
@@ -195,7 +192,9 @@ fn a_form_shows_its_labels_from_the_plugins_string_table() {
         ["Modus", "@size"],
         "a key no table has stays as written, as kit forms do"
     );
-    assert!(matches!(&form.fields[0].kind, craft_plugin::ParamKind::Popup { options, .. } if options == &["Weich", "Hard"]));
+    assert!(
+        matches!(&form.fields[0].kind, craft_plugin::ParamKind::Choice { options, .. } if options.iter().map(|o| o.label.as_str()).eq(["Weich", "Hard"]))
+    );
     assert_eq!([form.fields[0].id.as_str(), form.fields[1].id.as_str()], ["mode", "size"], "ids stay as the plugin wrote them");
 }
 
@@ -253,8 +252,8 @@ fn a_panel_form_and_overlay_from_the_plugin_show_german_text_under_de() {
     assert_eq!(de.texts, ["Ash: 3 Dinge", "de", "Los"]);
     assert_eq!(en.go, de.go, "a localised button keeps its id in every language");
     let fields = |form: &craft_plugin::Form| {
-        let craft_plugin::ParamKind::Popup { options, .. } = &form.fields[0].kind else { panic!("a popup") };
-        (form.title.clone(), form.fields[0].name.clone(), options.clone())
+        let craft_plugin::ParamKind::Choice { options, .. } = &form.fields[0].kind else { panic!("a choice") };
+        (form.title.clone(), form.fields[0].name.clone(), options.iter().map(|o| o.label.clone()).collect::<Vec<_>>())
     };
     assert_eq!(fields(&de.form), ("Einstellungen".into(), "Modus".into(), vec!["Schnell".to_string(), "@ash".into()]));
     assert_eq!(fields(&en.form).0, "Settings");

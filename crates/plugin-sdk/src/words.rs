@@ -119,8 +119,8 @@ impl Words {
 
     fn param(&self, param: &mut Param) {
         self.swap(&mut param.name);
-        if let ParamKind::Popup { options, .. } = &mut param.kind {
-            self.swap_all(options);
+        if let ParamKind::Choice { options, .. } = &mut param.kind {
+            options.iter_mut().for_each(|option| self.swap(&mut option.label));
         }
     }
 }

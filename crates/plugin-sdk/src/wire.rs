@@ -189,8 +189,8 @@ impl Contributions {
             effect.presets.iter_mut().for_each(|preset| swap(&mut preset.name));
             for param in &mut effect.params {
                 swap(&mut param.name);
-                if let ParamKind::Popup { options, .. } = &mut param.kind {
-                    options.iter_mut().for_each(swap);
+                if let ParamKind::Choice { options, .. } = &mut param.kind {
+                    options.iter_mut().for_each(|option| swap(&mut option.label));
                 }
             }
         }
@@ -492,6 +492,8 @@ pub struct Param {
     pub visible_when: Option<When>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_when: Option<When>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -500,23 +502,33 @@ pub struct When {
     pub is: Is,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Is {
     Equals(f64),
     NotEquals(f64),
     On,
+    Choice(String),
+    NotChoice(String),
 }
 
 impl When {
     pub fn holds(&self, value: Option<&Value>) -> bool {
-        match (self.is, value) {
-            (Is::Equals(wanted), Some(Value::Number(n))) => *n == wanted,
-            (Is::NotEquals(wanted), Some(Value::Number(n))) => *n != wanted,
+        match (&self.is, value) {
+            (Is::Equals(wanted), Some(Value::Number(n))) => n == wanted,
+            (Is::NotEquals(wanted), Some(Value::Number(n))) => n != wanted,
             (Is::On, Some(Value::Bool(on))) => *on,
+            (Is::Choice(wanted), Some(Value::Text(id))) => id == wanted,
+            (Is::NotChoice(wanted), Some(Value::Text(id))) => id != wanted,
             _ => false,
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChoiceItem {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -546,10 +558,6 @@ pub enum ParamKind {
     Checkbox {
         default: bool,
     },
-    Popup {
-        options: Vec<String>,
-        default: u32,
-    },
     Point {
         default: [f64; 2],
     },
@@ -576,11 +584,26 @@ pub enum ParamKind {
         channels: bool,
     },
     Button,
+    Choice {
+        options: Vec<ChoiceItem>,
+        default: String,
+    },
+    Int {
+        default: i64,
+        min: i64,
+        max: i64,
+    },
 }
 
 impl Param {
     fn new(id: &str, name: &str, kind: ParamKind) -> Self {
-        Param { id: id.into(), name: name.into(), kind, visible_when: None, enabled_when: None }
+        Param { id: id.into(), name: name.into(), kind, visible_when: None, enabled_when: None, hidden: false }
+    }
+
+    /// Keeps the param saved, keyframed, duplicated and undone with the instance but never shows it.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
     }
 
     pub fn button(id: &str, name: &str) -> Self {
@@ -599,15 +622,17 @@ impl Param {
 
     pub(crate) fn check_conditions(&self, noun: &str, siblings: &[Param]) -> Result<(), String> {
         for when in self.visible_when.iter().chain(&self.enabled_when) {
-            let fits = |kind: &ParamKind| match when.is {
-                Is::On => matches!(kind, ParamKind::Checkbox { .. }),
-                Is::Equals(_) | Is::NotEquals(_) => {
-                    matches!(kind, ParamKind::Slider { .. } | ParamKind::Percent { .. } | ParamKind::Angle { .. } | ParamKind::Popup { .. })
+            let fits = |kind: &ParamKind| match (&when.is, kind) {
+                (Is::On, ParamKind::Checkbox { .. }) => true,
+                (Is::Equals(_) | Is::NotEquals(_), kind) => {
+                    matches!(kind, ParamKind::Slider { .. } | ParamKind::Percent { .. } | ParamKind::Angle { .. } | ParamKind::Int { .. })
                 }
+                (Is::Choice(id) | Is::NotChoice(id), ParamKind::Choice { options, .. }) => options.iter().any(|option| &option.id == id),
+                _ => false,
             };
             if !siblings.iter().any(|other| other.id == when.param && other.id != self.id && fits(&other.kind)) {
                 return Err(format!(
-                    "{noun} `{}` depends on `{}`, which is not another of its {noun}s of a kind that fits {:?}; name a checkbox for `Is::On` or a number or popup for `Is::Equals`",
+                    "{noun} `{}` depends on `{}`, which is not another of its {noun}s of a kind that fits {:?}; name a checkbox for `Is::On`, a number or int for `Is::Equals`, or a choice with that option id for `Is::Choice`",
                     self.id, when.param, when.is
                 ));
             }
@@ -663,9 +688,15 @@ impl Param {
         Param::new(id, name, ParamKind::Checkbox { default })
     }
 
-    pub fn popup(id: &str, name: &str, options: &[&str], default: u32) -> Self {
-        let options = options.iter().map(|o| o.to_string()).collect();
-        Param::new(id, name, ParamKind::Popup { options, default })
+    /// A menu of `(id, label)` options saved by id, so reordering or relabelling options keeps saved projects.
+    pub fn choice(id: &str, name: &str, options: &[(&str, &str)], default: &str) -> Self {
+        let options = options.iter().map(|(id, label)| ChoiceItem { id: id.to_string(), label: label.to_string() }).collect();
+        Param::new(id, name, ParamKind::Choice { options, default: default.into() })
+    }
+
+    /// A whole number in `range`, saved as a number with no fraction.
+    pub fn int(id: &str, name: &str, default: i64, range: RangeInclusive<i64>) -> Self {
+        Param::new(id, name, ParamKind::Int { default, min: *range.start(), max: *range.end() })
     }
 
     pub fn point(id: &str, name: &str, default: [f64; 2]) -> Self {
@@ -1569,7 +1600,7 @@ impl Form {
             matches!(field.kind, ParamKind::Layer | ParamKind::Mask | ParamKind::Gradient { .. } | ParamKind::Curve { .. } | ParamKind::Button)
         }) {
             return Err(format!(
-                "form field `{}` is a layer, mask, gradient, curve or button; a form takes numbers, checkboxes, popups, points, colours and text",
+                "form field `{}` is a layer, mask, gradient, curve or button; a form takes numbers, checkboxes, choices, points, colours and text",
                 field.id
             ));
         }
@@ -2562,19 +2593,19 @@ mod tests {
         let missing = Form::new("Settings").field(Param::slider("amount", "Amount", 1.0, 0.0..=10.0).visible_when("missing", Is::On));
         assert_eq!(
             refused(missing),
-            "form `Settings`: field `amount` depends on `missing`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On` or a number or popup for `Is::Equals`"
+            "form `Settings`: field `amount` depends on `missing`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On`, a number or int for `Is::Equals`, or a choice with that option id for `Is::Choice`"
         );
         let wrong_kind = Form::new("Settings")
             .field(Param::slider("mode", "Mode", 1.0, 0.0..=10.0))
             .field(Param::slider("amount", "Amount", 1.0, 0.0..=10.0).enabled_when("mode", Is::On));
         assert_eq!(
             refused(wrong_kind),
-            "form `Settings`: field `amount` depends on `mode`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On` or a number or popup for `Is::Equals`"
+            "form `Settings`: field `amount` depends on `mode`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On`, a number or int for `Is::Equals`, or a choice with that option id for `Is::Choice`"
         );
         let itself = Form::new("Settings").field(Param::checkbox("manual", "Manual", false).visible_when("manual", Is::On));
         assert_eq!(
             refused(itself),
-            "form `Settings`: field `manual` depends on `manual`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On` or a number or popup for `Is::Equals`"
+            "form `Settings`: field `manual` depends on `manual`, which is not another of its fields of a kind that fits On; name a checkbox for `Is::On`, a number or int for `Is::Equals`, or a choice with that option id for `Is::Choice`"
         );
         let fine = Form::new("Settings")
             .field(Param::checkbox("manual", "Manual", false))
@@ -2966,19 +2997,27 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_default_or_preset_choice_past_its_options_is_refused() {
-        let effect = |default: u32, picked: f64| {
+    fn a_choice_default_or_preset_choice_outside_its_options_is_refused() {
+        let effect = |default: &str, picked: Value| {
             let spec = EffectSpec::new("look", "Look", "Light")
-                .param(Param::popup("mode", "Mode", &["Soft", "Hard"], default))
-                .preset("Warm", [("mode", Value::Number(picked))]);
+                .param(Param::choice("mode", "Mode", &[("soft", "Soft"), ("hard", "Hard")], default))
+                .preset("Warm", [("mode", picked)]);
             Contributions { effects: vec![spec], ..Default::default() }.check()
         };
-        assert_eq!(effect(1, 1.0), Ok(()));
+        assert_eq!(effect("hard", Value::Text("hard".into())), Ok(()));
         let cases = [
-            (effect(2, 0.0), "effect `look`: popup `mode` defaults to option 2, but it has 2 options"),
-            (effect(0, 2.0), "effect `look`: preset `Warm` picks option 2 of popup `mode`, which has 2 options"),
-            (effect(0, -1.0), "effect `look`: preset `Warm` picks option -1 of popup `mode`, which has 2 options"),
-            (effect(0, 0.5), "effect `look`: preset `Warm` picks option 0.5 of popup `mode`, which has 2 options"),
+            (
+                effect("gone", Value::Text("soft".into())),
+                r#"effect `look`: parameter `mode` has the default `gone`, which is not one of its option ids ["soft", "hard"]"#,
+            ),
+            (
+                effect("soft", Value::Text("gone".into())),
+                r#"effect `look`: preset `Warm`: parameter `mode` takes one of the option ids ["soft", "hard"], not the text "gone""#,
+            ),
+            (
+                effect("soft", Value::Number(1.0)),
+                r#"effect `look`: preset `Warm`: parameter `mode` takes one of the option ids ["soft", "hard"], not the number 1"#,
+            ),
         ];
         for (refused, expected) in cases {
             assert_eq!(refused, Err(expected.to_string()));
@@ -3031,7 +3070,7 @@ mod tests {
             effects: vec![
                 EffectSpec::new("glow", "@glow.name", "@category.light")
                     .param(Param::slider("amount", "@glow.amount", 1.0, 0.0..=1.0))
-                    .param(Param::popup("look", "Look", &["@look.soft", "Hard"], 0))
+                    .param(Param::choice("look", "Look", &[("soft", "@look.soft"), ("hard", "Hard")], "soft"))
                     .preset("@preset.warm", []),
             ],
             panels: vec![PanelSpec { id: "p".into(), title: "@panel.title".into(), ..Default::default() }],
@@ -3055,7 +3094,9 @@ mod tests {
         assert_eq!(effect.category, "category.light");
         assert_eq!(effect.params[0].name, "Stärke");
         assert_eq!(effect.params[1].name, "Look");
-        assert!(matches!(&effect.params[1].kind, ParamKind::Popup { options, .. } if options == &["Weich", "Hard"]));
+        assert!(
+            matches!(&effect.params[1].kind, ParamKind::Choice { options, .. } if options.iter().map(|o| (o.id.as_str(), o.label.as_str())).eq([("soft", "Weich"), ("hard", "Hard")]))
+        );
         assert_eq!(effect.presets[0].name, "Warm");
         assert_eq!(contributions.panels[0].title, "Bedienfeld");
         assert_eq!((contributions.commands[0].title.as_str(), contributions.commands[0].menu.as_deref()), ("Befehl", Some("Effekt")));

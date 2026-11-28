@@ -48,7 +48,8 @@ fn defaults(plugin: &Plugin, effect: &str, size: [u32; 2]) -> BTreeMap<String, V
             let value = match &p.kind {
                 ParamKind::Slider { default, .. } | ParamKind::Percent { default, .. } | ParamKind::Angle { default } => Value::Number(*default),
                 ParamKind::Checkbox { default } => Value::Bool(*default),
-                ParamKind::Popup { default, .. } => Value::Number(f64::from(*default)),
+                ParamKind::Choice { default, .. } => Value::Text(default.clone()),
+                ParamKind::Int { default, .. } => Value::Number(*default as f64),
                 ParamKind::Point { default } => Value::List(vec![default[0] * f64::from(size[0]), default[1] * f64::from(size[1])]),
                 ParamKind::Point3 { default } => Value::List(default.to_vec()),
                 ParamKind::Color { default } => Value::List(default.to_vec()),
