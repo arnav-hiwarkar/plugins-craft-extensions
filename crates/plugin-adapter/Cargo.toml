@@ -1,0 +1,16 @@
+[package]
+name = "craft-plugin-adapter"
+description = "Craft Plugin Kit adapter pieces every app needs: the command access table, saved plugin references, the guarded writer, plugin data, panel and tool slots and undo grouping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
