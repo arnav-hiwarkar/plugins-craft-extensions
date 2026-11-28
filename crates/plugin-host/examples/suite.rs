@@ -351,7 +351,12 @@ fn main() -> ExitCode {
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).map(PathBuf::from);
     let scratch = tempfile::tempdir().unwrap();
     let bundles = Bundles::build(scratch.path());
-    let measured: Vec<(&Case, Measured)> = CASES.iter().map(|case| (case, measure(case, &bundles, scratch.path()))).collect();
+    let chosen: Vec<&str> = args.windows(2).filter(|pair| pair[0] == "--case").map(|pair| pair[1].as_str()).collect();
+    let measured: Vec<(&Case, Measured)> = CASES
+        .iter()
+        .filter(|case| chosen.is_empty() || chosen.contains(&case.name))
+        .map(|case| (case, measure(case, &bundles, scratch.path())))
+        .collect();
     println!(
         "{:<34} {:>8} {:>10} {:>12} {:>12} {:>9} {:>12} {:>17}",
         "case", "threads", "ms", "to plugin", "from plugin", "messages", "socket", "pixels"

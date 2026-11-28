@@ -25,7 +25,7 @@ const QUARANTINED: &str = "its native helper stopped four times";
 const CANCELLATION_POLL: Duration = Duration::from_millis(50);
 const MAX_LANES: usize = 16;
 const SOCKET_BUFFER: usize = 4 << 20;
-const SHARED_BYTES: usize = 1 << 30;
+const SHARED_STEP: usize = 4 << 20;
 
 pub(super) struct Helper {
     bundle: Bundle,
@@ -50,7 +50,7 @@ struct State {
     crashes: u8,
 }
 
-type Lanes = Vec<(UnixStream, Option<Shared>)>;
+type Lanes = Vec<UnixStream>;
 
 struct Lane {
     socket: UnixStream,
@@ -113,13 +113,10 @@ impl Helper {
         let deadline = || Instant::now().checked_add(budget).ok_or_else(|| PluginError::Protocol("invalid helper deadline".into()));
         let result = (|| {
             if lease.lane.is_none() {
-                let (child, mut lanes) = self.spawn()?;
-                let (warning, mapped) = ready(&lanes[0].0, deadline()?, cancelled)?;
+                let (child, lanes) = self.spawn()?;
+                let warning = ready(&lanes[0], deadline()?, cancelled)?;
                 if let Some(warning) = warning {
                     cx.plugin.journal.push(craft_plugin::LogLevel::Warn, warning);
-                }
-                if !mapped {
-                    lanes.iter_mut().for_each(|(_, shared)| *shared = None);
                 }
                 lease.lane = Some(self.started(child, lanes)?);
             }
@@ -138,7 +135,7 @@ impl Helper {
         state.generation += 1;
         let generation = state.generation;
         state.child = Some(child);
-        let mut lanes = lanes.into_iter().map(|(socket, shared)| Lane { socket, shared, generation });
+        let mut lanes = lanes.into_iter().map(|socket| Lane { socket, shared: None, generation });
         let first = lanes.next().ok_or_else(|| PluginError::Trap("the helper has no lanes".into()))?;
         state.free = lanes.collect();
         state.starting = false;
@@ -195,22 +192,13 @@ impl Helper {
             lanes.push(socket);
             ends.push(OwnedFd::from(child_socket));
         }
-        let regions: Option<Vec<Shared>> = (0..count).map(|_| Shared::create(SHARED_BYTES).ok()).collect();
-        let shares: Option<Vec<OwnedFd>> = regions.iter().flatten().map(|region| region.share().ok()).collect();
-        let (regions, shares) = match shares {
-            Some(shares) if regions.is_some() => (regions, shares),
-            _ => (None, Vec::new()),
-        };
-        let shared_bytes = if regions.is_some() { SHARED_BYTES } else { 0 };
         let first = ends.remove(0);
-        ends.extend(shares);
         let mut command = sandboxed_command(&helper, &bundle, &data);
         command
             .arg("--craft-plugin-helper")
             .args([&entry, &bundle, &data])
             .arg(std::process::id().to_string())
             .arg(count.to_string())
-            .arg(shared_bytes.to_string())
             .env_clear()
             .current_dir(&data)
             .stdin(Stdio::from(first))
@@ -218,8 +206,7 @@ impl Helper {
             .stderr(Stdio::null());
         launch::pass_fds(&mut command, ends);
         let child = launch::spawn(command).map_err(|error| PluginError::Load(format!("{}: {error}", helper.display())))?;
-        let mut regions = regions.unwrap_or_default().into_iter().map(Some);
-        Ok((child, lanes.into_iter().map(|socket| (socket, regions.next().flatten())).collect()))
+        Ok((child, lanes))
     }
 
     fn waiting_for_task_host(&self, on_task_thread: bool, waiting: bool) {
@@ -347,7 +334,7 @@ impl Drop for Lease<'_> {
     }
 }
 
-fn ready(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Option<String>, bool), PluginError> {
+fn ready(socket: &UnixStream, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<Option<String>, PluginError> {
     let mut socket = Timed { socket, deadline, cancelled };
     let header = received(wire::read_header(&mut socket).map_err(call_error)?);
     if header.bulk != 0 {
@@ -377,23 +364,25 @@ fn exchange(
     let payload = parts.map(bytemuck::cast_slice::<Pixel, u8>);
     let returned = pixels.returned();
     let sent_bytes = payload.iter().map(|part| part.len()).sum();
-    let region = shared.as_mut().filter(|region| sent_bytes + blank <= region.len());
-    let mut staging = wire::Staging { shared: region.is_some(), sent: sent_bytes, blank, returned: returned.start * PIXEL..returned.end * PIXEL };
+    let mut staging = wire::Staging { shared: false, sent: sent_bytes, blank, returned: returned.start * PIXEL..returned.end * PIXEL };
+    let fresh = staging.total() > 0 && map_for(shared, staging.total());
+    staging.shared = shared.as_ref().is_some_and(|region| staging.total() <= region.len());
     let [to_helper, from_helper] = staging.on_socket();
     sent(wire::STAGING + request.len(), to_helper);
-    match region {
+    match shared.as_mut().filter(|_| staging.shared) {
         Some(region) => {
             let mut at = 0;
             for part in payload {
-                region.bytes()[at..at + part.len()].copy_from_slice(part);
+                region.write(at, part).map_err(call_error)?;
                 at += part.len();
             }
-            wire::write_call(&mut socket, request, &[], &staging).map_err(call_error)?;
+            let head = wire::call_head(request, 0, &staging).map_err(call_error)?;
+            match fresh {
+                true => send_with_fd(&mut socket, &head, region.fd()).map_err(call_error)?,
+                false => socket.write_all(&head).map_err(call_error)?,
+            }
         }
-        None => {
-            staging.shared = false;
-            wire::write_call(&mut socket, request, &payload, &staging).map_err(call_error)?;
-        }
+        None => wire::write_call(&mut socket, request, &payload, &staging).map_err(call_error)?,
     }
     loop {
         let header = received(wire::read_header(&mut socket).map_err(call_error)?);
@@ -444,13 +433,33 @@ fn received(header: wire::Header) -> wire::Header {
     header
 }
 
-fn copy_out(region: &mut Shared, total: usize, written: Option<(usize, &mut [Pixel])>) -> io::Result<()> {
+/// Gives the lane memory for a call of `total` bytes, keeping what it has when that fits. True when the memory is
+/// new, so the call must hand its descriptor to the helper. Without memory the call stages on the socket.
+fn map_for(shared: &mut Option<Shared>, total: usize) -> bool {
+    if shared.as_ref().is_some_and(|region| total <= region.len()) {
+        return false;
+    }
+    drop(shared.take());
+    *shared = total.checked_next_multiple_of(SHARED_STEP).and_then(|len| Shared::create(len).ok());
+    shared.is_some()
+}
+
+fn send_with_fd(socket: &mut Timed<'_>, head: &[u8], fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    let first = socket.attempt(|socket, timeout| {
+        socket.set_write_timeout(Some(timeout))?;
+        craft_plugin_helper::shared::send_with_fd(socket, head, fd)
+    })?;
+    socket.write_all(&head[first..])
+}
+
+fn copy_out(region: &Shared, total: usize, written: Option<(usize, &mut [Pixel])>) -> io::Result<()> {
     let Some((first, output)) = written else { return Ok(()) };
     let output: &mut [u8] = bytemuck::cast_slice_mut(output);
     let start = first * size_of::<Pixel>();
-    let staged = region.bytes().get(start..start + output.len()).filter(|_| start + output.len() <= total);
-    output.copy_from_slice(staged.ok_or_else(|| wire::invalid("the helper's reply is missing pixels"))?);
-    Ok(())
+    if start.checked_add(output.len()).is_none_or(|end| end > total) {
+        return Err(wire::invalid("the helper's reply is missing pixels"));
+    }
+    region.read(start, output)
 }
 
 fn receive_pixels(socket: &mut impl Read, from: usize, total: usize, written: Option<(usize, &mut [Pixel])>) -> io::Result<()> {

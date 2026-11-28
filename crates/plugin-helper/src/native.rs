@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use std::io::{self, Read};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use craft_plugin::{ABI, Pixel};
 use libloading::Library;
 
 use crate::abi::{self, Alloc, Free};
-use crate::shared::Shared;
+use crate::shared::{self, Shared};
 use crate::wire::{self, Kind};
 
 type Host = unsafe extern "C" fn(usize, *const u8, usize, *const u8, usize, *mut [usize; 4]);
@@ -43,12 +43,23 @@ impl Guest {
         }
     }
 
-    fn serve(&self, socket: &mut UnixStream, mut shared: Option<Shared>) -> io::Result<()> {
+    fn serve(&self, socket: &mut UnixStream) -> io::Result<()> {
         const PIXEL: usize = size_of::<Pixel>();
+        let mut shared: Option<Shared> = None;
         loop {
-            let header = wire::read_header(&mut *socket)?;
-            if header.kind != Kind::Call {
-                return Err(wire::invalid("expected a call"));
+            let mut head = [0; wire::HEADER];
+            if let Some(fd) = shared::read_with_fd(socket, &mut head)? {
+                drop(shared.take());
+                shared = Some(Shared::map(fd)?);
+            }
+            let header = wire::parse_header(head)?;
+            match header.kind {
+                Kind::Release if header.json == 0 && header.bulk == 0 => {
+                    shared = None;
+                    continue;
+                }
+                Kind::Call => {}
+                _ => return Err(wire::invalid("expected a call")),
             }
             let staging = wire::read_staging(&mut *socket, header.bulk)?;
             if ![staging.sent, staging.blank, staging.returned.start, staging.returned.end].iter().all(|bytes| bytes.is_multiple_of(PIXEL)) {
@@ -89,13 +100,14 @@ impl Guest {
         }
     }
 
-    fn serve_lanes(&self, mut lanes: Vec<(UnixStream, Option<Shared>)>) -> io::Result<()> {
-        let (mut first, shared) = lanes.remove(0);
+    fn serve_lanes(&self, lanes: Vec<UnixStream>) -> io::Result<()> {
         std::thread::scope(|scope| {
-            for (mut lane, shared) in lanes {
-                scope.spawn(move || self.serve(&mut lane, shared));
+            let mut lanes = lanes.into_iter();
+            let mut first = lanes.next().ok_or_else(|| wire::invalid("the helper has no lanes"))?;
+            for mut lane in lanes {
+                scope.spawn(move || self.serve(&mut lane));
             }
-            self.serve(&mut first, shared)
+            self.serve(&mut first)
         })
     }
 }
@@ -157,7 +169,7 @@ fn exit_with_parent(parent: i32) -> Result<(), String> {
 
 pub(crate) fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [launch, entry, bundle, data, parent, lanes, shared] = args.as_slice() else {
+    let [launch, entry, bundle, data, parent, lanes] = args.as_slice() else {
         return Err(wire::invalid("expected helper launch arguments"));
     };
     if launch != "--craft-plugin-helper" {
@@ -171,27 +183,18 @@ pub(crate) fn run() -> io::Result<()> {
         .ok_or_else(|| wire::invalid("invalid lane count"))?;
     // SAFETY: the launcher passed its exclusive end of the first lane's Unix socket as descriptor zero.
     let mut socket = unsafe { UnixStream::from_raw_fd(0) };
-    let shared: usize = shared.to_str().and_then(|value| value.parse().ok()).ok_or_else(|| wire::invalid("invalid shared memory size"))?;
     // SAFETY: the launcher passed its exclusive ends of the other lanes' Unix sockets as descriptors 3, 4, ...
     let more: Vec<UnixStream> = (3..lanes + 2).map(|fd| unsafe { UnixStream::from_raw_fd(fd) }).collect();
-    let shared_fds = if shared == 0 { 0 } else { lanes };
-    // SAFETY: after the sockets, the launcher passed one shared memory descriptor per lane that nothing else owns.
-    let regions: Vec<OwnedFd> = (lanes + 2..lanes + 2 + shared_fds).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
-    let mapped: Option<Vec<Shared>> = regions.into_iter().map(|fd| Shared::map(fd, shared).ok()).collect();
     let bundle = PathBuf::from(bundle);
     let data = PathBuf::from(data);
     let loaded = die_with_parent()
-        .and_then(|()| crate::sandbox::apply(&bundle, &data, lanes + 2 + shared_fds))
+        .and_then(|()| crate::sandbox::apply(&bundle, &data, lanes + 2))
         .and_then(|warning| exit_with_parent(parent).map(|()| warning))
         .and_then(|warning| Guest::load(Path::new(entry)).map(|guest| (guest, warning)));
     match loaded {
         Ok((guest, warning)) => {
-            let mapped = mapped.filter(|mapped| !mapped.is_empty());
-            let ready = serde_json::to_vec(&(warning, mapped.is_some()))?;
-            wire::write_message(&mut socket, Kind::Ready, &ready, &[])?;
-            let mut regions = mapped.unwrap_or_default().into_iter().map(Some);
-            let lanes = std::iter::once(socket).chain(more).map(|lane| (lane, regions.next().flatten())).collect();
-            guest.serve_lanes(lanes)
+            wire::write_message(&mut socket, Kind::Ready, &serde_json::to_vec(&warning)?, &[])?;
+            guest.serve_lanes(std::iter::once(socket).chain(more).collect())
         }
         Err(message) => {
             let reply = serde_json::to_vec(&message)?;

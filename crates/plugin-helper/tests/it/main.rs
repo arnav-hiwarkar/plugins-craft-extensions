@@ -220,3 +220,20 @@ fn native_helper_linux_denies_network_and_writes_outside_data() {
 fn native_helper_macos_denies_network_and_writes_outside_data() {
     with_helper("native_helper_macos_denies_network_and_writes_outside_data", || Probe::start(Duration::from_secs(2)).check_sandbox());
 }
+
+#[test]
+fn shared_memory_keeps_its_size_whatever_the_helper_does_with_its_descriptor() {
+    let mut shared = craft_plugin_helper::shared::Shared::create(1 << 20).unwrap();
+    let handed = std::fs::File::from(shared.fd().try_clone_to_owned().unwrap());
+    assert!(handed.set_len(4096).is_err(), "the memory cannot shrink under the app's mapping");
+    assert!(handed.set_len(2 << 20).is_err(), "the memory cannot grow");
+    let last = shared.len() - 4;
+    shared.write(last, &[1, 2, 3, 4]).unwrap();
+    let mut back = [0; 4];
+    shared.read(last, &mut back).unwrap();
+    assert_eq!(back, [1, 2, 3, 4]);
+    assert!(shared.read(last + 1, &mut back).is_err(), "reads stay inside the mapping");
+    let mut mapped = craft_plugin_helper::shared::Shared::map(handed.into()).unwrap();
+    assert_eq!(mapped.len(), shared.len());
+    assert_eq!(&mapped.bytes()[last..], [1, 2, 3, 4], "both mappings see the same memory");
+}
