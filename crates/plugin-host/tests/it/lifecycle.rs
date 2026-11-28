@@ -720,6 +720,10 @@ struct AsksLater {
 }
 
 impl craft_plugin_host::CoreHost for AsksLater {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, command: &str, params: &Value) -> craft_plugin_host::Access {
         craft_plugin_host::Headless.access(command, params)
     }

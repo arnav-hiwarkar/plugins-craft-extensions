@@ -96,6 +96,8 @@ pub trait CoreHost {
     fn set_clipboard(&mut self, text: &str) -> Result<(), String>;
     fn data(&mut self, plugin: &str, place: Place, key: &str) -> Result<Option<Vec<u8>>, String>;
     fn set_data(&mut self, plugin: &str, place: Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String>;
+    /// A number that changes whenever the document changes, so the kit can tell a read-only call that wrote.
+    fn revision(&self) -> u64;
 }
 
 /// The document profile.
@@ -219,6 +221,10 @@ impl CoreHost for Headless {
 
     fn set_data(&mut self, _plugin: &str, _place: Place, _key: &str, _value: Option<Vec<u8>>) -> Result<(), String> {
         Err("this run keeps no plugin data".into())
+    }
+
+    fn revision(&self) -> u64 {
+        0
     }
 }
 

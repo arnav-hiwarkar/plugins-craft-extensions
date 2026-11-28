@@ -80,6 +80,10 @@ impl Document {
 }
 
 impl craft_plugin_host::CoreHost for Document {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         self.host_access(_a_command, _a_params)
     }

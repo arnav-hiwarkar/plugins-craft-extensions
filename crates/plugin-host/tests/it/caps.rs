@@ -8,6 +8,10 @@ use serde_json::json;
 
 struct Quiet;
 impl craft_plugin_host::CoreHost for Quiet {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -320,6 +324,10 @@ impl Forms {
 }
 
 impl craft_plugin_host::CoreHost for Forms {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }

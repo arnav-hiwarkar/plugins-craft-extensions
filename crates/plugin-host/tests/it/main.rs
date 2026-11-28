@@ -244,6 +244,10 @@ impl Recorder {
 }
 
 impl craft_plugin_host::CoreHost for Recorder {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         self.host_access(_a_command, _a_params)
     }
@@ -907,6 +911,10 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
     }
 
     impl craft_plugin_host::CoreHost for Slow {
+        fn revision(&self) -> u64 {
+            0
+        }
+
         fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
             self.host_access(_a_command, _a_params)
         }
@@ -1094,6 +1102,10 @@ impl CalledOff {
 }
 
 impl craft_plugin_host::CoreHost for CalledOff {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -1283,6 +1295,10 @@ fn a_render_called_off_stops_at_the_next_pass_and_keeps_its_input() {
     }
 
     impl craft_plugin_host::CoreHost for CallsOffWhenDone {
+        fn revision(&self) -> u64 {
+            0
+        }
+
         fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
             craft_plugin_host::Access::Refused("commands are not available here".into())
         }
@@ -1469,6 +1485,10 @@ impl CallsOffAfterABand {
 }
 
 impl craft_plugin_host::CoreHost for CallsOffAfterABand {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -1667,6 +1687,10 @@ fn a_render_called_off_during_a_host_callback_gets_no_more_answers_from_the_app(
     }
 
     impl craft_plugin_host::CoreHost for CallsOffInMasks {
+        fn revision(&self) -> u64 {
+            0
+        }
+
         fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
             craft_plugin_host::Access::Refused("commands are not available here".into())
         }
@@ -2130,6 +2154,10 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     }
 
     impl craft_plugin_host::CoreHost for SlowPicker {
+        fn revision(&self) -> u64 {
+            0
+        }
+
         fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
             craft_plugin_host::Access::Refused("commands are not available here".into())
         }
@@ -2934,6 +2962,10 @@ impl Scribbles {
 }
 
 impl craft_plugin_host::CoreHost for Scribbles {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -3174,6 +3206,10 @@ impl AuxGrid {
 }
 
 impl craft_plugin_host::CoreHost for AuxGrid {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -3520,6 +3556,10 @@ impl OtherFrames {
 }
 
 impl craft_plugin_host::CoreHost for OtherFrames {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
@@ -3746,6 +3786,10 @@ impl CoverGrid {
 }
 
 impl craft_plugin_host::CoreHost for CoverGrid {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }

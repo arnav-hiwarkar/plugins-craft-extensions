@@ -1,5 +1,11 @@
 use std::collections::BTreeMap;
 
+use craft_plugin::Permission;
+use craft_plugin_host::{Access, CoreHost};
+use serde_json::Value;
+
+use crate::UndoGroup;
+
 /// What running an app command does, as far as a plugin's permissions care.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
@@ -90,5 +96,37 @@ impl AccessTable {
     /// The commands of `commands` with no row, for the app's test that fails when a new command has no decision.
     pub fn undecided<'a>(&self, commands: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         commands.into_iter().filter(|command| self.decision(command).is_none()).collect()
+    }
+
+    /// The answer to [`CoreHost::access`] for `command`: the permission its class needs, or a refusal.
+    pub fn access(&self, command: &str, _params: &Value) -> Access {
+        match self.class(command) {
+            Class::Query => Access::Needs(vec![Permission::DocumentRead]),
+            Class::EditDocument => Access::Needs(vec![Permission::DocumentWrite]),
+            Class::WriteFiles => Access::Needs(vec![Permission::FilesWrite]),
+            Class::RunsCode => Access::Refused(format!("`{command}` runs code, which plugins may not ask for")),
+            Class::OpensApps => Access::Refused(format!("`{command}` opens other apps, which plugins may not ask for")),
+            Class::Refused => Access::Refused(format!("`{command}` is not offered to plugins")),
+        }
+    }
+
+    /// Runs `command` through `run`. A command classed [`Class::Query`] that changed `host`'s revision is undone,
+    /// as one group that fails, and refused, so a wrong row in the table cannot let a reading plugin write.
+    pub fn run<H>(&self, host: &mut H, command: &str, run: impl FnOnce(&mut H) -> Result<Value, String>) -> Result<Value, String>
+    where
+        H: CoreHost + UndoGroup<Error = String>,
+    {
+        if self.class(command) != Class::Query {
+            return run(host);
+        }
+        let before = host.revision();
+        host.group(command, |host| {
+            let answer = run(host)?;
+            if host.revision() == before {
+                Ok(answer)
+            } else {
+                Err(format!("`{command}` is listed as a query but changed the document, so it was undone and refused"))
+            }
+        })
     }
 }

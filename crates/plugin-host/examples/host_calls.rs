@@ -9,6 +9,10 @@ use serde_json::json;
 
 struct NoHost;
 impl craft_plugin_host::CoreHost for NoHost {
+    fn revision(&self) -> u64 {
+        0
+    }
+
     fn access(&self, _a_command: &str, _a_params: &serde_json::Value) -> craft_plugin_host::Access {
         craft_plugin_host::Access::Refused("commands are not available here".into())
     }
