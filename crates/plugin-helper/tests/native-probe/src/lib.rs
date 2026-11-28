@@ -1,4 +1,6 @@
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use craft_plugin::prelude::*;
 
@@ -28,6 +30,18 @@ fn make() -> Plugin {
             }
         })
         .command("crash", "Crash", || std::process::abort())
+        .command("meet", "Meet", || {
+            static INSIDE: AtomicUsize = AtomicUsize::new(0);
+            INSIDE.fetch_add(1, Ordering::SeqCst);
+            let started = Instant::now();
+            while INSIDE.load(Ordering::SeqCst) < 2 {
+                if started.elapsed() > Duration::from_secs(1) {
+                    return Err("the calls ran one at a time".into());
+                }
+                std::thread::yield_now();
+            }
+            Ok(())
+        })
         .command("sandbox", "Sandbox", || {
             let target = std::fs::read_to_string("target").map_err(|e| e.to_string())?;
             let port = std::fs::read_to_string("port").map_err(|e| e.to_string())?.parse::<u16>().map_err(|e| e.to_string())?;

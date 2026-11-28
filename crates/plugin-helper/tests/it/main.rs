@@ -122,6 +122,18 @@ fn native_helper_renders_exact_pixels_and_proxies_host_bulk() {
 }
 
 #[test]
+fn native_helper_serves_calls_from_two_threads_at_the_same_time() {
+    with_helper("native_helper_serves_calls_from_two_threads_at_the_same_time", || {
+        let probe = Probe::start(Duration::from_secs(2));
+        let met = std::thread::scope(|scope| {
+            let calls = [scope.spawn(|| probe.command("meet")), scope.spawn(|| probe.command("meet"))];
+            calls.map(|call| call.join().unwrap())
+        });
+        assert_eq!(met, [Ok(()), Ok(())]);
+    });
+}
+
+#[test]
 fn native_helper_kills_a_hung_call_and_restarts_for_the_next_call() {
     with_helper("native_helper_kills_a_hung_call_and_restarts_for_the_next_call", || {
         let probe = Probe::start(Duration::from_millis(250));
