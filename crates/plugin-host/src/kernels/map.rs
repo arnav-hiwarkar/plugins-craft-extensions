@@ -31,12 +31,16 @@ pub(crate) struct Regs {
     vals: Vec<Val>,
 }
 
+fn each(f: impl Fn(usize) -> f32) -> Pixel {
+    [f(0), f(1), f(2), f(3)]
+}
+
 fn lanes(f: impl Fn(f32) -> f32) -> impl Fn(Pixel) -> Pixel {
-    move |p| p.map(&f)
+    move |p| each(|c| f(p[c]))
 }
 
 fn lanes2(f: impl Fn(f32, f32) -> f32) -> impl Fn(Pixel, Pixel) -> Pixel {
-    move |a, b| [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
+    move |a, b| each(|c| f(a[c], b[c]))
 }
 
 fn apply1(a: Arg, out: &mut [Pixel], f: impl Fn(Pixel) -> Pixel) -> Val {
@@ -76,10 +80,23 @@ fn lut(table: &[Pixel], x: f32) -> Pixel {
     if table.len() < 2 {
         return CLEAR;
     }
-    [0, 1, 2, 3].map(|c| pointwise::curve(table, c, x))
+    each(|c| pointwise::curve(table, c, x))
+}
+
+const SPAN: usize = 256;
+
+fn part(row: &[Pixel], start: usize) -> &[Pixel] {
+    row.get(start..(start + SPAN).min(row.len())).unwrap_or(&[])
 }
 
 pub(crate) fn row(map: &Map, src: &[Pixel], aux: &[Pixel], y: usize, whole: Option<Image>, regs: &mut Regs, out: &mut [Pixel]) {
+    for (n, out) in out.chunks_mut(SPAN).enumerate() {
+        let start = n * SPAN;
+        span(map, part(src, start), part(aux, start), [start, y], whole, regs, out);
+    }
+}
+
+fn span(map: &Map, src: &[Pixel], aux: &[Pixel], [left, y]: [usize; 2], whole: Option<Image>, regs: &mut Regs, out: &mut [Pixel]) {
     let Some(last) = map.code.len().checked_sub(1) else {
         out.fill(CLEAR);
         return;
@@ -110,7 +127,7 @@ pub(crate) fn row(map: &Map, src: &[Pixel], aux: &[Pixel], y: usize, whole: Opti
             Op::Const(i) => Val::Splat(map.consts.get(usize::from(i)).copied().unwrap_or(CLEAR)),
             Op::Pos => {
                 let row_y = y as f32 + 0.5;
-                target.iter_mut().enumerate().for_each(|(x, o)| *o = [x as f32 + 0.5, row_y, 0.0, 0.0]);
+                target.iter_mut().enumerate().for_each(|(x, o)| *o = [(left + x) as f32 + 0.5, row_y, 0.0, 0.0]);
                 Val::Row
             }
             Op::Add(a, b) => apply2(arg(a), arg(b), target, lanes2(|a, b| a + b)),
@@ -128,14 +145,14 @@ pub(crate) fn row(map: &Map, src: &[Pixel], aux: &[Pixel], y: usize, whole: Opti
             Op::Exp(a) => apply1(arg(a), target, lanes(f32::exp)),
             Op::Sin(a) => apply1(arg(a), target, lanes(f32::sin)),
             Op::Cos(a) => apply1(arg(a), target, lanes(f32::cos)),
-            Op::Clamp(v, lo, hi) => apply3(arg(v), arg(lo), arg(hi), target, |v, lo, hi| [0, 1, 2, 3].map(|c| v[c].max(lo[c]).min(hi[c]))),
-            Op::Mix(a, b, t) => apply3(arg(a), arg(b), arg(t), target, |a, b, t| [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * t[c])),
+            Op::Clamp(v, lo, hi) => apply3(arg(v), arg(lo), arg(hi), target, |v, lo, hi| each(|c| v[c].max(lo[c]).min(hi[c]))),
+            Op::Mix(a, b, t) => apply3(arg(a), arg(b), arg(t), target, |a, b, t| each(|c| a[c] + (b[c] - a[c]) * t[c])),
             Op::Dot3(a, b) => apply2(arg(a), arg(b), target, |a, b| scalar(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])),
             Op::Length2(a) => apply1(arg(a), target, |a| scalar((a[0] * a[0] + a[1] * a[1]).sqrt())),
             Op::Swizzle(a, picks) => {
-                apply1(arg(a), target, |a| picks.map(|pick| a.get(usize::from(pick)).copied().unwrap_or(if pick == 5 { 1.0 } else { 0.0 })))
+                apply1(arg(a), target, |a| each(|c| a.get(usize::from(picks[c])).copied().unwrap_or(if picks[c] == 5 { 1.0 } else { 0.0 })))
             }
-            Op::Merge(a, b, mask) => apply2(arg(a), arg(b), target, |a, b| [0, 1, 2, 3].map(|c| if mask >> c & 1 == 1 { b[c] } else { a[c] })),
+            Op::Merge(a, b, mask) => apply2(arg(a), arg(b), target, |a, b| each(|c| if mask >> c & 1 == 1 { b[c] } else { a[c] })),
             Op::Lut(a, t) => {
                 let table = map.tables.get(usize::from(t)).map_or(&[][..], Vec::as_slice);
                 apply1(arg(a), target, |a| lut(table, a[0]))
@@ -144,7 +161,7 @@ pub(crate) fn row(map: &Map, src: &[Pixel], aux: &[Pixel], y: usize, whole: Opti
                 let (offset, row_y) = (arg(r), y as f32 + 0.5);
                 target.iter_mut().enumerate().for_each(|(x, o)| {
                     let d = offset.at(x);
-                    let (sx, sy) = ((x as f32 + 0.5 + d[0]).floor(), (row_y + d[1]).floor());
+                    let (sx, sy) = (((left + x) as f32 + 0.5 + d[0]).floor(), (row_y + d[1]).floor());
                     *o = match whole {
                         Some(image) if sx.is_finite() && sy.is_finite() => image.at(sx as isize, sy as isize),
                         _ => CLEAR,

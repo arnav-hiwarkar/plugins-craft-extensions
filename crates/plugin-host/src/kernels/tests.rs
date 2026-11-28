@@ -913,19 +913,21 @@ fn a_map_without_sample_fuses_with_curves_and_matrix() {
 
 #[test]
 fn a_sample_map_reads_transparent_outside_the_frame() {
-    let src = picture(SIZE);
-    let (width, height) = (SIZE[0] as isize, SIZE[1] as isize);
-    for offset in [[3.0, 0.0], [-2.0, 1.0], [0.4, -5.0]] {
-        let shifted = Map::build(|m| m.vec4([offset[0], offset[1], 0.0, 0.0]).sample());
-        assert!(!HostKernel::Map(shifted.clone()).pointwise());
-        let got = host(HostKernel::Map(shifted), &src, SIZE, None, SIZE);
-        let (dx, dy) = (offset[0].floor() as isize, offset[1].floor() as isize);
-        for (i, p) in got.iter().enumerate() {
-            let (x, y) = (i as isize % width + dx, i as isize / width + dy);
-            let inside = (0..width).contains(&x) && (0..height).contains(&y);
-            assert_eq!(*p, if inside { at(&src, SIZE, x, y) } else { [0.0; 4] }, "offset {offset:?} at {i}");
+    for size in [SIZE, [600, 3]] {
+        let src = picture(size);
+        let (width, height) = (size[0] as isize, size[1] as isize);
+        for offset in [[3.0, 0.0], [-2.0, 1.0], [0.4, -2.0], [-0.6, 0.6]] {
+            let shifted = Map::build(|m| m.vec4([offset[0], offset[1], 0.0, 0.0]).sample());
+            assert!(!HostKernel::Map(shifted.clone()).pointwise());
+            let got = host(HostKernel::Map(shifted), &src, size, None, size);
+            let (dx, dy) = ((offset[0] + 0.5).floor() as isize, (offset[1] + 0.5).floor() as isize);
+            for (i, p) in got.iter().enumerate() {
+                let (x, y) = (i as isize % width + dx, i as isize / width + dy);
+                let inside = (0..width).contains(&x) && (0..height).contains(&y);
+                assert_eq!(*p, if inside { at(&src, size, x, y) } else { [0.0; 4] }, "{size:?} offset {offset:?} at {i}");
+            }
+            assert!(got.contains(&[0.0; 4]) && got.iter().any(|p| *p != [0.0; 4]), "{size:?} {offset:?}");
         }
-        assert!(got.contains(&[0.0; 4]) && got.iter().any(|p| *p != [0.0; 4]), "{offset:?}");
     }
     let mut plan = Plan::new();
     let a = plan.scratch(SIZE);
