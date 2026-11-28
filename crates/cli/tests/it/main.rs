@@ -60,6 +60,26 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
 }
 
 #[test]
+fn a_packed_plugin_carries_its_assets_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+    fs::create_dir_all(dir.path().join("assets/models")).unwrap();
+    fs::write(dir.path().join("assets/models/gem.obj"), "v 0 0 0").unwrap();
+    fs::write(dir.path().join("assets/note.txt"), "gem").unwrap();
+    fs::write(dir.path().join("unlisted.txt"), "left out").unwrap();
+    succeeds(dir.path(), &["pack"]);
+    let file = fs::File::open(dir.path().join("test.shared-1.0.0.craftplugin")).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(
+        archive.file_names_raw().collect::<Vec<_>>(),
+        ["assets/models/gem.obj", "assets/note.txt", "plugin.json", "shared.wasm"].map(str::as_bytes)
+    );
+    let mut packed = String::new();
+    archive.by_name("assets/models/gem.obj").unwrap().read_to_string(&mut packed).unwrap();
+    assert_eq!(packed, "v 0 0 0");
+}
+
+#[test]
 fn new_pins_the_sdk_rev() {
     let temp = tempfile::tempdir().unwrap();
     succeeds(temp.path(), &["new", "soft-glow"]);
