@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use craft_plugin::{Item, PanelReply, Pointer, PointerPhase, Ui, UiEvent, UiEventKind, UiInput, Widget};
+use craft_plugin::{Item, Paint, PanelReply, Pointer, PointerPhase, Ui, UiEvent, UiEventKind, UiInput, Widget};
 use craft_plugin_host::Retained;
 use craft_plugin_ui::conformance::{Bare, theme};
 use craft_plugin_ui::draw;
@@ -130,4 +130,120 @@ fn plugin_ui_speed() {
     idle.finish(Ok(reply), first);
     assert_eq!((0..FRAMES).filter(|_| idle.start(SIZE, first).is_some()).count(), 0);
     println!("| idle | {FRAMES} frames | 0 events, 0 plugin calls | | asserted |");
+}
+
+const SHAPES: usize = 5_000;
+const MENUS: usize = 10;
+const CONTROL_ROWS: usize = 20;
+const IDLE_FRAMES: usize = 100;
+
+fn graph(input: &UiInput) -> PanelReply {
+    let mut ui = Ui::new(input);
+    ui.canvas("graph", SIZE, |canvas| {
+        for at in 0..SHAPES {
+            let x = (at % 100) as f32 * 6.0;
+            let y = (at / 100) as f32 * 18.0;
+            match at % 3 {
+                0 => canvas.rect([x, y], [x + 5.0, y + 12.0], Some(Paint::Surface), Some((Paint::Border, 1.0)), 2.0),
+                1 => canvas.circle([x + 2.5, y + 6.0], 2.0, Some(Paint::Accent), None),
+                _ => canvas.line(&[[x, y], [x + 5.0, y + 12.0]], Paint::Text, 1.0),
+            }
+        }
+    });
+    ui.reply()
+}
+
+fn menus(input: &UiInput) -> PanelReply {
+    let (mut amount, mut on) = (0.5, true);
+    let mut ui = Ui::new(input);
+    for section in 0..MENUS {
+        ui.menu(&format!("Menu {section}"), |menu| {
+            menu.item("Open");
+            menu.item("Close");
+        });
+        for _ in 0..9 {
+            ui.label("Label");
+            ui.slider("Amount", &mut amount, 0.0..=1.0);
+            ui.toggle("On", &mut on);
+        }
+        ui.weak("Hint");
+        ui.caption("Note");
+    }
+    ui.reply()
+}
+
+fn hover(id: u64, x: f32) -> UiEvent {
+    UiEvent { id, kind: UiEventKind::Pointer(Pointer::new([x, 4.0], PointerPhase::Hover)) }
+}
+
+fn drawn(reply: &PanelReply, now: Duration) -> Retained {
+    let mut retained = Retained::new();
+    assert!(retained.start(SIZE, now).is_some());
+    retained.finish(Ok(reply.clone()), now);
+    retained
+}
+
+#[test]
+#[ignore]
+fn plugin_ui_hover_cost() {
+    let input = UiInput { size: SIZE, ..Default::default() };
+    let now = Instant::now().elapsed();
+
+    let canvas = graph(&input);
+    let Some(Widget::Canvas { id, shapes, .. }) = canvas.widgets.first() else { panic!("a canvas") };
+    assert_eq!(shapes.len(), SHAPES);
+    let id = *id;
+    let encoded = serde_json::to_vec(&canvas).unwrap();
+    println!("| case | per | median | min of {RUNS} | note |");
+    println!("|---|---|---|---|---|");
+    row("a canvas build", "pass", measure(20, || drop(graph(&input))), &format!("{SHAPES} shapes"));
+    row(
+        "a canvas wire",
+        "encode+decode",
+        measure(20, || drop(serde_json::from_slice::<PanelReply>(&serde_json::to_vec(&canvas).unwrap()).unwrap())),
+        &format!("{} bytes", encoded.len()),
+    );
+    let mut retained = drawn(&canvas, now);
+    let mut x = 0.0;
+    row(
+        "a canvas host",
+        "hover call",
+        measure(20, || {
+            x += 1.0;
+            retained.push(vec![hover(id, x)], "");
+            let input = retained.start(SIZE, now).expect("a hover calls the panel");
+            let reply = graph(&input);
+            let bytes = serde_json::to_vec(&reply).unwrap();
+            retained.finish(Ok(serde_json::from_slice(&bytes).unwrap()), now);
+        }),
+        "push, start, build, encode, decode, finish",
+    );
+
+    let tree = menus(&input);
+    assert_eq!(count(&tree.widgets), MENUS * 30);
+    let mut slow = drawn(&tree, now);
+    slow.invalidate();
+    assert!(slow.start(SIZE, now).is_some());
+    row(
+        "b menus push",
+        "hover event",
+        measure(2_000, || {
+            x += 1.0;
+            slow.push(vec![hover(7, x)], "");
+        }),
+        &format!("{} widgets, {MENUS} menus, during a call", MENUS * 30),
+    );
+
+    let row_reply = PanelReply { widgets: menus(&input).widgets.into_iter().take(4).collect(), ..Default::default() };
+    let mut rows: Vec<Retained> = (0..CONTROL_ROWS).map(|_| drawn(&row_reply, now)).collect();
+    let calls = (0..IDLE_FRAMES).map(|_| rows.iter_mut().filter_map(|row| row.start(SIZE, now)).count()).sum::<usize>();
+    assert_eq!(calls, 0);
+    row(
+        "c control rows idle",
+        "frame",
+        measure(2_000, || {
+            rows.iter_mut().for_each(|row| assert!(row.start(SIZE, now).is_none()));
+        }),
+        &format!("{CONTROL_ROWS} rows, {calls} calls over {IDLE_FRAMES} idle frames"),
+    );
 }

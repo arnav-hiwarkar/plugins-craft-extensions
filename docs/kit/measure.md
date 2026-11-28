@@ -85,3 +85,31 @@ ignored by the check, so to accept a run copy it over the baseline:
 3. Commit with the reason: which change made the count move, and why the new number is right.
 
 Raise a count or change a digest only on purpose, with that reason in the commit message.
+
+## Panel UI cases
+
+`crates/plugin-ui/tests/bench.rs` holds two ignored tests that print a table: the minimum of 7 runs
+and the median. They run only on request:
+
+`cargo nextest run -p craft-plugin-ui --release plugin_ui_hover_cost --run-ignored only --no-capture`
+(and `plugin_ui_speed` for the older cases).
+
+| Case | Test | What it shows |
+|---|---|---|
+| (a) 5,000-shape canvas | `plugin_ui_hover_cost` | build, encode and decode, and one hover call through `Retained` (push, start, build, encode, decode, finish) |
+| (b) 300 widgets, 10 menus | `plugin_ui_hover_cost` | `Retained::push` of one hover event while a call is in flight |
+| (c) 20 custom-control rows | `plugin_ui_hover_cost` | 20 drawn surfaces asked to start for 100 idle frames; asserts 0 calls |
+| (d) idle panel, 100,000 rows | `plugin_ui_speed` | build, wire, host cycle, paint; asserts 0 idle calls |
+
+Relation kept: case (c) makes 0 calls over 100 idle frames. Wall times are for the owner's Mac and
+are trusted only from a quiet machine; the table below records the load they were taken at.
+
+| Case | per | min of 7 | note |
+|---|---|---|---|
+| (a) canvas build | pass | 74.2 us | 5,000 shapes |
+| (a) canvas wire | encode+decode | 3,391 us | 442,570 bytes |
+| (a) canvas host | hover call | 3,214 us | |
+| (b) menus push | hover event | 0.4 us | before menu ids moved to `finish` |
+| (c) control rows idle | frame | 0.1 us | 0 calls over 100 idle frames |
+
+Taken 2026-11-28 at load average 49 (not quiet), release build, before U3.
