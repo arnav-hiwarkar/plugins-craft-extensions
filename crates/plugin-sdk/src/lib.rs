@@ -40,7 +40,7 @@ pub mod prelude {
         PointerPhase, Press, Rect, Result, Root, Rows, Scene, Space, Taps, Task, TaskState, TaskStatus, TextStyle, Tool, ToolEvent, ToolEventKind,
         Topic, Ui, Value,
     };
-    pub use crate::{log, params};
+    pub use crate::{log, params, tr};
     pub use serde_json::{self, json};
 }
 
