@@ -374,6 +374,10 @@ impl StoreBackend {
 }
 
 impl Backend for StoreBackend {
+    fn generation(&self) -> u64 {
+        StoreBackend::generation(self)
+    }
+
     fn installed(&mut self) -> Vec<Plugin> {
         self.reload();
         let index = self.index().ok().map(|(index, _)| index);

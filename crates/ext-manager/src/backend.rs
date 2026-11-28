@@ -155,6 +155,10 @@ pub enum TextKind {
 /// The store, as the manager needs it. Calls are synchronous and may block, so a host runs them off the UI thread
 /// or accepts the pause; the model only ever reaches a backend through `Job::execute`.
 pub trait Backend {
+    /// A number that changes whenever someone changes the store. A backend that cannot tell keeps it at 0.
+    fn generation(&self) -> u64 {
+        0
+    }
     /// Every installed plugin, with revocations already applied to `card.revocation`.
     fn installed(&mut self) -> Vec<Plugin>;
     /// The catalogue, or why it could not be read.
