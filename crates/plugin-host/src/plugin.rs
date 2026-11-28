@@ -218,12 +218,18 @@ impl Default for Limits {
     }
 }
 
+struct Failed {
+    inputs: u64,
+    error: PluginError,
+}
+
 pub struct Plugin {
     manifest: Manifest,
     engine: Arc<Engine>,
     limits: Limits,
     contributions: Contributions,
     warned_gradients: Mutex<HashMap<String, u64>>,
+    failures: Mutex<HashMap<(String, u64), Failed>>,
 }
 
 struct NoHost;
@@ -265,7 +271,14 @@ impl Plugin {
     }
 
     fn described(manifest: Manifest, dir: &Path, engine: Arc<Engine>, limits: Limits) -> Result<Plugin, PluginError> {
-        let mut plugin = Plugin { manifest, engine, limits, contributions: Contributions::default(), warned_gradients: Mutex::default() };
+        let mut plugin = Plugin {
+            manifest,
+            engine,
+            limits,
+            contributions: Contributions::default(),
+            warned_gradients: Mutex::default(),
+            failures: Mutex::default(),
+        };
         let kept = plugin.engine.described().and_then(|reply| parse::<Contributions>(&reply).ok().filter(|found| found.check().is_ok()));
         plugin.contributions = match kept {
             Some(contributions) => contributions,
@@ -394,7 +407,55 @@ impl Plugin {
     /// When the host's call-off flag stops this call it returns `PluginError::Cancelled`. On that or any other error
     /// `pixels` is exactly as it was and no cache write of the call is kept; the journal's errors are untouched by a
     /// cancelled call.
+    ///
+    /// A failure is remembered for the effect instance (`cx.instance`): the same render is answered with that error
+    /// without running the plugin, until `cx`, `layout`, `area`, `pixels` or the plugin's cache change.
     pub fn render<H: Host>(
+        &self,
+        effect: &str,
+        cx: &RenderCx,
+        layout: &Layout,
+        area: Option<Rect>,
+        pixels: &mut Vec<Pixel>,
+        make_host: impl Fn() -> H + Sync,
+    ) -> Result<Rect, PluginError> {
+        let key = (effect.to_string(), cx.instance);
+        let inputs = |pixels: &[Pixel]| {
+            let mut hasher = DefaultHasher::new();
+            serde_json::to_vec(&(cx, layout, area)).unwrap_or_default().hash(&mut hasher);
+            self.cache_generation().hash(&mut hasher);
+            bytemuck::cast_slice::<Pixel, u8>(pixels).hash(&mut hasher);
+            hasher.finish()
+        };
+        let failures = || self.failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remembered = failures().get(&key).map(|failed| (failed.inputs, failed.error.clone()));
+        let before = remembered.map(|(failed, error)| (failed, error, inputs(pixels)));
+        if let Some((failed, error, now)) = &before
+            && failed == now
+        {
+            return Err(error.clone());
+        }
+        let rendered = self.render_once(effect, cx, layout, area, pixels, make_host);
+        match &rendered {
+            Ok(_) => {
+                failures().remove(&key);
+            }
+            Err(PluginError::Cancelled) => {}
+            Err(error) => {
+                let inputs = before.map_or_else(|| inputs(pixels), |(_, _, now)| now);
+                failures().insert(key, Failed { inputs, error: error.clone() });
+            }
+        }
+        rendered
+    }
+
+    /// Why the last render of this effect instance failed, until a render of it succeeds.
+    pub fn render_error(&self, effect: &str, instance: u64) -> Option<String> {
+        let failures = self.failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        failures.get(&(effect.to_string(), instance)).map(|failed| failed.error.to_string())
+    }
+
+    fn render_once<H: Host>(
         &self,
         effect: &str,
         cx: &RenderCx,
