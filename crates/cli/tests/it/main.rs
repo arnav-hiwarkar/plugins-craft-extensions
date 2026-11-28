@@ -231,7 +231,7 @@ fn check_rejects_symlinked_fixture_directories_and_baselines() {
     }
 }
 
-const KIT: &str = "https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta";
+const KIT: &str = "https://github.com/arnav-hiwarkar/plugins-craft-extensions";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 const NEXT: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
@@ -300,6 +300,21 @@ fn a_craft_libs_url_fails() {
     let libs = "https://github.com/arnav-hiwarkar/craft-libs-plugin-beta";
     kit_tree(dir.path(), libs, &format!("rev = \"{REV}\""), &format!("rev={REV}#{REV}"));
     check_fails(dir.path(), &["pin", "--check"], &format!("kit crate from {libs}"));
+}
+
+#[test]
+fn the_old_beta_url_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let beta = "https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta";
+    kit_tree(dir.path(), beta, &format!("rev = \"{REV}\""), &format!("rev={REV}#{REV}"));
+    check_fails(dir.path(), &["pin", "--check"], &format!("kit crate from {beta}; move it to {KIT}"));
+}
+
+#[test]
+fn a_rev_that_is_not_a_commit_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("Cargo.toml"), &format!("[dependencies]\ncraft-plugin = {{ git = \"{KIT}\", rev = \"unknown\" }}\n"));
+    check_fails(dir.path(), &["pin", "--check"], "craft-plugin rev `unknown` is not a full 40-character lowercase hex commit");
 }
 
 #[test]

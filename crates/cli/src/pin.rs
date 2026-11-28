@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, TableLike, value};
 
-pub const KIT_URL: &str = "https://github.com/arnav-hiwarkar/craft-extensions-plugin-beta";
+pub const KIT_URL: &str = "https://github.com/arnav-hiwarkar/plugins-craft-extensions";
 const SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const SKIPPED: [&str; 3] = ["target", ".git", "node_modules"];
+const COMMIT: &str = "a full 40-character lowercase hex commit";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
@@ -64,7 +65,7 @@ pub fn check(roots: &[PathBuf]) -> Result<Pin, String> {
     }
     for (path, pin) in &found {
         if pin.url != KIT_URL {
-            problems.push(format!("{}: kit crate from {} instead of {KIT_URL}", path.display(), pin.url));
+            problems.push(format!("{}: kit crate from {}; move it to {KIT_URL}", path.display(), pin.url));
         }
     }
     if let Some((first_path, first)) = found.first() {
@@ -82,8 +83,8 @@ pub fn check(roots: &[PathBuf]) -> Result<Pin, String> {
 }
 
 pub fn bump(root: &Path, rev: &str) -> Result<Vec<PathBuf>, String> {
-    if rev.len() != 40 || !rev.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
-        return Err(format!("`{rev}` is not a full 40-character lowercase hex commit"));
+    if !is_commit(rev) {
+        return Err(format!("`{rev}` is not {COMMIT}"));
     }
     let (manifests, _) = files(root)?;
     let mut rewritten = Vec::new();
@@ -145,6 +146,10 @@ fn stale_locks(root: &Path, rev: &str) -> Result<Vec<(PathBuf, String)>, String>
     Ok(stale)
 }
 
+fn is_commit(rev: &str) -> bool {
+    rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn is_kit(name: &str) -> bool {
     name.starts_with("craft-plugin") || name.starts_with("craft-ext-")
 }
@@ -162,6 +167,9 @@ fn manifest_pin(name: &str, dep: Option<&mut dyn TableLike>) -> Result<Option<Pi
         }
     }
     let rev = dep.get("rev").and_then(Item::as_str).ok_or_else(|| format!("{name} has no rev"))?;
+    if !is_commit(rev) {
+        return Err(format!("{name} rev `{rev}` is not {COMMIT}"));
+    }
     Ok(Some(Pin { url: url.to_owned(), rev: rev.to_owned() }))
 }
 
