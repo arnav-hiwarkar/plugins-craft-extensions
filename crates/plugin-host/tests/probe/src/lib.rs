@@ -491,6 +491,7 @@ impl Effect for HostKernels {
             "hsl range mask",
             "splat",
             "flow",
+            "posterize map",
         ];
         let modes = ["over", "add", "subtract", "multiply", "screen", "overlay", "darken", "lighten", "difference", "screen hdr"];
         EffectSpec::new("host-kernels", "Host Kernels", "Probe")
@@ -586,6 +587,14 @@ impl Effect for HostKernels {
                     .pass(PlanPass::flow(source, moved, flow))
                     .pass(PlanPass::warp(moved, flow, output, [1.0, 1.0]))
             }
+            34 => plan.pass(PlanPass::map(
+                source,
+                output,
+                Map::build(|m| {
+                    let p = m.src();
+                    ((p * 4.0 + 0.5).floor() / 4.0).rgb_with_alpha_of(p)
+                }),
+            )),
             _ => {
                 let quarter = frame.map(|side| side.div_ceil(4));
                 let (small, blurred) = (plan.scratch(quarter), plan.scratch(quarter));

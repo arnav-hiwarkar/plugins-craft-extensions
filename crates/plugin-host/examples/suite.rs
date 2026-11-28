@@ -51,6 +51,7 @@ const CASES: &[Case] = &[
         params: &[("kernel", 14.0), ("mode", 0.0)],
         run: Run::Lowered,
     },
+    Case { name: "map-1080p", effect: "host-kernels", size: [1920, 1080], threads: 1, params: &[("kernel", 34.0), ("mode", 0.0)], run: Run::Frame },
     Case {
         name: "sparse-generator-4k",
         effect: "sprite",
@@ -267,7 +268,9 @@ fn main() -> ExitCode {
     let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).map(PathBuf::from);
     let scratch = tempfile::tempdir().unwrap();
     let bundle = bundle(scratch.path(), &probe_wasm());
-    let measured: Vec<(&Case, Measured)> = CASES.iter().map(|case| (case, measure(case, &bundle, scratch.path()))).collect();
+    let only: Vec<&str> = args.iter().zip(args.iter().skip(1)).filter(|(flag, _)| *flag == "--case").map(|(_, name)| name.as_str()).collect();
+    let measured: Vec<(&Case, Measured)> =
+        CASES.iter().filter(|case| only.is_empty() || only.contains(&case.name)).map(|case| (case, measure(case, &bundle, scratch.path()))).collect();
     println!("{:<28} {:>8} {:>10} {:>12} {:>12} {:>17}", "case", "threads", "ms", "to plugin", "from plugin", "pixels");
     for (case, got) in &measured {
         println!(

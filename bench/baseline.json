@@ -126,6 +126,9 @@
       "pixels": "ff94c0152f81dcf5",
       "threads": 1
     },
+    "map-1080p": {
+      "pending": true
+    },
     "neighbourhood-bands-1080p": {
       "counters": {
         "bytes_from_plugin": 33177746,
