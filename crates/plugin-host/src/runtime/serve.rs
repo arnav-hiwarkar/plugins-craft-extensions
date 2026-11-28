@@ -4,10 +4,10 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use craft_plugin::{AudioDesc, AuxDesc, Channel, FileError, HostCall, ImageDesc, LogLevel, MAX_DATA_VALUE, Outcome, Permission, Pixel, Root};
+use craft_plugin::{AudioDesc, AuxDesc, Channel, FileError, HostCall, ImageDesc, LogLevel, MAX_DATA_VALUE, Outcome, Permission, Pixel, Root, Words};
 use same_file::Handle;
 use serde_json::{Value, json};
 
@@ -28,6 +28,7 @@ pub(crate) struct Identity {
     pub picked: Mutex<Vec<Picked>>,
     pub images: Images,
     pub journal: crate::journal::Journal,
+    pub words: OnceLock<Words>,
 }
 
 pub(crate) struct Picked {
@@ -77,6 +78,10 @@ impl Picked {
 }
 
 impl Identity {
+    pub fn text(&self, marked: String) -> String {
+        self.words.get().and_then(|words| words.text(&marked)).unwrap_or(marked)
+    }
+
     pub fn picked(&self, path: &str, write: bool) -> bool {
         self.picked.lock().is_ok_and(|picked| picked.iter().any(|chosen| chosen.matches(Path::new(path), write)))
     }
@@ -281,7 +286,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             plain(Value::Null)
         }
         HostCall::Notify { message } => {
-            cx.host.notify(&message);
+            cx.host.notify(&cx.plugin.text(message));
             plain(Value::Null)
         }
         HostCall::Command { id, params } => cx.host.command(&id, params).map(|value| (value, Bulk::None)),
@@ -364,7 +369,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         },
         HostCall::Progress { fraction, message } => {
             let task = cx.task.as_ref().ok_or("only a task reports progress; run the work with host::start so it is a task")?;
-            task.progress(fraction, message).map(|()| (Value::Null, Bulk::None))
+            task.progress(fraction, cx.plugin.text(message)).map(|()| (Value::Null, Bulk::None))
         }
         HostCall::Frame { request } => image(Some(cx.host.frame(&request)?)),
         HostCall::Audio { request } => {
@@ -381,13 +386,17 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             }
             plain(json!(chosen.map(|path| path.to_string_lossy().into_owned())))
         }
-        HostCall::Form { form } => {
+        HostCall::Form { mut form } => {
             form.check()?;
+            if let Some(words) = cx.plugin.words.get() {
+                form.localise(words);
+            }
             let started = Instant::now();
             let answer = cx.host.form(&form);
             cx.paused += started.elapsed();
             plain(json!(answer?.map(|values| form.answer(values)).transpose()?))
         }
+        HostCall::Locale => plain(json!(crate::locale::locale())),
         HostCall::CommandState { command, enabled, checked } => cx.host.command_state(&command, enabled, checked).map(|()| (Value::Null, Bulk::None)),
         HostCall::ShowPanel { panel, instance } => cx.host.panel(&panel, instance.as_deref(), true).map(|()| (Value::Null, Bulk::None)),
         HostCall::ClosePanel { panel, instance } => cx.host.panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None)),
@@ -572,6 +581,7 @@ mod tests {
             picked: Mutex::new(Vec::new()),
             images: Images::new(IMAGE_BUDGET),
             journal: Default::default(),
+            words: Default::default(),
         }
     }
 

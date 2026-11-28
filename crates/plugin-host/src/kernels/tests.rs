@@ -1,6 +1,10 @@
-use craft_plugin::{BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Measure, Negatives, Pixel, Plan, PlanImage, PlanPass, Taps};
+use std::sync::Arc;
 
-use super::{Image, Lowered, Ref, Step, StepImage, blur_taps, lower, run, run_fused, stamp, steps};
+use craft_plugin::{
+    BlendMode, BlurShape, Dab, Encoding, Filter, HostKernel, Layout, Measure, Negatives, Pixel, Plan, PlanData, PlanImage, PlanPass, Taps,
+};
+
+use super::{GpuProgram, GpuSlot, Image, Lowered, Ref, Step, StepImage, blur_taps, lower, run, run_fused, stamp, steps};
 
 const SIZE: [u32; 2] = [37, 23];
 
@@ -869,4 +873,75 @@ fn a_flow_stops_between_its_steps_when_called_off() {
     let finished = run(&HostKernel::Flow { levels: 4, radius: 3, iterations: 2 }, image, Some(image), size, &mut out, &stop);
     let steps = super::flow::flow_steps(size, 4, 2).0.len();
     assert!(!finished && checks.into_inner() < steps, "the flow ran on after being called off");
+}
+
+const PADDED: [u32; 2] = [SIZE[0] + 4, SIZE[1] + 6];
+
+fn program_plan() -> Plan {
+    let mut plan = Plan::new();
+    let soft = plan.scratch(PADDED);
+    let picture = plan.texture("paper", [4, 4]);
+    plan.buffer(PlanData::Cache("mesh".to_string()));
+    plan.buffer(PlanData::Floats(vec![0.5; 3]));
+    plan.pass(PlanPass::blur(PlanImage::Source, soft, [2.0; 2]))
+        .pass(PlanPass::to_linear(soft, soft))
+        .pass(PlanPass::to_srgb(soft, soft))
+        .pass(PlanPass { aux: Some(picture), ..PlanPass::new("tint", soft, PlanImage::Output) })
+}
+
+fn from_layout(plan: Plan, reads_other_frames: bool, cached: &[&str]) -> Result<Option<GpuProgram>, String> {
+    let layout = Layout { padding: [1, 2, 3, 4], gpu: Some(plan), ..Layout::default() };
+    GpuProgram::from_layout(layout, SIZE, reads_other_frames, |key| cached.contains(&key).then(|| Arc::from(key.as_bytes())))
+}
+
+#[test]
+fn program_from_layout_matches_lowering() {
+    let plan = program_plan();
+    let (lowered, temps) = lower(&plan, PADDED);
+    let program = from_layout(plan.clone(), false, &["mesh", "paper"]).unwrap().unwrap();
+    let soft = GpuSlot::Scratch(0);
+    let temp = GpuSlot::Scratch(plan.images.len());
+    let table: Vec<(&str, GpuSlot, Option<GpuSlot>, GpuSlot, bool)> =
+        program.passes.iter().map(|pass| (pass.kernel.as_str(), pass.src, pass.aux, pass.out, pass.host.is_some())).collect();
+    assert_eq!(
+        table,
+        [
+            ("craft_convolve_x", GpuSlot::Source, None, temp, true),
+            ("craft_convolve_y", temp, None, soft, true),
+            ("craft_pointwise", soft, None, soft, true),
+            ("tint", soft, Some(GpuSlot::Texture(0)), GpuSlot::Output, false),
+        ]
+    );
+    assert_eq!(program.passes.len(), lowered.len());
+    assert_eq!(program.images, plan.images.iter().copied().chain(temps).collect::<Vec<_>>());
+    assert_eq!(program.padding, [1, 2, 3, 4]);
+    let names: Vec<&str> = program.buffers.iter().map(|buffer| buffer.name.as_str()).collect();
+    assert_eq!(names, ["mesh", "#1"]);
+    assert_eq!(program.buffers[1].bytes.len(), 3 * size_of::<f32>());
+    assert_eq!(program.textures.iter().map(|texture| (texture.name.as_str(), texture.size)).collect::<Vec<_>>(), [("paper", [4, 4])]);
+}
+
+#[test]
+fn a_missing_cache_key_names_the_key() {
+    let missing_texture = from_layout(program_plan(), false, &["mesh"]).unwrap_err();
+    assert!(missing_texture.contains("\"paper\""), "{missing_texture}");
+    let missing_buffer = from_layout(program_plan(), false, &["paper"]).unwrap_err();
+    assert!(missing_buffer.contains("\"mesh\""), "{missing_buffer}");
+}
+
+#[test]
+fn sources_without_reads_other_frames_are_refused() {
+    let mut plan = Plan::new();
+    let earlier = plan.source_at(-1.0);
+    let plan = plan.pass(PlanPass::blend_images(PlanImage::Source, earlier, PlanImage::Output, BlendMode::Over, 0.5));
+    let refused = from_layout(plan.clone(), false, &[]).unwrap_err();
+    assert!(refused.contains("reads_other_frames"), "{refused}");
+    let program = from_layout(plan, true, &[]).unwrap().unwrap();
+    assert_eq!(program.passes[0].aux, Some(GpuSlot::SourceAt(0)));
+    assert_eq!(program.sources, [-1.0]);
+}
+
+#[test]
+fn a_layout_without_a_gpu_plan_has_no_program() {
+    assert_eq!(GpuProgram::from_layout(Layout::default(), SIZE, false, |_| None), Ok(None));
 }

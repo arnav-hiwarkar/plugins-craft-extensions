@@ -14,6 +14,7 @@ use craft_plugin_host::{Access, AuxPlanes, Bundle, Host, Limits, Memo, Pixels, P
 use serde_json::{Value, json};
 
 mod caps;
+mod lifecycle;
 mod package;
 mod render_cx;
 mod testing;

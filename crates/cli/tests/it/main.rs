@@ -60,9 +60,19 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     assert_eq!(packed, WASM);
 }
 
+fn with_simd(module: &[u8]) -> Vec<u8> {
+    let mut section = vec![15];
+    section.extend_from_slice(b"target_features\x01+\x07simd128");
+    let mut module = module.to_vec();
+    module.push(0);
+    module.push(u8::try_from(section.len()).unwrap());
+    module.extend_from_slice(&section);
+    module
+}
+
 fn fixture(dir: &Path, manifest: &str) {
     fs::write(dir.join("plugin.json"), manifest).unwrap();
-    fs::write(dir.join("shared.wasm"), WASM).unwrap();
+    fs::write(dir.join("shared.wasm"), with_simd(WASM)).unwrap();
 }
 
 #[test]
@@ -74,6 +84,11 @@ fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("fixture compare: no fixtures to bless"), "{error}");
+    fs::write(dir.path().join("shared.wasm"), WASM).unwrap();
+    let output = invoke(dir.path(), &["check"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("plugin `test.shared`, bundle, load: `shared.wasm` was built without simd128"), "{error}");
     fs::write(dir.path().join("shared.wasm"), b"broken wasm").unwrap();
     let output = invoke(dir.path(), &["check"]);
     assert!(!output.status.success());
@@ -119,6 +134,7 @@ fn build_packages_the_wasm_artifact_reported_by_cargo() {
     fs::write(&cargo, r#"#!/bin/sh
 test "$1|$2|$3|$4|$5|$6|$7" = "build|--target|wasm32-unknown-unknown|--release|--lib|--message-format=json-render-diagnostics|--manifest-path" || exit 2
 test "$8" = "$PWD/Cargo.toml" || exit 3
+case "$CARGO_ENCODED_RUSTFLAGS" in *target-feature=+simd128,*) ;; *) exit 4 ;; esac
 cat "$CRAFT_EXT_TEST_CARGO_REPORT"
 "#).unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();

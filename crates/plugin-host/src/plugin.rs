@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -12,6 +13,7 @@ use craft_plugin::{
     Call, Contributions, FrameDesc, HookKind, HookReply, Layout, LogLevel, Manifest, Outcome, Permission, Pixel, Plan, PlanImage, PlanPass, Rect,
     RenderCx, Rendered, TaskState, Value, Window,
 };
+use craft_plugin::{ControlsReply, Overlay, PanelReply};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 
@@ -273,7 +275,8 @@ impl Plugin {
             }
         };
         plugin.engine.know_tasks(plugin.contributions.tasks.iter().map(|task| task.id.clone()).collect());
-        let unread = crate::locale::localise(&plugin.manifest, dir, &mut plugin.contributions);
+        let (words, unread) = crate::locale::localise(&plugin.manifest, dir, &mut plugin.contributions);
+        plugin.engine.keep_words(words);
         plugin.contributions.warnings().into_iter().chain(unread).for_each(|warning| plugin.warn(warning));
         Ok(plugin)
     }
@@ -351,7 +354,7 @@ impl Plugin {
         self.contributions.effects.iter().any(|spec| spec.id == effect && spec.is_identity(params))
     }
 
-    pub fn call<R: DeserializeOwned>(&self, call: &Call, pixels: Option<&mut [Pixel]>, host: &mut dyn Host) -> Result<R, PluginError> {
+    pub fn call<R: DeserializeOwned + 'static>(&self, call: &Call, pixels: Option<&mut [Pixel]>, host: &mut dyn Host) -> Result<R, PluginError> {
         if matches!(call, Call::Render { .. }) {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
@@ -362,7 +365,7 @@ impl Plugin {
     /// [`Plugin::call`] whose cache writes and removals go to `memo` instead of the plugin's
     /// cache: [`Plugin::cached_in`] reads them back, and [`Plugin::keep`] makes them visible
     /// to every later call.
-    pub fn call_staged<R: DeserializeOwned>(&self, call: &Call, host: &mut dyn Host, memo: &Memo) -> Result<R, PluginError> {
+    pub fn call_staged<R: DeserializeOwned + 'static>(&self, call: &Call, host: &mut dyn Host, memo: &Memo) -> Result<R, PluginError> {
         if matches!(call, Call::Render { .. }) {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
@@ -739,15 +742,32 @@ impl Plugin {
         Ok(())
     }
 
-    fn exchange<R: DeserializeOwned>(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<R, PluginError> {
+    fn exchange<R: DeserializeOwned + 'static>(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<R, PluginError> {
         let renders = matches!(call, Call::Render { .. } | Call::Pass { .. });
         if renders && called_off(host) {
             return Err(PluginError::Cancelled);
         }
         let seen = self.engine.journal().latest();
-        let answered = self.answer(call, io, host, memo).and_then(|reply| parse(&reply));
+        let answered = self.answer(call, io, host, memo).and_then(|reply| parse(&reply)).map(|mut reply| {
+            self.localise(&mut reply);
+            reply
+        });
         let answered = answered.map_err(|error| if renders && called_off(host) { PluginError::Cancelled } else { error });
         self.logged(call, seen, answered)
+    }
+
+    fn localise<R: 'static>(&self, reply: &mut R) {
+        let Some(words) = self.engine.words() else { return };
+        let reply: &mut dyn Any = reply;
+        if let Some(panel) = reply.downcast_mut::<PanelReply>() {
+            panel.localise(words);
+        } else if let Some(controls) = reply.downcast_mut::<ControlsReply>() {
+            controls.localise(words);
+        } else if let Some(overlay) = reply.downcast_mut::<Overlay>() {
+            overlay.localise(words);
+        } else if let Some(hook) = reply.downcast_mut::<HookReply>() {
+            hook.localise(words);
+        }
     }
 
     fn logged<R>(&self, call: &Call, seen: u64, answered: Result<R, PluginError>) -> Result<R, PluginError> {

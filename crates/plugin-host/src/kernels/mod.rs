@@ -2,6 +2,7 @@ mod flow;
 mod fuse;
 mod gpu;
 mod pointwise;
+mod program;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use rayon::prelude::*;
 pub use fuse::{Fused, Op, Ref, Step, steps};
 pub(crate) use fuse::{live_after, run as run_fused};
 pub use gpu::{GpuStep, Lowered, StepImage, lower};
+pub use program::{GpuBytes, GpuDraw, GpuPass, GpuPicture, GpuProgram, GpuSlot};
 
 const CLEAR: Pixel = [0.0; 4];
 const MIN_TASK_PIXELS: usize = 16 * 1024;
