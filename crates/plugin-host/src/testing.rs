@@ -470,7 +470,7 @@ impl Host for TestHost<'_> {
 
     fn data(&mut self, _plugin: &str, place: Place, key: &str) -> Result<Option<Vec<u8>>, String> {
         let recorder = self.recorder.lock().map_err(|_| "the test host panicked earlier")?;
-        Ok(recorder.data.iter().find(|(at, _)| *at == own(place)).and_then(|(_, keys)| keys.get(key).cloned()))
+        Ok(recorder.data.iter().find(|(at, _)| *at == own(place)).and_then(|(_, keys)| keys.get(key)).map(|value| value.to_vec()))
     }
 
     fn set_data(&mut self, _plugin: &str, place: Place, key: &str, value: Option<Vec<u8>>) -> Result<(), String> {
@@ -481,7 +481,7 @@ impl Host for TestHost<'_> {
             recorder.data.push((place, crate::data::Data::new()));
         }
         let keys = recorder.data.iter_mut().find(|(at, _)| *at == place).map(|(_, keys)| keys).ok_or("the test host lost a place")?;
-        crate::data::write(keys, elsewhere, key, value)
+        crate::data::write(keys, elsewhere, key, value.map(Into::into))
     }
 
     fn doc_read(&mut self, reads: &[craft_plugin::doc::DocRead]) -> Result<Vec<craft_plugin::doc::DocInfo>, String> {

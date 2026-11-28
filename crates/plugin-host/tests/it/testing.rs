@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use craft_plugin::{Channel, MaskMode, MaskPath, Overlay, PanelPlace, Place, Shape, ToolEventKind, UiEventKind, Value};
+use craft_plugin::{Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Shape, ToolEventKind, UiEventKind, Value};
 use craft_plugin_host::AuxPlanes;
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
 
@@ -202,7 +202,7 @@ fn the_test_host_refuses_what_the_app_refuses_and_fixtures_can_fail() {
     for n in 0..craft_plugin::MAX_DATA_KEYS {
         plugin.set_data(Place::Layer(3), &format!("k{n}"), &[]).unwrap();
     }
-    assert!(plugin.set_data(Place::Layer(3), "one-more", &[]).unwrap_err().contains("64 keys"));
+    assert!(plugin.set_data(Place::Layer(3), "one-more", &[]).unwrap_err().contains("1024 keys"));
     plugin.set_data(Place::Layer(4), "one-more", &[]).unwrap();
     assert!(plugin.task("frame", json!({"time": 0.0, "scale": 0.0})).unwrap_err().contains("scale above 0"));
     assert!(plugin.task("frame", json!({"time": 0.0, "scale": 1.0, "source": true})).unwrap_err().contains("names its layer"));
@@ -488,4 +488,21 @@ fn the_app_panel_takes_its_own_keys_and_panel_menu_picks_and_records_the_command
     panel.send("Disable Probe Action", UiEventKind::Bool(false)).unwrap();
     let state = |enabled: bool| craft_plugin_host::testing::CommandState { command: "app-act".into(), enabled, checked: Some(enabled) };
     assert_eq!(plugin.command_states(), [state(false), state(true)]);
+}
+
+#[test]
+fn a_16_mib_value_is_stored_and_a_larger_one_is_refused_with_its_size() {
+    let (dir, bundle) = bundle(Kind::Wasm, &["document.read", "document.write"]);
+    let plugin = TestPlugin::load(&bundle).unwrap();
+    let write = |size: usize| {
+        let request = json!({"place": "project", "key": "track", "size": size});
+        std::fs::write(dir.path().join("data.json"), request.to_string()).unwrap();
+        plugin.command("data")
+    };
+    write(16 << 20).unwrap();
+    let kept = plugin.data(Place::Project, "track").unwrap();
+    assert_eq!((kept.len(), kept.iter().all(|byte| *byte == b'x')), (MAX_DATA_VALUE, true));
+    let refused = write((16 << 20) + 1).unwrap_err();
+    assert!(refused.contains("16777217 bytes") && refused.contains("at most 16384 KiB"), "{refused}");
+    assert_eq!(plugin.data(Place::Project, "track").map(|value| value.len()), Some(MAX_DATA_VALUE));
 }

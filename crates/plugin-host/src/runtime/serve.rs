@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(refused(set, 256 << 10), None);
         assert_eq!(
             refused(set, usize::MAX).unwrap(),
-            r#"{"err":"`track` would hold 18446744073709551615 bytes, and one data value holds at most 256 KiB; split it over several keys or keep it in a file under Root::Data"}"#
+            r#"{"err":"`track` would hold 18446744073709551615 bytes, and one data value holds at most 16384 KiB; split it over several keys or keep it in a file under Root::Data"}"#
         );
         assert_eq!(refused(r#"{"call":"upload_image","key":"k","width":2,"height":3}"#, 24), None);
         assert_eq!(

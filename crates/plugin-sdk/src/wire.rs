@@ -1629,10 +1629,10 @@ impl Form {
     }
 }
 
-pub const MAX_DATA_KEYS: usize = 64;
+pub const MAX_DATA_KEYS: usize = 1024;
 pub const MAX_DATA_KEY: usize = 256;
-pub const MAX_DATA_VALUE: usize = 256 << 10;
-pub const MAX_DATA_PER_PLUGIN: usize = 4 << 20;
+pub const MAX_DATA_VALUE: usize = 16 << 20;
+pub const MAX_DATA_PER_PLUGIN: usize = 256 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
