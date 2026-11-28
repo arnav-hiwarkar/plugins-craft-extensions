@@ -358,7 +358,7 @@ mod tests {
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(
             plugin.join("plugin.json"),
-            r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.0.0","entry":{"wasm":"glow.wasm"},"apps":{"effectcraft":">=0.1"}}"#,
+            r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.0.0","api":3,"entry":{"wasm":"glow.wasm"},"apps":{"effectcraft":">=0.1"}}"#,
         )
         .unwrap();
         std::fs::write(plugin.join("glow.wasm"), b"\0asm\x01\0\0\0").unwrap();
@@ -407,7 +407,7 @@ mod tests {
     fn install_from_a_file_then_enable_per_app() {
         let suite = TempDir::new().unwrap();
         let source = TempDir::new().unwrap();
-        let manifest = r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.0.0","entry":{"wasm":"glow.wasm"}}"#;
+        let manifest = r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.0.0","api":3,"entry":{"wasm":"glow.wasm"}}"#;
         std::fs::write(source.path().join("plugin.json"), manifest).unwrap();
         std::fs::write(source.path().join("glow.wasm"), b"\0asm\x01\0\0\0").unwrap();
         let s = suite.path().to_str().unwrap();

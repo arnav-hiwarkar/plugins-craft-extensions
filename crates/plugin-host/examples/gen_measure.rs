@@ -1,8 +1,9 @@
+use craft_plugin::RasterCall;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use craft_plugin::{Call, FrameDesc, Layout, Pixel, RenderCx, Value, Window, native_target};
+use craft_plugin::{Call, FrameDesc, Layout, Pixel, RasterCx, Value, Window, native_target};
 use craft_plugin_host::{Bundle, Host, Limits, Plugin};
 use serde_json::json;
 use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc};
@@ -27,13 +28,19 @@ fn plugin(wasm: bool) -> Plugin {
     let _ = std::fs::remove_file(dir.join(&file));
     std::fs::copy(built.join(&file), dir.join(&file)).unwrap();
     let entry = if wasm { json!({"wasm": file}) } else { json!({"native": {native_target(): file}}) };
-    let manifest = json!({"id": "bench.gen-measure", "name": "Gen Measure", "version": "1", "entry": entry});
+    let manifest = json!({"id": "bench.gen-measure", "name": "Gen Measure", "version": "1.0.0", "api": 3, "entry": entry});
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     Plugin::load(&Bundle::open(&dir).unwrap(), Default::default(), dir.with_extension("data"), Limits::default()).unwrap()
 }
 
-fn cx(whole: bool, drawn: bool) -> RenderCx {
-    let mut cx = RenderCx { size: SIZE, scale: 1.0, frame_rate: 24.0, layer_size: [f64::from(SIZE[0]), f64::from(SIZE[1])], ..Default::default() };
+fn cx(whole: bool, drawn: bool) -> RasterCx {
+    let mut cx = RasterCx {
+        size: SIZE,
+        scale: 1.0,
+        time: Some(craft_plugin::TimeCx { frame_rate: 24.0, ..Default::default() }),
+        layer_size: [f64::from(SIZE[0]), f64::from(SIZE[1])],
+        ..Default::default()
+    };
     cx.params.insert("whole".into(), Value::Bool(whole));
     cx.params.insert("drawn".into(), Value::Bool(drawn));
     cx
@@ -140,7 +147,7 @@ impl Sandboxed {
         let (width, height) = (SIZE[0], SIZE[1]);
         let input = whole.then_some(Window { size: SIZE, first_row: 0, rows: height });
         let frame = FrameDesc { width, height, origin: [0, 0], input, spread: false };
-        let request = serde_json::to_vec(&Call::Render { effect: "sprite".into(), cx: cx(whole, false), frame }).unwrap();
+        let request = serde_json::to_vec(&Call::Raster(RasterCall::Render { effect: "sprite".into(), cx: cx(whole, false), frame })).unwrap();
         let frame_bytes = width as usize * height as usize * size_of::<Pixel>();
         let staged = if whole { 2 * frame_bytes } else { frame_bytes };
         Sandboxed { guest: Guest::new(staged), whole, request, input: layer(), frame_bytes }

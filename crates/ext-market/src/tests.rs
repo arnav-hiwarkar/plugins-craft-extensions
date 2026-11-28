@@ -338,7 +338,7 @@ fn a_download_whose_manifest_names_another_plugin_or_version_is_refused() {
     let archive = dir.path().join("glow.craftplugin");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
     zip.start_file("plugin.json", zip::write::SimpleFileOptions::default()).unwrap();
-    zip.write_all(br#"{"id":"io.github.mallory.glow","name":"Glow","version":"1.0.0","entry":{"wasm":"glow.wasm"}}"#).unwrap();
+    zip.write_all(br#"{"id":"io.github.mallory.glow","name":"Glow","version":"1.0.0","api":3,"entry":{"wasm":"glow.wasm"}}"#).unwrap();
     zip.finish().unwrap();
     let wrong_id = checked_manifest(&archive, "io.github.alice.glow", &Version::parse("1.0.0").unwrap()).unwrap_err();
     assert_eq!(wrong_id, "the download is io.github.mallory.glow 1.0.0, not io.github.alice.glow 1.0.0");

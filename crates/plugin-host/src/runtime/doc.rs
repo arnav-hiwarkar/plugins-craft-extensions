@@ -1,3 +1,4 @@
+use craft_plugin::DocHostCall;
 use craft_plugin::doc::{DocEdit, DocInfo, DocMade, DocOp, DocRead};
 use craft_plugin::{HostCall, Permission};
 
@@ -7,7 +8,7 @@ pub(super) fn access(call: &HostCall, host: &dyn Host, origin: Origin) -> Access
     if origin == Origin::Render {
         return Access::Refused("an effect cannot read or edit the document while it renders; do it from a command, panel or task".into());
     }
-    let HostCall::DocEdit { edit } = call else { return Access::Needs(vec![Permission::DocumentRead]) };
+    let HostCall::Doc(DocHostCall::Edit { edit }) = call else { return Access::Needs(vec![Permission::DocumentRead]) };
     let mut needed = vec![Permission::DocumentWrite];
     for (at, op) in edit.ops.iter().enumerate() {
         let DocOp::Command { id, params } = op else { continue };

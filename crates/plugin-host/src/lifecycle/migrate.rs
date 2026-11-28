@@ -131,7 +131,7 @@ mod tests {
     fn data_bundle(dir: &Path, id: &str) -> PathBuf {
         let bundle = dir.join(id);
         fs::create_dir_all(&bundle).unwrap();
-        let manifest = format!(r#"{{"id": "{id}", "name": "Looks", "version": "1.0.0", "contributes": {{"luts": ["a.cube"]}}}}"#);
+        let manifest = format!(r#"{{"id": "{id}", "name": "Looks", "version": "1.0.0", "api": 3, "contributes": {{"luts": ["a.cube"]}}}}"#);
         fs::write(bundle.join("plugin.json"), manifest).unwrap();
         fs::write(bundle.join("a.cube"), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
         bundle

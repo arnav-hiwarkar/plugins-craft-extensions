@@ -1,9 +1,10 @@
+use craft_plugin::RasterCall;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use craft_plugin::{Call, Layout, Pixel, Rect, RenderCx, Value};
+use craft_plugin::{Call, Layout, Pixel, RasterCx, Rect, Value};
 use craft_plugin_host::testing::probe_dir;
 use craft_plugin_host::{Bundle, Counters, Host, Limits, Plugin, kernels};
 use serde_json::{Map, json};
@@ -81,7 +82,7 @@ fn bundle(scratch: &Path, wasm: &Path) -> PathBuf {
     let dir = scratch.join("probe");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(wasm, dir.join("probe.wasm")).unwrap();
-    let manifest = json!({"id": "bench.probe", "name": "Probe", "version": "1.0.0", "entry": {"wasm": "probe.wasm"}});
+    let manifest = json!({"id": "bench.probe", "name": "Probe", "version": "1.0.0", "api": 3, "entry": {"wasm": "probe.wasm"}});
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     dir
 }
@@ -114,10 +115,15 @@ fn padded(pixels: &[Pixel], size: [u32; 2], padding: [u32; 4]) -> Vec<Pixel> {
 
 fn frame(plugin: &Plugin, case: &Case) -> (Rect, Vec<Pixel>) {
     let size = case.size;
-    let mut cx =
-        RenderCx { size, scale: 1.0, time: 1.25, frame_rate: 24.0, layer_size: [f64::from(size[0]), f64::from(size[1])], ..Default::default() };
+    let mut cx = RasterCx {
+        size,
+        scale: 1.0,
+        time: Some(craft_plugin::TimeCx { time: 1.25, frame_rate: 24.0, ..Default::default() }),
+        layer_size: [f64::from(size[0]), f64::from(size[1])],
+        ..Default::default()
+    };
     cx.params = case.params.iter().map(|(id, value)| (id.to_string(), Value::Number(*value))).collect();
-    let layout: Layout = plugin.call(&Call::Layout { effect: case.effect.into(), cx: cx.clone() }, None, &mut NoHost).unwrap();
+    let layout: Layout = plugin.call(&Call::Raster(RasterCall::Layout { effect: case.effect.into(), cx: cx.clone() }), None, &mut NoHost).unwrap();
     let mut pixels = padded(&source(size), size, layout.padding);
     let [left, top, right, bottom] = layout.padding;
     cx.size = [size[0] + left + right, size[1] + top + bottom];

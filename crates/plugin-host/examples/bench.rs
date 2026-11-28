@@ -1,9 +1,10 @@
+use craft_plugin::RasterCall;
 use std::collections::BTreeMap;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use craft_plugin::{Call, Layout, ParamKind, Pixel, RenderCx, Value, native_target};
+use craft_plugin::{Call, Layout, ParamKind, Pixel, RasterCx, Value, native_target};
 use craft_plugin_host::{Bundle, Host, Limits, Plugin};
 use serde_json::json;
 
@@ -34,7 +35,8 @@ fn load(scratch: &Path, subject: &Subject, wasm: bool) -> Plugin {
     let _ = std::fs::remove_file(dir.join(&file));
     std::fs::copy(&from, dir.join(&file)).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
     let entry = if wasm { json!({"wasm": file}) } else { json!({"native": {native_target(): file}}) };
-    let manifest = json!({"id": format!("bench.{}", subject.library.replace('_', "-")), "name": subject.name, "version": "1", "entry": entry});
+    let manifest =
+        json!({"id": format!("bench.{}", subject.library.replace('_', "-")), "name": subject.name, "version": "1.0.0", "api": 3, "entry": entry});
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     let bundle = Bundle::open(&dir).unwrap();
     Plugin::load(&bundle, Default::default(), dir.with_extension("data"), Limits::default()).unwrap()
@@ -102,10 +104,15 @@ fn padded(pixels: &[Pixel], size: [u32; 2], padding: [u32; 4]) -> Vec<Pixel> {
 }
 
 fn render(plugin: &Plugin, effect: &str, size: [u32; 2], rounds: usize) -> ([f64; 2], Vec<Pixel>) {
-    let mut cx =
-        RenderCx { size, scale: 1.0, time: 1.25, frame_rate: 24.0, layer_size: [f64::from(size[0]), f64::from(size[1])], ..Default::default() };
+    let mut cx = RasterCx {
+        size,
+        scale: 1.0,
+        time: Some(craft_plugin::TimeCx { time: 1.25, frame_rate: 24.0, ..Default::default() }),
+        layer_size: [f64::from(size[0]), f64::from(size[1])],
+        ..Default::default()
+    };
     cx.params = defaults(plugin, effect, size);
-    let layout: Layout = plugin.call(&Call::Layout { effect: effect.into(), cx: cx.clone() }, None, &mut NoHost).unwrap();
+    let layout: Layout = plugin.call(&Call::Raster(RasterCall::Layout { effect: effect.into(), cx: cx.clone() }), None, &mut NoHost).unwrap();
     let original = padded(&source(size), size, layout.padding);
     let [left, top, right, bottom] = layout.padding;
     cx.size = [size[0] + left + right, size[1] + top + bottom];

@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use serde::{Deserialize, Serialize};
 
 use crate::host::call;
-use crate::wire::{HostCall, MaskPath};
+use crate::wire::{DocHostCall, HostCall, MaskPath};
 use crate::{Error, Result};
 
 /// A composition, numbered by the app.
@@ -450,7 +450,7 @@ impl DocEdit {
 
 /// Asks the app several questions about the open project at once; the answers come in the same order.
 pub fn read(reads: Vec<DocRead>) -> Result<Vec<DocInfo>> {
-    call(&HostCall::DocRead { reads }, &[]).map(|(answers, _)| answers)
+    call(&HostCall::Doc(DocHostCall::Read { reads }), &[]).map(|(answers, _)| answers)
 }
 
 fn one(read: DocRead) -> Result<DocInfo> {
@@ -597,7 +597,7 @@ pub fn edit<T>(label: &str, build: impl FnOnce(&mut Edit) -> Result<T>) -> Resul
     let built = build(&mut steps)?;
     let edit = DocEdit { label: label.into(), ops: steps.ops };
     edit.check().map_err(Error)?;
-    let (made, _) = call(&HostCall::DocEdit { edit }, &[])?;
+    let (made, _) = call(&HostCall::Doc(DocHostCall::Edit { edit }), &[])?;
     Ok((built, Done(made)))
 }
 

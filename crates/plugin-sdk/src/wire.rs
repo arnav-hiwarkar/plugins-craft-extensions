@@ -13,24 +13,79 @@ pub const PIXEL_BYTES: usize = 16;
 
 pub type Pixel = [f32; 4];
 
+/// A call from the app into a plugin, split by the app profile it needs.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "profile", rename_all = "snake_case")]
+pub enum Call {
+    Core(CoreCall),
+    Raster(RasterCall),
+}
+
+/// A call every app can make: describe, panels, commands, tasks, controls, tools, migration and hooks.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "call", rename_all = "snake_case")]
-pub enum Call {
+pub enum CoreCall {
     Describe,
-    Layout { effect: String, cx: RenderCx },
-    Render { effect: String, cx: RenderCx, frame: FrameDesc },
-    Input { effect: String, cx: RenderCx, out: Rect },
-    Pass { effect: String, cx: RenderCx, kernel: String, f: Vec<f32>, u: Vec<u32>, src: Window, aux: Option<Window>, out: Window, spread: bool },
-    Panel { panel: String, input: UiInput },
-    Command { command: String },
-    Task { task: String, args: serde_json::Value },
-    Controls { effect: String, param: String, instance: u64, value: String, input: UiInput },
-    Overlay { effect: String, cx: RenderCx },
-    Drag { effect: String, cx: RenderCx, key: String, to: [f64; 2], value: String },
-    Tool { tool: String, event: ToolEvent },
+    Panel {
+        panel: String,
+        input: UiInput,
+    },
+    Command {
+        command: String,
+        #[serde(default)]
+        invoke: Invoke,
+    },
+    Task {
+        task: String,
+        args: serde_json::Value,
+    },
+    Controls {
+        effect: String,
+        param: String,
+        instance: u64,
+        value: String,
+        input: UiInput,
+    },
+    Tool {
+        tool: String,
+        event: ToolEvent,
+    },
+    Migrate {
+        effect: String,
+        from: u32,
+        values: BTreeMap<String, Value>,
+    },
+    Hook {
+        kind: HookKind,
+        path: String,
+    },
+}
+
+/// A call to an effect that renders pixels, made only by an app with the raster profile.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum RasterCall {
+    Layout { effect: String, cx: RasterCx },
+    Render { effect: String, cx: RasterCx, frame: FrameDesc },
+    Input { effect: String, cx: RasterCx, out: Rect },
+    Pass { effect: String, cx: RasterCx, kernel: String, f: Vec<f32>, u: Vec<u32>, src: Window, aux: Option<Window>, out: Window, spread: bool },
+    Overlay { effect: String, cx: RasterCx },
+    Drag { effect: String, cx: RasterCx, key: String, to: [f64; 2], value: String },
     Button { effect: String, param: String, instance: u64, layer: u64 },
-    Migrate { effect: String, from: u32, values: BTreeMap<String, Value> },
-    Hook { kind: HookKind, path: String },
+}
+
+/// An app object (a composition, layer, key or other node) named for one session only; the app maps it to its own ids.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(transparent)]
+pub struct NodeRef(pub u64);
+
+/// What a command was run on: the node it was run in, if any, and the nodes selected there.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invoke {
+    #[serde(default)]
+    pub scope: Option<NodeRef>,
+    #[serde(default)]
+    pub selected: Vec<NodeRef>,
 }
 
 /// A moment in the app a plugin can be asked about first. Declared in [`Contributions::hooks`].
@@ -753,12 +808,10 @@ pub enum Value {
     Gradient(Gradient),
 }
 
+/// What an effect renders with: its params, the size and placement of its layer, and the working colour space.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct RenderCx {
+pub struct RasterCx {
     pub params: BTreeMap<String, Value>,
-    pub time: f64,
-    pub comp_time: f64,
-    pub frame_rate: f64,
     pub scale: f64,
     pub layer_size: [f64; 2],
     pub offset: [f64; 2],
@@ -767,7 +820,59 @@ pub struct RenderCx {
     #[serde(default)]
     pub float: bool,
     #[serde(default)]
-    pub linear: bool,
+    pub space: WorkingSpace,
+    /// Present only when the app has the time-reads profile.
+    #[serde(default)]
+    pub time: Option<TimeCx>,
+}
+
+/// Where in time an effect renders: layer time, composition time and the frame rate.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeCx {
+    pub time: f64,
+    pub comp_time: f64,
+    pub frame_rate: f64,
+}
+
+/// The colour space pixels are rendered in.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WorkingSpace {
+    pub primaries: Primaries,
+    pub transfer: Transfer,
+    /// With [`Transfer::Pq`] or [`Transfer::Hlg`], the brightness in nits that 1.0 stands for.
+    #[serde(default)]
+    pub hdr_white_nits: Option<f32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Primaries {
+    Rec709,
+    P3,
+    Rec2020,
+    AcesCg,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Transfer {
+    Linear,
+    Srgb,
+    Pq,
+    Hlg,
+}
+
+impl Default for WorkingSpace {
+    fn default() -> Self {
+        WorkingSpace::from(false)
+    }
+}
+
+impl From<bool> for WorkingSpace {
+    /// `true` is linear Rec.709 and `false` is sRGB-encoded Rec.709.
+    fn from(linear: bool) -> Self {
+        WorkingSpace { primaries: Primaries::Rec709, transfer: if linear { Transfer::Linear } else { Transfer::Srgb }, hdr_white_nits: None }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -1655,48 +1760,80 @@ pub enum Place {
     OwnLayer,
 }
 
+/// A call from a plugin to the app, split by the app profile that answers it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "profile", rename_all = "snake_case")]
+pub enum HostCall {
+    Core(CoreHostCall),
+    Doc(DocHostCall),
+    Raster(RasterHostCall),
+    TimeReads(TimeReadsHostCall),
+    Scene(SceneHostCall),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "call", rename_all = "snake_case")]
-pub enum HostCall {
+pub enum CoreHostCall {
     Log { level: LogLevel, message: String },
     Notify { message: String },
     Command { id: String, params: serde_json::Value },
-    Layer { param: String, time: Option<f64> },
-    Source { time: f64 },
-    Masks,
-    MaskCoverage { mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },
-    Scene,
     ReadFile { root: Root, path: String, error_kind: Option<bool> },
     WriteFile { root: Root, path: String },
     ListFiles { root: Root, path: String },
     CacheGet { key: String },
     CachePut { key: String },
     CacheRemove { key: String },
+    CacheHas { key: String },
     Start { task: String, args: serde_json::Value },
     Task { id: u64 },
     Cancel { id: u64 },
     Progress { fraction: f64, message: String },
-    Frame { request: FrameRequest },
-    Audio { request: AudioRequest },
     PickFile { request: PickFile },
     UploadImage { key: String, width: u32, height: u32 },
-    ParamsAt { time: f64 },
-    CacheHas { key: String },
     RemoveImage { key: String },
     ClipboardRead,
     ClipboardWrite { text: String },
-    Placement { param: String, time: Option<f64> },
-    SceneAt { time: f64 },
     DataGet { place: Place, key: String },
     DataSet { place: Place, key: String, remove: bool },
-    Aux { channels: Vec<Channel>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },
     Form { form: Form },
     ShowPanel { panel: String, instance: Option<String> },
-    CommandState { command: String, enabled: bool, checked: Option<bool> },
     ClosePanel { panel: String, instance: Option<String> },
-    DocRead { reads: Vec<crate::doc::DocRead> },
-    DocEdit { edit: crate::doc::DocEdit },
+    CommandState { command: String, enabled: bool, checked: Option<bool> },
     Locale,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum DocHostCall {
+    Read { reads: Vec<crate::doc::DocRead> },
+    Edit { edit: crate::doc::DocEdit },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum RasterHostCall {
+    Layer { param: String },
+    Masks,
+    MaskCoverage { mask: Option<u32>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },
+    Aux { channels: Vec<Channel>, rows: Option<[u32; 2]>, size: Option<[u32; 2]> },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum TimeReadsHostCall {
+    LayerAt { param: String, time: f64 },
+    Source { time: f64 },
+    ParamsAt { time: f64 },
+    Frame { request: FrameRequest },
+    Audio { request: AudioRequest },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum SceneHostCall {
+    Scene,
+    SceneAt { time: f64 },
+    Placement { param: String, time: Option<f64> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -1883,7 +2020,7 @@ impl Scene {
         (w > 1e-9).then(|| [row(m[0]) / w, row(m[1]) / w])
     }
 
-    pub fn view_projection(&self, cx: &RenderCx) -> Option<[f32; 16]> {
+    pub fn view_projection(&self, cx: &RasterCx) -> Option<[f32; 16]> {
         let [x, y, w] = self.projection?;
         let [width, height] = [f64::from(cx.size[0].max(1)), f64::from(cx.size[1].max(1))];
         let steepness = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
@@ -2669,10 +2806,10 @@ mod tests {
 
     #[test]
     fn a_read_asks_for_its_error_kind_as_a_field_and_a_read_from_an_older_sdk_does_not() {
-        let asked = HostCall::ReadFile { root: Root::Data, path: "a".into(), error_kind: Some(true) };
-        assert_eq!(serde_json::to_string(&asked).unwrap(), r#"{"call":"read_file","root":"data","path":"a","error_kind":true}"#);
-        let older: HostCall = serde_json::from_str(r#"{"call":"read_file","root":"data","path":"a"}"#).unwrap();
-        assert!(matches!(older, HostCall::ReadFile { error_kind: None, .. }));
+        let asked = HostCall::Core(CoreHostCall::ReadFile { root: Root::Data, path: "a".into(), error_kind: Some(true) });
+        assert_eq!(serde_json::to_string(&asked).unwrap(), r#"{"profile":"core","call":"read_file","root":"data","path":"a","error_kind":true}"#);
+        let older: HostCall = serde_json::from_str(r#"{"profile":"core","call":"read_file","root":"data","path":"a"}"#).unwrap();
+        assert!(matches!(older, HostCall::Core(CoreHostCall::ReadFile { error_kind: None, .. })));
         let failed = ReadFailed { failed: FileError { kind: FileErrorKind::NotFound, message: "a: gone".into() } };
         assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"failed":{"kind":"not_found","message":"a: gone"}}"#);
     }
@@ -2874,7 +3011,7 @@ mod tests {
     fn rectangle_and_padded_sizes_at_the_ends_of_their_range_neither_wrap_nor_panic() {
         let widest = Rect { left: i32::MIN, top: -1, right: i32::MAX, bottom: i32::MAX };
         assert_eq!([widest.width(), widest.height()], [u32::MAX, 1 << 31]);
-        let cx = crate::Cx::new(RenderCx { size: [u32::MAX, 10], ..Default::default() });
+        let cx = crate::Cx::new(RasterCx { size: [u32::MAX, 10], ..Default::default() });
         assert_eq!(cx.padded(1).size, [u32::MAX, 10]);
         assert_eq!(
             Window { size: [u32::MAX, u32::MAX], first_row: 0, rows: u32::MAX }.pixels(),

@@ -480,7 +480,7 @@ macro_rules! params {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::{Cx, EffectSpec, Is, Options, Param, ParamKind, RenderCx, Value, When};
+    use crate::{Cx, EffectSpec, Is, Options, Param, ParamKind, RasterCx, Value, When};
 
     crate::options! {
         enum Mode { Add = ("add", "Add"), Screen = ("screen", "Screen") }
@@ -516,7 +516,7 @@ mod tests {
             ("on".to_string(), Value::Bool(false)),
             ("occluder".to_string(), Value::Bool(true)),
         ]);
-        let glow = Glow::read(&Cx::new(RenderCx { params, ..Default::default() }));
+        let glow = Glow::read(&Cx::new(RasterCx { params, ..Default::default() }));
         assert_eq!((glow.radius, glow.gain, glow.tint, glow.mode, glow.on), (12.5, 3.0, [0.25, 0.5, 0.75, 1.0], Mode::Add, false));
         assert_eq!(glow.occluder, crate::LayerParam { id: "occluder", connected: true });
     }
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn a_field_states_its_saved_id_and_empty_structs_groups_and_trailing_commas_parse() {
         assert!(Nothing::IDS.is_empty() && Nothing::params().is_empty());
-        let _ = Nothing::read(&Cx::new(RenderCx::default()));
+        let _ = Nothing::read(&Cx::new(RasterCx::default()));
         assert_eq!(Saved::IDS, ["type", "Core/gain", "Core/type", "Glow/gain", "last"]);
         assert_eq!(Saved::params()[3], Param::slider("Glow/gain", "Glow Gain", 2.0, 0.0..=4.0));
         let params = BTreeMap::from([
@@ -582,7 +582,7 @@ mod tests {
             ("Glow/gain".to_string(), Value::Number(0.5)),
             ("last".to_string(), Value::Bool(false)),
         ]);
-        let saved = Saved::read(&Cx::new(RenderCx { params, ..Default::default() }));
+        let saved = Saved::read(&Cx::new(RasterCx { params, ..Default::default() }));
         assert_eq!((saved.kind, saved.core_gain, saved.shape, saved.glow_gain, saved.last), (Mode::Add, 3.0, Mode::Screen, 0.5, false));
     }
 
@@ -666,14 +666,14 @@ mod tests {
         let fitted = reordered.fit(saved["blend"].clone());
         assert_eq!(fitted, Ok(Value::Text("screen".into())));
         let params = BTreeMap::from([("blend".to_string(), fitted.unwrap_or(Value::Bool(false)))]);
-        assert_eq!(Lumen::read(&Cx::new(RenderCx { params, ..Default::default() })).blend, Mode::Screen);
+        assert_eq!(Lumen::read(&Cx::new(RasterCx { params, ..Default::default() })).blend, Mode::Screen);
         assert_eq!(
             spec.params[0].fit(Value::Text("lighten".into())),
             Err(r#"parameter `blend` takes one of the option ids ["add", "screen"], not the text "lighten""#.into())
         );
         assert!(spec.params[0].fit(Value::Number(1.0)).is_err());
         let unknown = BTreeMap::from([("blend".to_string(), Value::Text("gone".into()))]);
-        assert_eq!(Lumen::read(&Cx::new(RenderCx { params: unknown, ..Default::default() })).blend, Mode::Add);
+        assert_eq!(Lumen::read(&Cx::new(RasterCx { params: unknown, ..Default::default() })).blend, Mode::Add);
         assert_eq!((Mode::from_id("screen"), Mode::Screen.id()), (Some(Mode::Screen), "screen"));
     }
 
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!([fit(2.4), fit(-3.0), fit(1e9), fit(f64::INFINITY)], [2.0, 1.0, 64.0, 64.0].map(|n| Ok(Value::Number(n))));
         assert!(fit(f64::NAN).unwrap_err().contains("takes a whole number"));
         let params = BTreeMap::from([("rays".to_string(), Value::Number(7.6))]);
-        assert_eq!(Lumen::read(&Cx::new(RenderCx { params, ..Default::default() })).rays, 8);
+        assert_eq!(Lumen::read(&Cx::new(RasterCx { params, ..Default::default() })).rays, 8);
         assert_eq!(EffectSpec::new("lumen", "Lumen", "Light").params(Lumen::params()).defaults([1.0, 1.0])["rays"], Value::Number(6.0));
     }
 
@@ -762,6 +762,6 @@ mod tests {
         assert_eq!(wire[0]["options"][1], serde_json::json!({"id": "screen", "label": "Screen"}));
         assert_eq!(serde_json::from_value::<Vec<Param>>(wire).ok(), Some(params));
         let params = BTreeMap::from([(Lumen::IDS[2].to_string(), Value::Text("k1".into()))]);
-        assert_eq!(Lumen::read(&Cx::new(RenderCx { params, ..Default::default() })).cache_key, "k1");
+        assert_eq!(Lumen::read(&Cx::new(RasterCx { params, ..Default::default() })).cache_key, "k1");
     }
 }

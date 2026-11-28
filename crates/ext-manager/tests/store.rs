@@ -26,7 +26,7 @@ fn with(extra: &str) -> String {
 fn archive_with(version: &str, extra: &str) -> Vec<u8> {
     let permissions = if version.starts_with("3.") { r#""document.read","clipboard""# } else { r#""document.read""# };
     let manifest = format!(
-        r#"{{"id":"{ID}","name":"Glow","version":"{version}","entry":{{"wasm":"p.wasm"}},"permissions":[{permissions}],"reasons":{{"document.read":"Reads the layer"}}{}}}"#,
+        r#"{{"id":"{ID}","name":"Glow","version":"{version}","api":3,"entry":{{"wasm":"p.wasm"}},"permissions":[{permissions}],"reasons":{{"document.read":"Reads the layer"}}{}}}"#,
         with(extra)
     );
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));

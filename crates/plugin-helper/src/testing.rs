@@ -1,13 +1,14 @@
 #![allow(unsafe_code)]
 
+use craft_plugin::RasterCall;
 use craft_plugin::{Call, Outcome, Pixel, Plugin};
 
 use crate::abi::{Respond, host_call, invoke};
 
 pub fn dispatch(plugin: &Plugin, request: &[u8], pixels: &mut [Pixel], respond: &mut Respond<'_>) -> Vec<u8> {
     let uses_addresses = match serde_json::from_slice::<Call>(request) {
-        Ok(Call::Render { frame, .. }) => frame.spread,
-        Ok(Call::Pass { spread, .. }) => spread,
+        Ok(Call::Raster(RasterCall::Render { frame, .. })) => frame.spread,
+        Ok(Call::Raster(RasterCall::Pass { spread, .. })) => spread,
         _ => false,
     };
     if uses_addresses {

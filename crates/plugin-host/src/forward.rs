@@ -1,3 +1,4 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -213,8 +214,8 @@ pub enum Lane {
 impl Lane {
     pub fn of(call: &Call) -> Lane {
         match call {
-            Call::Overlay { .. } | Call::Drag { .. } | Call::Tool { .. } => Lane::Viewer,
-            Call::Command { .. } => Lane::Command,
+            Call::Raster(RasterCall::Overlay { .. }) | Call::Raster(RasterCall::Drag { .. }) | Call::Core(CoreCall::Tool { .. }) => Lane::Viewer,
+            Call::Core(CoreCall::Command { .. }) => Lane::Command,
             _ => Lane::Ui,
         }
     }
@@ -223,17 +224,19 @@ impl Lane {
 /// Whether `next` may replace `queued` while both wait: overlays always, drags of one handle, and tool moves.
 pub fn merges(queued: &Call, next: &Call) -> bool {
     match (queued, next) {
-        (Call::Overlay { .. }, Call::Overlay { .. }) => true,
-        (Call::Drag { key: handle, .. }, Call::Drag { key, .. }) => handle == key,
-        (Call::Tool { event: last, .. }, Call::Tool { event, .. }) => last.kind == ToolEventKind::Move && event.kind == ToolEventKind::Move,
+        (Call::Raster(RasterCall::Overlay { .. }), Call::Raster(RasterCall::Overlay { .. })) => true,
+        (Call::Raster(RasterCall::Drag { key: handle, .. }), Call::Raster(RasterCall::Drag { key, .. })) => handle == key,
+        (Call::Core(CoreCall::Tool { event: last, .. }), Call::Core(CoreCall::Tool { event, .. })) => {
+            last.kind == ToolEventKind::Move && event.kind == ToolEventKind::Move
+        }
         _ => false,
     }
 }
 
 fn motion(call: &Call) -> bool {
     match call {
-        Call::Tool { event, .. } => event.kind == ToolEventKind::Move,
-        Call::Drag { .. } => true,
+        Call::Core(CoreCall::Tool { event, .. }) => event.kind == ToolEventKind::Move,
+        Call::Raster(RasterCall::Drag { .. }) => true,
         _ => false,
     }
 }

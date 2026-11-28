@@ -89,7 +89,7 @@ fn migrate(legacy: &Path, suite: &Path) -> Lifecycle<App> {
 fn data_bundle(dir: &Path, id: &str) -> PathBuf {
     let bundle = dir.join(id);
     fs::create_dir_all(&bundle).unwrap();
-    let manifest = format!(r#"{{"id": "{id}", "name": "Looks", "version": "1.0.0", "contributes": {{"luts": ["a.cube"]}}}}"#);
+    let manifest = format!(r#"{{"id": "{id}", "name": "Looks", "version": "1.0.0", "api": 3, "contributes": {{"luts": ["a.cube"]}}}}"#);
     fs::write(bundle.join("plugin.json"), manifest).unwrap();
     fs::write(bundle.join("a.cube"), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
     bundle
@@ -100,7 +100,7 @@ fn probe_bundle(dir: &Path, id: &str, version: &str, entry: Value) -> PathBuf {
     let bundle = dir.join(id);
     fs::create_dir_all(&bundle).unwrap();
     fs::copy(probe.dir.join("probe.wasm"), bundle.join("probe.wasm")).unwrap();
-    let manifest = json!({"id": id, "name": "Probe", "version": version, "api": 2, "entry": entry});
+    let manifest = json!({"id": id, "name": "Probe", "version": version, "api": 3, "entry": entry});
     fs::write(bundle.join("plugin.json"), manifest.to_string()).unwrap();
     bundle
 }
@@ -145,7 +145,7 @@ fn approval_refuses_a_bundle_replaced_after_it_was_classified() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("pack");
     fs::create_dir_all(&dir).unwrap();
-    let manifest = r#"{"id": "test.swapped", "name": "Swapped", "version": "1.0.0", "contributes": {"luts": ["a.cube"]}}"#;
+    let manifest = r#"{"id": "test.swapped", "name": "Swapped", "version": "1.0.0", "api": 3, "contributes": {"luts": ["a.cube"]}}"#;
     fs::write(dir.join("plugin.json"), manifest).unwrap();
     fs::write(dir.join("a.cube"), "").unwrap();
     let mut registry = Registry::open(&root.path().join("registry"), &store_app());
@@ -374,7 +374,7 @@ fn a_problem_report_goes_to_the_issues_of_the_plugins_source_repository() {
     let plugins = Lifecycle::open(App::default(), options(StoreAt::Private(root.path().join("registry")), no_revocations));
     let report = |id: &str, source: &str| {
         let dir = data_bundle(root.path(), id);
-        let manifest = json!({"id": id, "name": "Looks", "version": "1.0.0", "source": source, "contributes": {"luts": ["a.cube"]}});
+        let manifest = json!({"id": id, "name": "Looks", "version": "1.0.0", "api": 3, "source": source, "contributes": {"luts": ["a.cube"]}});
         fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
         plugins.install(&dir).unwrap();
         plugins.report_url(Some(id))

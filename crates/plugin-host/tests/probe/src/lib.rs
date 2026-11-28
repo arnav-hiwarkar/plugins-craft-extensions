@@ -126,7 +126,7 @@ impl Effect for Drift {
     }
 
     fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
-        let lift = cx.time as f32 * 0.5;
+        let lift = cx.time.map_or(0.0, |t| t.time) as f32 * 0.5;
         frame.map(|mut pixel| {
             pixel[1] += lift;
             pixel
@@ -952,7 +952,7 @@ impl Effect for Rewind {
 
     fn layout(&self, cx: &Cx) -> Layout {
         let mut plan = Plan::new();
-        let (earlier, flow) = (plan.source_at(cx.time - 0.5), plan.scratch(cx.size));
+        let (earlier, flow) = (plan.source_at(cx.time.map_or(0.0, |t| t.time) - 0.5), plan.scratch(cx.size));
         let plan = plan.pass(PlanPass::flow(PlanImage::Source, earlier, flow)).pass(PlanPass::warp(earlier, flow, PlanImage::Output, [1.0, 1.0]));
         Layout::whole_frame().passes(plan)
     }
@@ -968,7 +968,7 @@ impl Effect for ReadInputs {
     fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
         let masks = cx.masks();
         let matte = cx.layer("matte").ok_or("no matte layer")?;
-        let earlier = cx.source_at(cx.time - 1.0).ok_or("no earlier frame")?;
+        let earlier = cx.source_at(cx.time.map_or(0.0, |t| t.time) - 1.0).ok_or("no earlier frame")?;
         frame.pixels[0] = [masks.len() as f32, masks[0].points[1][0] as f32, matte.at(1, 0)[0], earlier.at(0, 0)[3]];
         Ok(())
     }
@@ -1034,9 +1034,9 @@ impl Effect for Report {
         let at_zero = cx.at(0.0).ok_or("no parameters at time 0")?;
         let history = cx.param_history();
         let grade = cx.curves("grade");
-        let report = json!({"instance": cx.instance.to_string(), "tone": cx.curve("tone").at(0.5), "grade": grade.iter().map(|c| c.at(0.0)).collect::<Vec<_>>(), "now": cx.f("level"), "at_zero": at_zero.f("level"), "at_zero_time": at_zero.time, "history": history.map(|h| h.to_string())});
+        let report = json!({"instance": cx.instance.to_string(), "tone": cx.curve("tone").at(0.5), "grade": grade.iter().map(|c| c.at(0.0)).collect::<Vec<_>>(), "now": cx.f("level"), "at_zero": at_zero.f("level"), "at_zero_time": at_zero.time.map_or(0.0, |t| t.time), "history": history.map(|h| h.to_string())});
         host::write_file(Root::Data, &format!("report-{}.json", cx.instance), report.to_string().as_bytes())?;
-        frame.pixels[0] = [cx.f("level") as f32, at_zero.f("level") as f32, at_zero.time as f32, f32::from(u8::from(history.is_some()))];
+        frame.pixels[0] = [cx.f("level") as f32, at_zero.f("level") as f32, at_zero.time.map_or(0.0, |t| t.time) as f32, f32::from(u8::from(history.is_some()))];
         Ok(())
     }
 }

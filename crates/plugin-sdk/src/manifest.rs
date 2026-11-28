@@ -7,8 +7,8 @@ use crate::wire::Value;
 
 pub const MANIFEST_FILE: &str = "plugin.json";
 
-/// The newest manifest `api` this kit understands. A host refuses a plugin that asks for a newer one.
-pub const API: u32 = 2;
+/// The manifest `api` this kit runs. A host refuses a plugin that asks for another one.
+pub const API: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -143,6 +143,7 @@ pub enum ManifestError {
     Preset(String),
     Lut(String),
     Api(u32),
+    Old(u32),
     Version(String),
     AppRange { app: String, range: String },
     Reason(Permission),
@@ -169,6 +170,10 @@ impl fmt::Display for ManifestError {
             ManifestError::Preset(problem) => write!(f, "plugin.json preset {problem}"),
             ManifestError::Lut(path) => write!(f, "plugin.json lut `{path}` must be a .cube file name inside the plugin folder, listed once"),
             ManifestError::Api(api) => write!(f, "plugin.json asks for api {api}, but this app understands api {API} at most; update the app"),
+            ManifestError::Old(api) => write!(
+                f,
+                "plugin.json asks for api {api}, but this app runs api {API} plugins only; rebuild the plugin with the current kit (craft-ext build) and install it again"
+            ),
             ManifestError::Version(version) => write!(f, "plugin.json version `{version}` is not a semantic version such as 1.2.0"),
             ManifestError::AppRange { app, range } => {
                 write!(f, "plugin.json apps.{app} `{range}` is not a version range such as \">=0.9\" or \"^1.2\"")
@@ -222,6 +227,9 @@ impl Manifest {
     fn validate_v2(&self) -> Result<(), ManifestError> {
         if self.api > API {
             return Err(ManifestError::Api(self.api));
+        }
+        if self.effective_api() < API {
+            return Err(ManifestError::Old(self.effective_api()));
         }
         if self.effective_api() >= 2 && semver::Version::parse(&self.version).is_err() {
             return Err(ManifestError::Version(self.version.clone()));
@@ -341,7 +349,7 @@ mod tests {
     #[test]
     fn a_wasm_plugin_is_sandboxed_and_keeps_its_permissions() {
         let m = manifest(
-            r#"{"id":"com.example.glow","name":"Glow","version":"1.0.0","entry":{"wasm":"plugin.wasm"},
+            r#"{"id":"com.example.glow","name":"Glow","version":"1.0.0","api":3,"entry":{"wasm":"plugin.wasm"},
                 "permissions":["document.read","files.write"]}"#,
         )
         .unwrap();
@@ -354,7 +362,7 @@ mod tests {
     #[test]
     fn a_native_plugin_resolves_the_library_for_this_machine_only() {
         let json = format!(
-            r#"{{"id":"com.example.native","name":"N","version":"1","entry":{{"native":{{"{}":"libn.dylib","plan9-mips":"n.so"}}}}}}"#,
+            r#"{{"id":"com.example.native","name":"N","version":"1.0.0","api":3,"entry":{{"native":{{"{}":"libn.dylib","plan9-mips":"n.so"}}}}}}"#,
             native_target()
         );
         let m = manifest(&json).unwrap();
@@ -366,7 +374,7 @@ mod tests {
     #[test]
     fn a_plugin_with_both_entries_is_sandboxed_until_unsandboxed_is_chosen() {
         let json = format!(
-            r#"{{"id":"com.example.both","name":"B","version":"1","entry":{{"wasm":"b.wasm","native":{{"{}":"libb.so","plan9-mips":"b.so"}}}}}}"#,
+            r#"{{"id":"com.example.both","name":"B","version":"1.0.0","api":3,"entry":{{"wasm":"b.wasm","native":{{"{}":"libb.so","plan9-mips":"b.so"}}}}}}"#,
             native_target()
         );
         let m = manifest(&json).unwrap();
@@ -379,19 +387,21 @@ mod tests {
 
     #[test]
     fn a_plugin_with_both_entries_but_no_native_build_for_this_machine_cannot_be_unsandboxed() {
-        let m = manifest(r#"{"id":"com.example.both","name":"B","version":"1","entry":{"wasm":"b.wasm","native":{"plan9-mips":"b.so"}}}"#).unwrap();
+        let m =
+            manifest(r#"{"id":"com.example.both","name":"B","version":"1.0.0","api":3,"entry":{"wasm":"b.wasm","native":{"plan9-mips":"b.so"}}}"#)
+                .unwrap();
         assert!(!m.can_choose_unsandboxed());
         assert_eq!(m.mode(true), RunMode::Sandboxed);
     }
 
     #[test]
     fn an_entry_with_nothing_in_it_is_refused() {
-        assert_eq!(manifest(r#"{"id":"com.example.none","name":"N","version":"1","entry":{}}"#), Err(ManifestError::Field("entry")));
+        assert_eq!(manifest(r#"{"id":"com.example.none","name":"N","version":"1.0.0","api":3,"entry":{}}"#), Err(ManifestError::Field("entry")));
     }
 
     #[test]
     fn ids_and_entry_paths_that_could_escape_the_folder_are_refused() {
-        let with = |id: &str, entry: &str| manifest(&format!(r#"{{"id":"{id}","name":"N","version":"1","entry":{{"wasm":"{entry}"}}}}"#));
+        let with = |id: &str, entry: &str| manifest(&format!(r#"{{"id":"{id}","name":"N","version":"1.0.0","api":3,"entry":{{"wasm":"{entry}"}}}}"#));
         assert!(matches!(with("glow", "p.wasm"), Err(ManifestError::Id(_))));
         assert!(matches!(with("Com.Example.Glow", "p.wasm"), Err(ManifestError::Id(_))));
         assert!(matches!(with("com.example/../x", "p.wasm"), Err(ManifestError::Id(_))));
@@ -402,14 +412,14 @@ mod tests {
 
     #[test]
     fn an_unknown_permission_is_an_error_not_a_silent_grant() {
-        let r = manifest(r#"{"id":"com.example.glow","name":"N","version":"1","entry":{"wasm":"p.wasm"},"permissions":["network"]}"#);
+        let r = manifest(r#"{"id":"com.example.glow","name":"N","version":"1.0.0","api":3,"entry":{"wasm":"p.wasm"},"permissions":["network"]}"#);
         assert!(matches!(r, Err(ManifestError::Json(_))));
     }
 
     #[test]
     fn a_manifest_with_presets_or_luts_and_no_entry_is_data_only() {
         let m = manifest(
-            r#"{"id":"com.example.looks","name":"Looks","version":"1","contributes":{"luts":["warm.cube"],
+            r#"{"id":"com.example.looks","name":"Looks","version":"1.0.0","api":3,"contributes":{"luts":["warm.cube"],
                 "presets":[{"effect":"ec.color.tint","name":"Warm","values":{"amount":40}}]}}"#,
         )
         .unwrap();
@@ -417,7 +427,7 @@ mod tests {
         assert_eq!(m.mode(true), RunMode::Sandboxed);
         assert_eq!(m.contributes.presets[0].values["amount"], Value::Number(40.0));
         assert!(
-            !manifest(r#"{"id":"com.example.p","name":"P","version":"1","entry":{"wasm":"p.wasm"},"contributes":{"luts":["a.cube"]}}"#)
+            !manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","api":3,"entry":{"wasm":"p.wasm"},"contributes":{"luts":["a.cube"]}}"#)
                 .unwrap()
                 .is_data_only()
         );
@@ -425,7 +435,8 @@ mod tests {
 
     #[test]
     fn malformed_contributions_are_refused_with_the_reason() {
-        let with = |contributes: &str| manifest(&format!(r#"{{"id":"com.example.l","name":"L","version":"1","contributes":{contributes}}}"#));
+        let with =
+            |contributes: &str| manifest(&format!(r#"{{"id":"com.example.l","name":"L","version":"1.0.0","api":3,"contributes":{contributes}}}"#));
         assert_eq!(with("{}"), Err(ManifestError::Field("entry")));
         assert!(matches!(with(r#"{"luts":["../a.cube"]}"#), Err(ManifestError::Lut(_))));
         assert!(matches!(with(r#"{"luts":["a.png"]}"#), Err(ManifestError::Lut(_))));
@@ -434,12 +445,13 @@ mod tests {
         let twice = with(r#"{"presets":[{"effect":"ec.color.tint","name":"A"},{"effect":"ec.color.tint","name":"A"}]}"#).unwrap_err();
         assert_eq!(twice.to_string(), "plugin.json preset `A` is listed twice for effect `ec.color.tint`");
         assert!(matches!(with(r#"{"luts":["a.cube"],"extra":1}"#), Err(ManifestError::Json(_))));
-        let asks = manifest(r#"{"id":"com.example.l","name":"L","version":"1","contributes":{"luts":["a.cube"]},"permissions":["files.read"]}"#);
+        let asks =
+            manifest(r#"{"id":"com.example.l","name":"L","version":"1.0.0","api":3,"contributes":{"luts":["a.cube"]},"permissions":["files.read"]}"#);
         assert_eq!(asks, Err(ManifestError::DataOnlyPermissions));
     }
 
     #[test]
-    fn v1_manifests_from_the_reference_plugins_and_host_tests_still_parse() {
+    fn v1_manifests_from_the_reference_plugins_and_host_tests_are_refused_as_old() {
         let cookbook = manifest(
             r#"{
   "id": "org.craftkit.cookbook",
@@ -451,69 +463,79 @@ mod tests {
   "entry": { "wasm": "plugin.wasm" },
   "permissions": ["document.read", "document.write"]
 }"#,
-        )
-        .unwrap();
-        assert_eq!(cookbook.api, 0);
-        assert_eq!(cookbook.effective_api(), 1);
-        assert_eq!(cookbook.license, "MIT OR Apache-2.0");
-        assert!(cookbook.apps.is_empty() && cookbook.strings.is_empty() && cookbook.help.is_none());
+        );
+        assert_eq!(cookbook, Err(ManifestError::Old(1)));
         let lumen = manifest(
             r#"{"id":"org.craftkit.lumen-glow","name":"Lumen Glow","version":"1.0.0","author":"Craft Kit",
                 "description":"Glow.","entry":{"wasm":"plugin.wasm"},"permissions":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(lumen.license, "");
-        let host_test = manifest(r#"{"id":"com.example.pack","name":"Pack","version":"1","entry":{"wasm":"plugin.wasm"}}"#).unwrap();
-        assert_eq!(host_test.version, "1");
+        );
+        assert_eq!(lumen, Err(ManifestError::Old(1)));
+        let host_test = manifest(r#"{"id":"com.example.pack","name":"Pack","version":"1","entry":{"wasm":"plugin.wasm"}}"#);
+        assert_eq!(host_test, Err(ManifestError::Old(1)));
     }
 
     #[test]
     fn a_v2_manifest_keeps_every_new_field_through_a_round_trip() {
         let m = manifest(
-            r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.2.0","api":2,"entry":{"wasm":"glow.wasm"},
+            r#"{"id":"io.github.alice.glow","name":"Glow","version":"1.2.0","api":3,"entry":{"wasm":"glow.wasm"},
                 "permissions":["files.read"],"apps":{"effectcraft":">=0.9","photocraft":"^1.2"},
                 "reasons":{"files.read":"Loads your LUT files"},"license":"MIT","source":"https://github.com/alice/glow",
                 "help":"docs/help.md","changes":"CHANGES.md","strings":{"en":"strings/en.json","de":"strings/de.json"},
                 "settings":"glow.settings"}"#,
         )
         .unwrap();
-        assert_eq!(m.api, 2);
+        assert_eq!(m.api, 3);
         assert_eq!(m.reasons[&Permission::FilesRead], "Loads your LUT files");
         assert_eq!(m.strings["de"], "strings/de.json");
         assert_eq!(m.settings.as_deref(), Some("glow.settings"));
         assert_eq!(m.help.as_deref(), Some("docs/help.md"));
         let again = Manifest::parse(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(again, m);
-        let v1 = serde_json::to_string(&manifest(r#"{"id":"com.example.p","name":"P","version":"1","entry":{"wasm":"p.wasm"}}"#).unwrap()).unwrap();
-        assert!(!v1.contains("api") && !v1.contains("apps") && !v1.contains("strings"), "{v1}");
+        let bare =
+            serde_json::to_string(&manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","api":3,"entry":{"wasm":"p.wasm"}}"#).unwrap())
+                .unwrap();
+        assert!(!bare.contains("apps") && !bare.contains("strings"), "{bare}");
     }
 
     #[test]
     fn supports_matches_the_app_and_its_version_range() {
         let m =
-            manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","entry":{"wasm":"p.wasm"},"apps":{"effectcraft":">=0.9, <2"}}"#).unwrap();
+            manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","api":3,"entry":{"wasm":"p.wasm"},"apps":{"effectcraft":">=0.9, <2"}}"#)
+                .unwrap();
         assert!(m.supports("effectcraft", "0.9.0"));
         assert!(m.supports("effectcraft", "1.4.2"));
         assert!(!m.supports("effectcraft", "0.8.9"));
         assert!(!m.supports("effectcraft", "2.0.0"));
         assert!(!m.supports("effectcraft", "latest"));
         assert!(!m.supports("photocraft", "1.0.0"));
-        let any = manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","entry":{"wasm":"p.wasm"}}"#).unwrap();
+        let any = manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","api":3,"entry":{"wasm":"p.wasm"}}"#).unwrap();
         assert!(any.supports("photocraft", "0.1.0"));
+    }
+
+    #[test]
+    fn an_api2_plugin_is_refused_with_rebuild_advice() {
+        let refused = manifest(r#"{"id":"com.example.p","name":"P","version":"1.0.0","api":2,"entry":{"wasm":"p.wasm"}}"#).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "plugin.json asks for api 2, but this app runs api 3 plugins only; rebuild the plugin with the current kit (craft-ext build) and install it again"
+        );
+        let data_only = manifest(r#"{"id":"com.example.l","name":"L","version":"1.0.0","api":2,"contributes":{"luts":["a.cube"]}}"#);
+        assert_eq!(data_only, Err(ManifestError::Old(2)));
     }
 
     #[test]
     fn v2_fields_are_validated_with_the_reason() {
         let with = |extra: &str| {
+            let api = if extra.contains(r#""api""#) { "" } else { r#","api":3"# };
             manifest(&format!(
-                r#"{{"id":"com.example.p","name":"P","version":"1.0.0","entry":{{"wasm":"p.wasm"}},"permissions":["clipboard"]{extra}}}"#
+                r#"{{"id":"com.example.p","name":"P","version":"1.0.0","entry":{{"wasm":"p.wasm"}},"permissions":["clipboard"]{api}{extra}}}"#
             ))
         };
         assert!(with("").is_ok());
-        assert_eq!(with(r#","api":3"#), Err(ManifestError::Api(3)));
-        assert!(with(r#","api":2"#).is_ok());
+        assert_eq!(with(r#","api":4"#), Err(ManifestError::Api(4)));
+        assert_eq!(with(r#","api":2"#), Err(ManifestError::Old(2)));
         assert_eq!(
-            manifest(r#"{"id":"com.example.p","name":"P","version":"1","api":2,"entry":{"wasm":"p.wasm"}}"#),
+            manifest(r#"{"id":"com.example.p","name":"P","version":"1","api":3,"entry":{"wasm":"p.wasm"}}"#),
             Err(ManifestError::Version("1".into()))
         );
         assert_eq!(with(r#","apps":{"effectcraft":"newest"}"#), Err(ManifestError::AppRange { app: "effectcraft".into(), range: "newest".into() }));

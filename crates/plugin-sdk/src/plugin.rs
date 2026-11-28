@@ -9,8 +9,8 @@ use crate::effect::{Cx, Effect, Frame, Pass, Rows};
 use crate::ui::{Panel, Ui};
 use crate::viewer::{Overlay, Space, Tool, ToolSpec};
 use crate::wire::{
-    Call, CommandSpec, Context, Contributions, ControlsReply, EffectSpec, HookKind, HookReply, HostCall, Outcome, PanelPlace, PanelReply, PanelSize,
-    PanelSpec, Pixel, TaskSpec, Window,
+    Call, CommandSpec, Context, Contributions, ControlsReply, CoreCall, CoreHostCall, EffectSpec, HookKind, HookReply, HostCall, Invoke, Outcome,
+    PanelPlace, PanelReply, PanelSize, PanelSpec, Pixel, RasterCall, TaskSpec, Window,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +50,7 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-type CommandFn = Box<dyn Fn() -> Result<()> + Send + Sync>;
+type CommandFn = Box<dyn Fn(&Invoke) -> Result<()> + Send + Sync>;
 type TaskFn = Box<dyn Fn(&Task) -> Result<serde_json::Value> + Send + Sync>;
 type HookFn = Box<dyn Fn(&str) -> Result<HookReply> + Send + Sync>;
 
@@ -64,7 +64,7 @@ impl Task {
     }
 
     pub fn progress(&self, fraction: f64, message: &str) -> Result<()> {
-        let call = HostCall::Progress { fraction, message: message.into() };
+        let call = HostCall::Core(CoreHostCall::Progress { fraction, message: message.into() });
         crate::host::call::<serde_json::Value>(&call, &[]).map(|_| ())
     }
 }
@@ -135,7 +135,12 @@ impl Plugin {
         self
     }
 
-    pub fn command(mut self, id: &str, title: &str, run: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+    pub fn command(self, id: &str, title: &str, run: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        self.command_on(id, title, move |_| run())
+    }
+
+    /// A command that reads what it was run on: the node it was run in and the nodes selected there.
+    pub fn command_on(mut self, id: &str, title: &str, run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
         self.commands.push((CommandSpec { id: id.into(), title: title.into(), ..Default::default() }, Box::new(run)));
         self.last = Last::Command;
         self
@@ -268,9 +273,9 @@ impl Plugin {
 
     fn run(&self, call: Call, pixels: Pixels) -> Result<serde_json::Value> {
         match call {
-            Call::Describe => json(&self.contributions()),
-            Call::Layout { effect, cx } => json(&self.find_effect(&effect)?.layout(&Cx::new(cx))),
-            Call::Render { effect, cx, frame } => {
+            Call::Core(CoreCall::Describe) => json(&self.contributions()),
+            Call::Raster(RasterCall::Layout { effect, cx }) => json(&self.find_effect(&effect)?.layout(&Cx::new(cx))),
+            Call::Raster(RasterCall::Render { effect, cx, frame }) => {
                 let (width, height) = (frame.width as usize, frame.height as usize);
                 let origin = [frame.origin[0] as usize, frame.origin[1] as usize];
                 let (read, window, out) = match frame.input {
@@ -307,8 +312,8 @@ impl Plugin {
                 self.find_effect(&effect)?.render(&Cx::new(cx).band(origin[1], height), &mut frame)?;
                 json(&frame.reply())
             }
-            Call::Input { effect, cx, out } => json(&self.find_effect(&effect)?.input(&Cx::new(cx), out)),
-            Call::Pass { effect, cx, kernel, f, u, src, aux, out, spread } => {
+            Call::Raster(RasterCall::Input { effect, cx, out }) => json(&self.find_effect(&effect)?.input(&Cx::new(cx), out)),
+            Call::Raster(RasterCall::Pass { effect, cx, kernel, f, u, src, aux, out, spread }) => {
                 let (src_len, aux_len) = (src.pixels(), aux.map_or(0, |aux| aux.pixels()));
                 let parts = if spread {
                     Some(pixels.spread()?)
@@ -336,7 +341,7 @@ impl Plugin {
                 self.find_effect(&effect)?.pass(&cx, &pass, &mut frame)?;
                 Ok(serde_json::Value::Null)
             }
-            Call::Panel { panel, input } => {
+            Call::Core(CoreCall::Panel { panel, input }) => {
                 let (_, state) = self.panels.iter().find(|(spec, _)| spec.id == panel).ok_or_else(|| Error(format!("no panel `{panel}`")))?;
                 let panicked = || Error("the panel panicked earlier; reload the plugin to start it again".into());
                 let mut ui = Ui::new(&input);
@@ -352,44 +357,44 @@ impl Plugin {
                 }
                 json(&ui.reply())
             }
-            Call::Controls { effect, param, instance, value, input } => {
+            Call::Core(CoreCall::Controls { effect, param, instance, value, input }) => {
                 let mut edited = value.clone();
                 let mut ui = Ui::new(&input);
                 self.find_effect(&effect)?.controls(instance, &param, &mut edited, &mut ui);
                 let PanelReply { widgets, topics, timers, .. } = ui.reply();
                 json(&ControlsReply { widgets, value: (edited != value).then_some(edited), topics, timers })
             }
-            Call::Command { command } => {
+            Call::Core(CoreCall::Command { command, invoke }) => {
                 let (_, run) = self.commands.iter().find(|(spec, _)| spec.id == command).ok_or_else(|| Error(format!("no command `{command}`")))?;
-                run()?;
+                run(&invoke)?;
                 Ok(serde_json::Value::Null)
             }
-            Call::Task { task, args } => {
+            Call::Core(CoreCall::Task { task, args }) => {
                 let (_, run) = self.tasks.iter().find(|(spec, _)| spec.id == task).ok_or_else(|| Error(format!("no task `{task}`")))?;
                 run(&Task { args })
             }
-            Call::Overlay { effect, cx } => {
+            Call::Raster(RasterCall::Overlay { effect, cx }) => {
                 let mut overlay = Overlay::new();
                 self.find_effect(&effect)?.overlay(&Cx::new(cx), &mut overlay);
                 json(&overlay)
             }
-            Call::Drag { effect, cx, key, to, mut value } => {
+            Call::Raster(RasterCall::Drag { effect, cx, key, to, mut value }) => {
                 self.find_effect(&effect)?.drag(&Cx::new(cx), &key, to, &mut value);
                 json(&Some(value))
             }
-            Call::Button { effect, param, instance, layer } => {
+            Call::Raster(RasterCall::Button { effect, param, instance, layer }) => {
                 self.find_effect(&effect)?.button(&crate::effect::Press { param, instance, layer })?;
                 Ok(serde_json::Value::Null)
             }
-            Call::Migrate { effect, from, mut values } => {
+            Call::Core(CoreCall::Migrate { effect, from, mut values }) => {
                 self.find_effect(&effect)?.migrate(from, &mut values);
                 json(&values)
             }
-            Call::Hook { kind, path } => {
+            Call::Core(CoreCall::Hook { kind, path }) => {
                 let (_, run) = self.hooks.iter().find(|(declared, _)| *declared == kind).ok_or_else(|| Error(format!("no hook {kind:?}")))?;
                 json(&run(&path)?)
             }
-            Call::Tool { tool, event } => {
+            Call::Core(CoreCall::Tool { tool, event }) => {
                 let (_, state) = self.tools.iter().find(|(spec, _)| spec.id == tool).ok_or_else(|| Error(format!("no tool `{tool}`")))?;
                 let mut overlay = Overlay::in_space(Space::Comp);
                 state
@@ -441,7 +446,7 @@ mod tests {
 
     fn controls(plugin: &Plugin, value: &str, events: Vec<UiEvent>) -> ControlsReply {
         let input = UiInput { events, ..Default::default() };
-        let call = Call::Controls { effect: "toggle".into(), param: "state".into(), instance: 1, value: value.into(), input };
+        let call = Call::Core(CoreCall::Controls { effect: "toggle".into(), param: "state".into(), instance: 1, value: value.into(), input });
         let reply = plugin.dispatch(&serde_json::to_vec(&call).unwrap_or_default(), &mut []);
         match serde_json::from_slice::<Outcome<ControlsReply>>(&reply) {
             Ok(Outcome::Ok(reply)) => reply,
@@ -474,12 +479,12 @@ mod tests {
             vec![address(source.as_ptr() as usize, 4), address(source.as_ptr() as usize, 0), address(out.as_mut_ptr() as usize, 4)]
         };
         let window = Window { size: [2, 2], first_row: 0, rows: 2 };
-        let render = Call::Render {
+        let render = Call::Raster(RasterCall::Render {
             effect: "copy".into(),
             cx: Default::default(),
             frame: crate::wire::FrameDesc { width: 2, height: 2, origin: [0, 0], input: Some(window), spread: true },
-        };
-        let pass = Call::Pass {
+        });
+        let pass = Call::Raster(RasterCall::Pass {
             effect: "copy".into(),
             cx: Default::default(),
             kernel: "k".into(),
@@ -489,7 +494,7 @@ mod tests {
             aux: None,
             out: window,
             spread: true,
-        };
+        });
         for call in [render, pass] {
             let reply = plugin.dispatch(&serde_json::to_vec(&call).unwrap(), &mut table(&mut written));
             let refused: Outcome<serde_json::Value> = serde_json::from_slice(&reply).unwrap();
@@ -519,7 +524,7 @@ mod tests {
         let plugin = Plugin::new().effect(TurnLeft);
         let mut pixels: Vec<Pixel> = (1..7).map(|v| [v as f32, 0.0, 0.0, 1.0]).collect();
         let frame = crate::wire::FrameDesc { width: 3, height: 2, origin: [0, 4], input: None, spread: false };
-        let call = Call::Render { effect: "turn-left".into(), cx: crate::RenderCx { size: [3, 9], ..Default::default() }, frame };
+        let call = Call::Raster(RasterCall::Render { effect: "turn-left".into(), cx: crate::RasterCx { size: [3, 9], ..Default::default() }, frame });
         let at = pixels.as_ptr();
         let reply: Outcome<serde_json::Value> = serde_json::from_slice(&plugin.dispatch(&serde_json::to_vec(&call).unwrap(), &mut pixels)).unwrap();
         assert!(matches!(reply, Outcome::Ok(_)), "{reply:?}");
@@ -680,7 +685,7 @@ mod tests {
 
     fn panel_text(plugin: &Plugin, instance: Option<&str>) -> String {
         let input = UiInput { instance: instance.map(str::to_string), ..Default::default() };
-        let call = Call::Panel { panel: "view".into(), input };
+        let call = Call::Core(CoreCall::Panel { panel: "view".into(), input });
         let reply = plugin.dispatch(&serde_json::to_vec(&call).unwrap_or_default(), &mut []);
         match serde_json::from_slice::<Outcome<PanelReply>>(&reply) {
             Ok(Outcome::Ok(PanelReply { widgets, .. })) => match &widgets[0] {
@@ -697,7 +702,8 @@ mod tests {
         assert!(plugin.contributions().panels[0].multiple);
         let texts = [panel_text(&plugin, Some("a")), panel_text(&plugin, Some("a")), panel_text(&plugin, Some("b")), panel_text(&plugin, None)];
         assert_eq!(texts, ["a 1", "a 2", "b 1", "- 1"]);
-        let call = Call::Panel { panel: "view".into(), input: UiInput { instance: Some("a".into()), closed: true, ..Default::default() } };
+        let call =
+            Call::Core(CoreCall::Panel { panel: "view".into(), input: UiInput { instance: Some("a".into()), closed: true, ..Default::default() } });
         let reply = plugin.dispatch(&serde_json::to_vec(&call).unwrap_or_default(), &mut []);
         assert!(matches!(serde_json::from_slice::<Outcome<PanelReply>>(&reply), Ok(Outcome::Ok(PanelReply { widgets, .. })) if widgets.is_empty()));
         assert_eq!([panel_text(&plugin, Some("a")), panel_text(&plugin, Some("b"))], ["a 1", "b 2"], "a closed instance starts again");
@@ -728,15 +734,15 @@ mod tests {
         });
         assert_eq!(plugin.contributions().hooks, [HookKind::BeforeExport]);
         let ask = |kind, path: &str| {
-            let call = Call::Hook { kind, path: path.into() };
+            let call = Call::Core(CoreCall::Hook { kind, path: path.into() });
             String::from_utf8(plugin.dispatch(&serde_json::to_vec(&call).unwrap_or_default(), &mut [])).unwrap_or_default()
         };
         assert_eq!(ask(HookKind::BeforeExport, "/out/a.mov"), r#"{"ok":{"reply":"continue"}}"#);
         assert_eq!(ask(HookKind::BeforeExport, "/out/a.gif"), r#"{"ok":{"reason":"GIF drops the alpha this comp needs","reply":"veto"}}"#);
         assert_eq!(ask(HookKind::BeforeSave, "/p.ec"), r#"{"err":"no hook BeforeSave"}"#);
         assert_eq!(
-            serde_json::to_string(&Call::Hook { kind: HookKind::BeforeSave, path: "/p.ec".into() }).unwrap_or_default(),
-            r#"{"call":"hook","kind":"before_save","path":"/p.ec"}"#
+            serde_json::to_string(&Call::Core(CoreCall::Hook { kind: HookKind::BeforeSave, path: "/p.ec".into() })).unwrap_or_default(),
+            r#"{"profile":"core","call":"hook","kind":"before_save","path":"/p.ec"}"#
         );
     }
 

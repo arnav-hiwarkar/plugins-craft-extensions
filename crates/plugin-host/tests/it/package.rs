@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use craft_plugin::{Pixel, RenderCx, RunMode, Value, native_target};
+use craft_plugin::{Pixel, RasterCx, RunMode, Value, native_target};
 use craft_plugin_host::{BundleError, PackageError, Plugin, Refusal, Registry};
 use serde_json::json;
 use zip::write::SimpleFileOptions;
@@ -28,7 +28,7 @@ fn crafted(entries: impl FnOnce(&mut zip::ZipWriter<std::fs::File>)) -> (tempfil
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("crafted.craftplugin");
     let mut writer = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
-    let manifest = json!({"id": "test.crafted", "name": "C", "version": "1", "entry": {"wasm": "c.wasm"}});
+    let manifest = json!({"id": "test.crafted", "name": "C", "version": "1.0.0", "api": 3, "entry": {"wasm": "c.wasm"}});
     writer.start_file("plugin.json", options()).unwrap();
     writer.write_all(manifest.to_string().as_bytes()).unwrap();
     writer.start_file("c.wasm", options()).unwrap();
@@ -67,7 +67,7 @@ fn a_packed_plugin_installs_loads_and_renders_a_frame() {
     let grants = registry.grants(&installed).unwrap();
 
     let plugin = Plugin::load(&registry.running(&installed), grants, root.path().join("data"), LOADING).unwrap();
-    let mut cx = RenderCx { size: [2, 1], scale: 1.0, ..Default::default() };
+    let mut cx = RasterCx { size: [2, 1], scale: 1.0, ..Default::default() };
     cx.params.insert("amount".into(), Value::Number(1.0));
     let mut pixels: Vec<Pixel> = vec![[0.25, 0.5, 1.0, 1.0], [0.0, 0.0, 0.0, 0.5]];
     plugin.render("invert", &cx, &craft_plugin::Layout::pointwise(), None, &mut pixels, Recorder::default).unwrap();
@@ -134,7 +134,7 @@ fn a_failed_install_from_a_package_leaves_the_old_version_working() {
     let mut writer = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
     writer.start_file("plugin.json", options()).unwrap();
     writer
-        .write_all(json!({"id": "test.probe", "name": "Probe", "version": "9.9.9", "entry": {"wasm": "probe.wasm"}}).to_string().as_bytes())
+        .write_all(json!({"id": "test.probe", "name": "Probe", "version": "9.9.9", "api": 3, "entry": {"wasm": "probe.wasm"}}).to_string().as_bytes())
         .unwrap();
     writer.start_file("../escape", options()).unwrap();
     writer.finish().unwrap();
@@ -166,7 +166,7 @@ fn hybrid_source() -> tempfile::TempDir {
     let native_file = super::native_filename();
     std::fs::copy(native.path().join(&native_file), wasm.path().join(&native_file)).unwrap();
     let manifest = json!({
-        "id": "test.probe", "name": "Probe", "version": "1.0.0",
+        "id": "test.probe", "name": "Probe", "version": "1.0.0", "api": 3,
         "entry": {"wasm": "probe.wasm", "native": {native_target(): native_file}},
     });
     std::fs::write(wasm.path().join("plugin.json"), manifest.to_string()).unwrap();
@@ -209,7 +209,7 @@ fn both_builds_of_a_plugin_give_the_same_picture() {
     let mut registry = Registry::open(root.path(), &super::app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
-    let mut cx = RenderCx { size: [2, 1], scale: 1.0, ..Default::default() };
+    let mut cx = RasterCx { size: [2, 1], scale: 1.0, ..Default::default() };
     cx.params.insert("amount".into(), Value::Number(1.0));
     for unsandboxed in [false, true] {
         registry.set_unsandboxed(&installed.manifest, unsandboxed).unwrap();
@@ -241,7 +241,7 @@ fn a_package_gives_its_manifest_without_being_unpacked() {
 fn data_only(root: &Path, luts: &[&str], present: &[&str]) -> PathBuf {
     let dir = root.join("looks");
     std::fs::create_dir_all(&dir).unwrap();
-    let manifest = json!({"id": "test.looks", "name": "Looks", "version": "1.0.0", "contributes": {"luts": luts, "presets": [
+    let manifest = json!({"id": "test.looks", "name": "Looks", "version": "1.0.0", "api": 3, "contributes": {"luts": luts, "presets": [
         {"effect": "ec.color.tint", "name": "Warm", "values": {"amount": 40.0}}]}});
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     present.iter().for_each(|name| std::fs::write(dir.join(name), "LUT_3D_SIZE 2\n").unwrap());

@@ -1,3 +1,4 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    BlendMode, Call, Channel, FrameDesc, Layout, LogLevel, MaskPath, ParamsAt, Permission, Pixel, Plan, PlanImage, PlanPass, RenderCx, Taps,
+    BlendMode, Call, Channel, FrameDesc, Layout, LogLevel, MaskPath, ParamsAt, Permission, Pixel, Plan, PlanImage, PlanPass, RasterCx, Taps,
     TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Widget, native_target,
 };
 use craft_plugin_host::testing::probe_dir;
@@ -102,7 +103,7 @@ fn bundle(kind: Kind, permissions: &[&str]) -> (tempfile::TempDir, Bundle) {
         Kind::Native => (json!({"native": {native_target(): native_file}}), native_file.as_str(), &built.native),
     };
     std::fs::write(dir.path().join(file), bytes).unwrap();
-    let manifest = json!({"id": "test.probe", "name": "Probe", "version": "1.0.0", "entry": entry, "permissions": permissions});
+    let manifest = json!({"id": "test.probe", "name": "Probe", "version": "1.0.0", "api": 3, "entry": entry, "permissions": permissions});
     std::fs::write(dir.path().join("plugin.json"), manifest.to_string()).unwrap();
     let bundle = Bundle::open(dir.path()).unwrap();
     (dir, bundle)
@@ -119,14 +120,16 @@ fn load(kind: Kind, permissions: &[&str]) -> Loaded {
     open(dir, bundle)
 }
 
-fn load_before_regions() -> Loaded {
+/// Why a plugin built before API 3, from a kept fixture with the manifest it shipped with, does not open.
+fn old_fixture_refusal(fixture: &str, entry: &str) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/probe-before-regions.wasm"), dir.path().join("probe.wasm")).unwrap();
-    let manifest = json!({"id": "test.probe-before-regions", "name": "Probe", "version": "1.0.0", "entry": {"wasm": "probe.wasm"}});
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures").join(fixture), dir.path().join(entry)).unwrap();
+    let manifest = json!({"id": "test.old", "name": "Old", "version": "1.0.0", "entry": {"wasm": entry}});
     std::fs::write(dir.path().join("plugin.json"), manifest.to_string()).unwrap();
-    let bundle = Bundle::open(dir.path()).unwrap();
-    open(dir, bundle)
+    Bundle::open(dir.path()).err().map(|error| error.to_string())
 }
+
+const REBUILD: &str = "plugin.json asks for api 1, but this app runs api 3 plugins only; rebuild the plugin with the current kit (craft-ext build) and install it again";
 
 fn open(dir: tempfile::TempDir, bundle: Bundle) -> Loaded {
     open_protecting(dir, bundle, Vec::new())
@@ -237,12 +240,12 @@ impl Host for Recorder {
     }
 }
 
-fn cx(width: u32, height: u32) -> RenderCx {
-    RenderCx { size: [width, height], scale: 1.0, time: 3.0, ..Default::default() }
+fn cx(width: u32, height: u32) -> RasterCx {
+    RasterCx { size: [width, height], scale: 1.0, time: Some(craft_plugin::TimeCx { time: 3.0, ..Default::default() }), ..Default::default() }
 }
 
 fn command(loaded: &Loaded, id: &str, host: &mut Recorder) -> Result<(), PluginError> {
-    loaded.plugin.call(&Call::Command { command: id.into() }, None, host)
+    loaded.plugin.call(&Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }), None, host)
 }
 
 fn each_kind(test: impl Fn(Kind)) {
@@ -471,11 +474,10 @@ fn a_render_of_a_part_of_the_frame_equals_that_part_cut_from_a_whole_render() {
         assert_eq!(pixels[0], [4007.0, 100.0, 0.5, 1.0], "{kind:?} the first pixel is the source pixel one row up");
         assert!(pixels == cut(&whole, width, part), "{kind:?} the part differs from the whole render");
     });
-    let before = load_before_regions();
-    let mut pixels = source.clone();
-    let area = pool.install(|| before.plugin.render("shift-down", &cx, &layout, Some(part), &mut pixels, Recorder::default)).unwrap();
-    assert_eq!(area, Rect { left: 0, right: 40, ..part }, "a plugin built before regions renders whole rows");
-    assert!(pixels == cut(&source, width, Rect { top: 100, bottom: 259, ..area }));
+    assert!(
+        old_fixture_refusal("probe-before-regions.wasm", "probe.wasm").is_some_and(|why| why.contains(REBUILD)),
+        "a plugin built before regions is refused"
+    );
 }
 
 #[test]
@@ -536,28 +538,10 @@ fn an_effect_that_maps_its_input_reads_the_rows_it_names_in_every_band() {
 }
 
 #[test]
-fn a_plugin_built_before_frames_had_separate_input_renders_the_same_pixels() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let (before, now) = (load_before_regions(), load(Kind::Wasm, &[]));
-    assert!(!before.plugin.contributions().separate_input && now.plugin.contributions().separate_input);
-    let (width, height) = (7usize, 700usize);
-    let mut cx = cx(width as u32, height as u32);
-    cx.params.insert("amount".into(), craft_plugin::Value::Number(0.25));
-    cx.params.insert("strength".into(), craft_plugin::Value::Number(0.75));
-    let source: Vec<Pixel> = (0..width * height).map(|i| [(i % 13) as f32 / 13.0, (i % 7) as f32 / 7.0, 0.25, 1.0]).collect();
-    for (effect, layout) in [("invert", Layout::pointwise()), ("shift-down", Layout::neighbourhood(2)), ("gpu-soften", Layout::whole_frame())] {
-        let render = |loaded: &Loaded| {
-            let mut pixels = source.clone();
-            pool.install(|| loaded.plugin.render(effect, &cx, &layout, None, &mut pixels, Recorder::default)).unwrap();
-            pixels
-        };
-        let (old, new) = (render(&before), render(&now));
-        assert!(old == new, "{effect} renders differently from the plugin built before");
-        assert!(old != source, "{effect} left the frame unchanged");
-        if effect == "invert" {
-            assert_eq!(old[0], [0.25, 0.25, 0.375, 1.0]);
-        }
-    }
+fn a_plugin_built_before_frames_had_separate_input_is_refused_with_rebuild_advice() {
+    let why = old_fixture_refusal("probe-before-regions.wasm", "probe.wasm");
+    assert!(why.as_deref().is_some_and(|why| why.contains(REBUILD)), "{why:?}");
+    assert!(load(Kind::Wasm, &[]).plugin.contributions().separate_input);
 }
 
 #[test]
@@ -587,7 +571,7 @@ fn a_panel_keeps_its_state_between_frames_and_reacts_to_events() {
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let frame = |events: Vec<UiEvent>| -> Vec<Widget> {
-            let call = Call::Panel { panel: "counter".into(), input: UiInput { events, size: [300.0, 200.0], ..Default::default() } };
+            let call = Call::Core(CoreCall::Panel { panel: "counter".into(), input: UiInput { events, size: [300.0, 200.0], ..Default::default() } });
             loaded.plugin.call::<craft_plugin::PanelReply>(&call, None, &mut Recorder::default()).unwrap().widgets
         };
         let first = frame(vec![]);
@@ -603,7 +587,7 @@ fn a_panel_keeps_its_state_between_frames_and_reacts_to_events() {
 
 fn panel_frame(loaded: &Loaded, panel: &str, retained: &mut Retained, now: Duration) -> bool {
     let Some(input) = retained.start([300.0, 200.0], now) else { return false };
-    let call = Call::Panel { panel: panel.into(), input: input.clone() };
+    let call = Call::Core(CoreCall::Panel { panel: panel.into(), input: input.clone() });
     let reply = loaded.plugin.call::<craft_plugin::PanelReply>(&call, None, &mut Recorder::default()).map_err(|e| e.to_string());
     retained.finish(reply, now);
     true
@@ -635,41 +619,11 @@ fn a_retained_panel_is_not_called_while_nothing_happens_for_a_hundred_frames() {
 }
 
 #[test]
-fn a_plugin_built_before_ui_levels_still_gets_the_clicks_on_its_panel() {
-    let before = load_before_regions();
-    assert_eq!(before.plugin.contributions().ui_level, 0);
-    let mut counter = Retained::with_level(before.plugin.contributions().event_level());
-    assert!(panel_frame(&before, "counter", &mut counter, Duration::ZERO));
-    let Widget::Button { id, .. } = counter.widgets()[0] else { panic!("button expected") };
-    counter.push(vec![UiEvent { id, kind: UiEventKind::Click }], "");
-    assert!(panel_frame(&before, "counter", &mut counter, Duration::from_millis(20)));
-    assert_eq!(texts(counter.widgets()).first().map(String::as_str), Some("1 clicks at speed 0"));
-}
-
-#[test]
-fn a_plugin_built_before_ui_levels_keeps_one_instance_so_its_tool_and_overlay_see_what_its_panel_set() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/shared-before-levels.wasm"), dir.path().join("shared.wasm")).unwrap();
-    let manifest = json!({"id": "test.shared-before-levels", "name": "Shared", "version": "1.0.0", "entry": {"wasm": "shared.wasm"}});
-    std::fs::write(dir.path().join("plugin.json"), manifest.to_string()).unwrap();
-    let bundle = Bundle::open(dir.path()).unwrap();
-    let before = open(dir, bundle);
-    assert_eq!(before.plugin.contributions().ui_level, 0);
-    let mut bump = Retained::with_level(before.plugin.contributions().event_level());
-    assert!(panel_frame(&before, "bump", &mut bump, Duration::ZERO));
-    let Widget::Button { id, .. } = bump.widgets()[0] else { panic!("button expected") };
-    bump.push(vec![UiEvent { id, kind: UiEventKind::Click }], "");
-    assert!(panel_frame(&before, "bump", &mut bump, Duration::from_millis(20)));
-    let written = |overlay: craft_plugin::Overlay| -> Vec<String> {
-        overlay.marks.into_iter().filter_map(|mark| if let craft_plugin::Shape::Text { text, .. } = mark.shape { Some(text) } else { None }).collect()
-    };
-    let event = craft_plugin::ToolEvent { kind: craft_plugin::ToolEventKind::Move, zoom: 1.0, ..Default::default() };
-    let tool = before.plugin.call(&Call::Tool { tool: "census".into(), event }, None, &mut Recorder::default()).map(written);
-    let overlay = before.plugin.call(&Call::Overlay { effect: "peek".into(), cx: cx(4, 4) }, None, &mut Recorder::default()).map(written);
-    assert_eq!(
-        (texts(bump.widgets()), tool, overlay),
-        (vec!["shared 1".to_string()], Ok(vec!["shared 1".to_string()]), Ok(vec!["shared 1".to_string()]))
-    );
+fn a_plugin_built_before_ui_levels_is_refused_with_rebuild_advice() {
+    for (fixture, entry) in [("probe-before-regions.wasm", "probe.wasm"), ("shared-before-levels.wasm", "shared.wasm")] {
+        let why = old_fixture_refusal(fixture, entry);
+        assert!(why.as_deref().is_some_and(|why| why.contains(REBUILD)), "{fixture}: {why:?}");
+    }
 }
 
 #[test]
@@ -682,8 +636,11 @@ fn two_clicks_on_one_button_made_during_a_call_are_counted_twice() {
         counter.invalidate();
         let slow = counter.start([300.0, 200.0], Duration::from_millis(16)).expect("an invalidated panel is called");
         counter.push(vec![UiEvent { id, kind: UiEventKind::Click }, UiEvent { id, kind: UiEventKind::Click }], "");
-        let reply =
-            loaded.plugin.call::<craft_plugin::PanelReply>(&Call::Panel { panel: "counter".into(), input: slow }, None, &mut Recorder::default());
+        let reply = loaded.plugin.call::<craft_plugin::PanelReply>(
+            &Call::Core(CoreCall::Panel { panel: "counter".into(), input: slow }),
+            None,
+            &mut Recorder::default(),
+        );
         counter.finish(reply.map_err(|e| e.to_string()), Duration::from_millis(16));
         let called = (2..6).filter(|frame| panel_frame(&loaded, "counter", &mut counter, Duration::from_millis(16 * frame))).count();
         assert_eq!(called, 2, "{kind:?}");
@@ -789,7 +746,10 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
     }
     let loaded = load_with_short_work(Kind::Wasm, &[]);
     std::fs::write(loaded._dir.path().join("relay.json"), json!({"command": "comp.info", "params": {}}).to_string()).unwrap();
-    let late = loaded.plugin.call::<()>(&Call::Command { command: "relay".into() }, None, &mut Slow).unwrap_err();
+    let late = loaded
+        .plugin
+        .call::<()>(&Call::Core(CoreCall::Command { command: "relay".into(), invoke: Default::default() }), None, &mut Slow)
+        .unwrap_err();
     assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
 }
 
@@ -1080,13 +1040,13 @@ fn an_empty_frame_renders_to_nothing_without_failing() {
         let loaded = load(kind, &[]);
         let mut none: Vec<Pixel> = Vec::new();
         for size in [[0, 0], [0, 720], [1280, 0]] {
-            let cx = RenderCx { size, scale: 1.0, ..Default::default() };
+            let cx = RasterCx { size, scale: 1.0, ..Default::default() };
             loaded
                 .plugin
                 .render("invert", &cx, &Layout::neighbourhood(0), None, &mut none, Recorder::default)
                 .unwrap_or_else(|e| panic!("{kind:?} {size:?}: {e}"));
         }
-        let wide = RenderCx { size: [1 << 31, 0], scale: 1.0, ..Default::default() };
+        let wide = RasterCx { size: [1 << 31, 0], scale: 1.0, ..Default::default() };
         let refused = loaded.plugin.render("invert", &wide, &Layout::pointwise(), None, &mut none, Recorder::default).unwrap_err();
         assert_eq!(
             refused.to_string(),
@@ -1181,7 +1141,7 @@ fn an_update_whose_entry_file_is_missing_keeps_the_working_install() {
     let installed = registry.install(source.path()).unwrap();
 
     let broken = tempfile::tempdir().unwrap();
-    let manifest = json!({"id": "test.probe", "name": "Probe", "version": "2.0.0", "entry": {"wasm": "probe.wasm"}, "permissions": []});
+    let manifest = json!({"id": "test.probe", "name": "Probe", "version": "2.0.0", "api": 3, "entry": {"wasm": "probe.wasm"}, "permissions": []});
     std::fs::write(broken.path().join("plugin.json"), manifest.to_string()).unwrap();
     let error = registry.install(broken.path()).unwrap_err();
     assert!(error.to_string().contains("missing"), "{error}");
@@ -1209,7 +1169,10 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
         let entry = running.entry_path().unwrap();
         let attempt = |command: &str, target: &Path| {
             aim_at(&registry.data_dir("test.probe"), target);
-            plugin.call::<()>(&Call::Command { command: command.into() }, None, &mut Recorder::default()).unwrap_err().to_string()
+            plugin
+                .call::<()>(&Call::Core(CoreCall::Command { command: command.into(), invoke: Default::default() }), None, &mut Recorder::default())
+                .unwrap_err()
+                .to_string()
         };
         for target in [compiled.join("planted.cwasm"), consent.clone(), entry.clone()] {
             let error = attempt("write-user", &target);
@@ -1236,7 +1199,14 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     let chosen = outside.path().join("chosen.txt");
     std::fs::write(&chosen, "chosen slowly").unwrap();
     let loaded = load_with_short_work(Kind::Wasm, &["files.write"]);
-    loaded.plugin.call::<()>(&Call::Command { command: "pick-and-read".into() }, None, &mut SlowPicker(chosen.clone())).unwrap();
+    loaded
+        .plugin
+        .call::<()>(
+            &Call::Core(CoreCall::Command { command: "pick-and-read".into(), invoke: Default::default() }),
+            None,
+            &mut SlowPicker(chosen.clone()),
+        )
+        .unwrap();
     assert_eq!(std::fs::read_to_string(loaded.data.path().join("data/picked.txt")).unwrap(), "chosen slowly");
     assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "overwritten");
 }
@@ -1261,7 +1231,14 @@ fn a_staged_call_keeps_its_cache_writes_apart_until_they_are_kept() {
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let memo = Memo::default();
-        loaded.plugin.call_staged::<()>(&Call::Command { command: "put-table".into() }, &mut Recorder::default(), &memo).unwrap();
+        loaded
+            .plugin
+            .call_staged::<()>(
+                &Call::Core(CoreCall::Command { command: "put-table".into(), invoke: Default::default() }),
+                &mut Recorder::default(),
+                &memo,
+            )
+            .unwrap();
         assert_eq!(loaded.plugin.cached("table"), None, "{kind:?}: a staged write stays out of the plugin's cache");
         assert_eq!(loaded.plugin.cached_in(&memo, "table").as_deref(), Some(&[4u8, 5, 6][..]), "{kind:?}");
         loaded.plugin.keep(memo);
@@ -1443,12 +1420,19 @@ fn a_picked_file_replaced_by_a_link_is_refused_and_a_new_save_target_is_not_foll
         let target = outside.path().join("new.txt");
         let saver = load(kind, &[]);
         let mut host = Recorder { picked: Some(target.clone()), ..Default::default() };
-        saver.plugin.call::<()>(&Call::Command { command: "pick-and-save".into() }, None, &mut host).unwrap();
+        saver
+            .plugin
+            .call::<()>(&Call::Core(CoreCall::Command { command: "pick-and-save".into(), invoke: Default::default() }), None, &mut host)
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved", "{kind:?}");
         std::fs::remove_file(&target).unwrap();
         std::os::unix::fs::symlink(&secret, &target).unwrap();
         aim(&saver, &target);
-        let error = saver.plugin.call::<()>(&Call::Command { command: "write-user".into() }, None, &mut host).unwrap_err().to_string();
+        let error = saver
+            .plugin
+            .call::<()>(&Call::Core(CoreCall::Command { command: "write-user".into(), invoke: Default::default() }), None, &mut host)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("is no longer the file the user picked"), "{kind:?} {error}");
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "not for the plugin", "{kind:?}");
     });
@@ -1647,7 +1631,7 @@ fn a_render_call_through_the_generic_entry_point_is_refused_and_writes_nothing()
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let frame = FrameDesc { width: 2, height: 1, origin: [0, 0], ..Default::default() };
-        let call = Call::Render { effect: "passes".into(), cx: cx(2, 1), frame };
+        let call = Call::Raster(RasterCall::Render { effect: "passes".into(), cx: cx(2, 1), frame });
         let mut pixels = vec![[0.25; 4]; 2];
         let error = loaded.plugin.call::<()>(&call, Some(&mut pixels), &mut Recorder::default()).unwrap_err();
         assert_eq!(error, PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()), "{kind:?}");
@@ -1697,7 +1681,8 @@ fn an_effect_with_a_parameter_id_ten_thousand_groups_deep_is_refused_at_load_wit
             craft_plugin::EffectSpec::new("deep", "Deep", "Probe").param(craft_plugin::Param::checkbox(&vec!["a"; 10_000].join("/"), "On", true))
         }
     }
-    let manifest = serde_json::from_value(json!({"id": "test.deep", "name": "Deep", "version": "1.0.0", "entry": {"wasm": "deep.wasm"}})).unwrap();
+    let manifest =
+        serde_json::from_value(json!({"id": "test.deep", "name": "Deep", "version": "1.0.0", "api": 3, "entry": {"wasm": "deep.wasm"}})).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let plugin = craft_plugin::Plugin::new().effect(Deep);
     let error =
@@ -1745,7 +1730,10 @@ fn sprite(kind: Kind, whole: bool, drawn: bool, size: [u32; 2], part: Option<Rec
     let mut cx = cx(size[0], size[1]);
     cx.params.insert("whole".into(), craft_plugin_host::Value::Bool(whole));
     cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(drawn));
-    let layout = loaded.plugin.call::<Layout>(&Call::Layout { effect: "sprite".into(), cx: cx.clone() }, None, &mut Recorder::default()).unwrap();
+    let layout = loaded
+        .plugin
+        .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+        .unwrap();
     assert_eq!(layout.ignores_input, drawn);
     let mut pixels = vec![[0.5; 4]; size[0] as usize * size[1] as usize];
     let area = pool.install(|| loaded.plugin.render("sprite", &cx, &layout, part, &mut pixels, Recorder::default)).unwrap();
@@ -1783,8 +1771,10 @@ fn several_generator_plugins_rendering_alternately_share_at_most_two_buffers_and
     cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(true));
     for round in 0..3 {
         for loaded in &others {
-            let layout =
-                loaded.plugin.call::<Layout>(&Call::Layout { effect: "sprite".into(), cx: cx.clone() }, None, &mut Recorder::default()).unwrap();
+            let layout = loaded
+                .plugin
+                .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+                .unwrap();
             let mut pixels = vec![[0.5; 4]; 300 * 260];
             pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut pixels, Recorder::default)).unwrap();
             assert!(pixels == expected, "round {round}");
@@ -1813,7 +1803,10 @@ fn a_generator_band_never_shows_what_an_earlier_finish_wrote_outside_its_rectang
         let loaded = load(kind, &[]);
         let mut cx = cx(300, 260);
         cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(true));
-        let layout = loaded.plugin.call::<Layout>(&Call::Layout { effect: "sprite".into(), cx: cx.clone() }, None, &mut Recorder::default()).unwrap();
+        let layout = loaded
+            .plugin
+            .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+            .unwrap();
         let mut first = vec![[0.5; 4]; 300 * 260];
         pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut first, || Scribbles(None))).unwrap();
         assert!(first.iter().all(|pixel| *pixel == [9.0; 4]), "{kind:?}: the first finish wrote every pixel it was given");
@@ -1834,7 +1827,10 @@ fn a_generator_whose_last_band_fails_leaves_its_input_whole() {
         let mut cx = cx(300, 260);
         cx.params.insert("drawn".into(), craft_plugin_host::Value::Bool(true));
         cx.params.insert("fails".into(), craft_plugin_host::Value::Bool(true));
-        let layout = loaded.plugin.call::<Layout>(&Call::Layout { effect: "sprite".into(), cx: cx.clone() }, None, &mut Recorder::default()).unwrap();
+        let layout = loaded
+            .plugin
+            .call::<Layout>(&Call::Raster(RasterCall::Layout { effect: "sprite".into(), cx: cx.clone() }), None, &mut Recorder::default())
+            .unwrap();
         let mut pixels = vec![[0.5; 4]; 300 * 260];
         let rendered = pool.install(|| loaded.plugin.render("sprite", &cx, &layout, None, &mut pixels, Recorder::default));
         assert!(rendered.is_err(), "{kind:?}");
@@ -1854,7 +1850,7 @@ fn a_drawn_rectangle_reaching_outside_the_frame_is_clipped_to_it() {
 
 #[test]
 fn a_sandboxed_plugin_names_its_module_by_the_digest_of_its_compiled_cache_entry_and_a_native_one_has_none() {
-    let wasm = load_before_regions();
+    let wasm = load(Kind::Wasm, &[]);
     let digest = wasm.plugin.module_digest().unwrap().to_string();
     let compiled = wasm.data.path().join(".compiled");
     let mut entries: Vec<String> = std::fs::read_dir(&compiled).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
@@ -2110,7 +2106,7 @@ fn a_list_of_a_hundred_thousand_rows_builds_only_its_view_and_activating_a_row_o
         let (mut files, mut host) = (Retained::new(), Recorder::default());
         let frame = |files: &mut Retained, host: &mut Recorder, now: u64| {
             let input = files.start([300.0, 200.0], Duration::from_millis(now))?;
-            let reply = loaded.plugin.call::<craft_plugin::PanelReply>(&Call::Panel { panel: "files".into(), input }, None, host);
+            let reply = loaded.plugin.call::<craft_plugin::PanelReply>(&Call::Core(CoreCall::Panel { panel: "files".into(), input }), None, host);
             files.finish(reply.map_err(|e| e.to_string()), Duration::from_millis(now));
             Some(())
         };

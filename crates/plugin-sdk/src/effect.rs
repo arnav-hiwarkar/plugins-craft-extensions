@@ -8,8 +8,8 @@ use crate::host;
 use crate::ui::Ui;
 use crate::viewer::Overlay;
 use crate::wire::{
-    AuxDesc, Channel, EffectSpec, HostCall, ImageDesc, LayerPlacement, Layout, MaskPath, ParamsAt, Pixel, Rect, RenderCx, Rendered, Scene, Value,
-    applied_padding,
+    AuxDesc, Channel, EffectSpec, HostCall, ImageDesc, LayerPlacement, Layout, MaskPath, ParamsAt, Pixel, RasterCx, RasterHostCall, Rect, Rendered,
+    Scene, SceneHostCall, TimeReadsHostCall, Value, applied_padding,
 };
 
 pub trait Effect: Send + Sync + 'static {
@@ -91,18 +91,18 @@ struct Band {
     size: Option<[u32; 2]>,
 }
 
-pub struct Cx(RenderCx, Band);
+pub struct Cx(RasterCx, Band);
 
 impl Deref for Cx {
-    type Target = RenderCx;
+    type Target = RasterCx;
 
-    fn deref(&self) -> &RenderCx {
+    fn deref(&self) -> &RasterCx {
         &self.0
     }
 }
 
 impl Cx {
-    pub fn new(cx: RenderCx) -> Self {
+    pub fn new(cx: RasterCx) -> Self {
         Cx(cx, Band::default())
     }
 
@@ -208,29 +208,32 @@ impl Cx {
     }
 
     pub fn layer(&self, param: &str) -> Option<Image> {
-        image(&HostCall::Layer { param: param.into(), time: None })
+        image(&HostCall::Raster(RasterHostCall::Layer { param: param.into() }))
     }
 
     pub fn layer_at(&self, param: &str, comp_time: f64) -> Option<Image> {
-        image(&HostCall::Layer { param: param.into(), time: Some(comp_time) })
+        image(&HostCall::TimeReads(TimeReadsHostCall::LayerAt { param: param.into(), time: comp_time }))
     }
 
     pub fn source_at(&self, layer_time: f64) -> Option<Image> {
-        image(&HostCall::Source { time: layer_time })
+        image(&HostCall::TimeReads(TimeReadsHostCall::Source { time: layer_time }))
     }
 
     pub fn masks(&self) -> Vec<MaskPath> {
-        host::call(&HostCall::Masks, &[]).map(|(masks, _)| masks).unwrap_or_default()
+        host::call(&HostCall::Raster(RasterHostCall::Masks), &[]).map(|(masks, _)| masks).unwrap_or_default()
     }
 
     pub fn mask_coverage(&self, mask: Option<u32>) -> Result<Option<crate::Plane>> {
-        let call = HostCall::MaskCoverage { mask, rows: self.1.rows, size: self.1.size };
+        let call = HostCall::Raster(RasterHostCall::MaskCoverage { mask, rows: self.1.rows, size: self.1.size });
         let (desc, bulk) = host::call::<Option<crate::PlaneDesc>>(&call, &[])?;
         Ok(desc.map(|desc| crate::Plane::of(desc, bulk.bytes())))
     }
 
     pub fn aux(&self, channels: &[Channel]) -> Result<Option<Aux>> {
-        let (desc, bulk) = host::call::<Option<AuxDesc>>(&HostCall::Aux { channels: channels.to_vec(), rows: self.1.rows, size: self.1.size }, &[])?;
+        let (desc, bulk) = host::call::<Option<AuxDesc>>(
+            &HostCall::Raster(RasterHostCall::Aux { channels: channels.to_vec(), rows: self.1.rows, size: self.1.size }),
+            &[],
+        )?;
         Ok(desc.map(|desc| Aux::of(desc, bulk.bytes())))
     }
 
@@ -245,22 +248,24 @@ impl Cx {
     pub fn at(&self, layer_time: f64) -> Option<Cx> {
         let answer = params_at(layer_time)?;
         let mut cx = self.0.clone();
-        cx.comp_time += layer_time - cx.time;
-        cx.time = layer_time;
+        if let Some(time) = &mut cx.time {
+            time.comp_time += layer_time - time.time;
+            time.time = layer_time;
+        }
         cx.params = answer.params;
         Some(Cx(cx, self.1))
     }
 
     pub fn param_history(&self) -> Option<u64> {
-        params_at(self.time)?.history
+        params_at(self.time?.time)?.history
     }
 
     pub fn scene(&self) -> Option<Scene> {
-        host::call(&HostCall::Scene, &[]).ok().map(|(scene, _)| scene)
+        host::call(&HostCall::Scene(SceneHostCall::Scene), &[]).ok().map(|(scene, _)| scene)
     }
 
     pub fn scene_at(&self, comp_time: f64) -> crate::Result<Scene> {
-        host::call(&HostCall::SceneAt { time: comp_time }, &[]).map(|(scene, _)| scene)
+        host::call(&HostCall::Scene(SceneHostCall::SceneAt { time: comp_time }), &[]).map(|(scene, _)| scene)
     }
 
     pub fn layer_data(&self, key: &str) -> crate::Result<Option<Vec<u8>>> {
@@ -277,11 +282,11 @@ impl Cx {
 }
 
 fn placement(param: &str, time: Option<f64>) -> crate::Result<LayerPlacement> {
-    host::call(&HostCall::Placement { param: param.into(), time }, &[]).map(|(placement, _)| placement)
+    host::call(&HostCall::Scene(SceneHostCall::Placement { param: param.into(), time }), &[]).map(|(placement, _)| placement)
 }
 
 fn params_at(time: f64) -> Option<ParamsAt> {
-    host::call(&HostCall::ParamsAt { time }, &[]).ok().map(|(answer, _)| answer)
+    host::call(&HostCall::TimeReads(TimeReadsHostCall::ParamsAt { time }), &[]).ok().map(|(answer, _)| answer)
 }
 
 fn image(call: &HostCall) -> Option<Image> {

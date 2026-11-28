@@ -8,7 +8,7 @@ const GLOW: &str = "io.github.alice.glow";
 fn bundle(version: &str, permissions: &[&str]) -> TempDir {
     let dir = TempDir::new().unwrap();
     let manifest = serde_json::json!({
-        "id": GLOW, "name": "Glow", "version": version, "entry": {"wasm": "glow.wasm"}, "permissions": permissions
+        "id": GLOW, "name": "Glow", "version": version, "api": 3, "entry": {"wasm": "glow.wasm"}, "permissions": permissions
     });
     std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
     std::fs::write(dir.path().join("glow.wasm"), b"\0asm\x01\0\0\0").unwrap();
@@ -199,11 +199,11 @@ fn revocations_fail_closed_when_the_id_or_version_cannot_be_read() {
     let (mut ec, _) = apps(suite.path());
     ec.set_revocations(vec![revocation(Severity::BlockNew)]);
     let loose = bundle("build-7", &[]);
-    assert!(matches!(ec.install(loose.path()), Err(BundleError::Refused(_, Refusal::Revoked(Severity::BlockNew)))));
+    assert!(matches!(ec.install(loose.path()), Err(BundleError::Manifest(craft_plugin::ManifestError::Version(_)))));
 
     ec.set_revocations(Vec::new());
     let odd = bundle("1.0.0", &[]);
-    let manifest = serde_json::json!({"id": "io.github.alice.glow-", "name": "Glow", "version": "1.0.0", "entry": {"wasm": "glow.wasm"}});
+    let manifest = serde_json::json!({"id": "io.github.alice.glow-", "name": "Glow", "version": "1.0.0", "api": 3, "entry": {"wasm": "glow.wasm"}});
     std::fs::write(odd.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
     assert!(Manifest::parse(&manifest.to_string()).is_ok());
     assert!(matches!(ec.install(odd.path()), Err(BundleError::Refused(_, Refusal::Unchecked(_)))));
@@ -390,7 +390,7 @@ fn uninstall_clears_every_apps_consent_and_collects_once_the_last_lease_ends() {
     assert!(installed.dir.is_dir(), "the running app keeps its files");
     drop(running);
     let mut other = bundle("1.0.0", &[]);
-    let manifest = serde_json::json!({"id": "io.github.bob.other", "name": "Other", "version": "1.0.0", "entry": {"wasm": "glow.wasm"}});
+    let manifest = serde_json::json!({"id": "io.github.bob.other", "name": "Other", "version": "1.0.0", "api": 3, "entry": {"wasm": "glow.wasm"}});
     std::fs::write(other.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
     pc.install(other.path()).unwrap();
     assert!(!suite.path().join("plugins").join(GLOW).exists(), "the next install collects the uninstalled folder");
@@ -608,7 +608,7 @@ fn a_first_install_that_stopped_after_publishing_leaves_an_orphan_and_never_trig
     assert!(!fresh.path().join(STORE_FILE).exists());
 
     let mut other = bundle("1.0.0", &[]);
-    let manifest = serde_json::json!({"id": "io.github.bob.other", "name": "Other", "version": "1.0.0", "entry": {"wasm": "glow.wasm"}});
+    let manifest = serde_json::json!({"id": "io.github.bob.other", "name": "Other", "version": "1.0.0", "api": 3, "entry": {"wasm": "glow.wasm"}});
     std::fs::write(other.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
     ec.install(other.path()).unwrap();
     assert!(!orphan.exists(), "the next change collects it");
@@ -753,7 +753,7 @@ fn two_recoveries_at_once_quarantine_a_crashed_run_once() {
 fn made_for(version: &str, range: &str) -> TempDir {
     let dir = bundle(version, &[]);
     let manifest = serde_json::json!({
-        "id": GLOW, "name": "Glow", "version": version, "entry": {"wasm": "glow.wasm"}, "apps": {"effectcraft": range}
+        "id": GLOW, "name": "Glow", "version": version, "api": 3, "entry": {"wasm": "glow.wasm"}, "apps": {"effectcraft": range}
     });
     std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
     dir

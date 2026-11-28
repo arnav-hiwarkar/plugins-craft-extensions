@@ -1,0 +1,7 @@
+asset:        shared.wasm
+title:        The shared-instance plugin (a panel button bumps a static its tool and its effect overlay read), built at API 3
+author:       Craft contributors
+source:       original work, built from crates/plugin-host/tests/it/fixtures/shared-before-levels.rs with shared-before-levels.toml beside it pointed at crates/plugin-sdk at API 3 (wip/api3), cargo build --release --target wasm32-unknown-unknown
+license:      MIT OR Apache-2.0
+added:        2026-11-29 by Craft contributors (Claude agent, run-1129 API3-K)
+notes:        Read by crates/cli/tests/it/main.rs. Rebuild it when the plugin wire changes.

@@ -1,8 +1,9 @@
+use craft_plugin::{CoreCall, DocHostCall};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use craft_plugin::doc::{self, DocEdit, DocInfo, DocMade, DocOp, DocRead, Interp, Key, LayerId, LayerKind, PropPath, Ref};
-use craft_plugin::{Call, Cx, Effect, EffectSpec, Frame, HostCall, Layout, Permission, RenderCx};
+use craft_plugin::{Call, Cx, Effect, EffectSpec, Frame, HostCall, Layout, Permission, RasterCx};
 use craft_plugin_host::{Access, Host, Limits, Plugin};
 use serde_json::{Value, json};
 
@@ -41,14 +42,17 @@ impl Host for Document {
 
 fn load(permissions: &[&str], plugin: craft_plugin::Plugin) -> (tempfile::TempDir, Plugin) {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = json!({"id": "test.doc", "name": "Doc", "version": "1.0.0", "entry": {"wasm": "doc.wasm"}, "permissions": permissions});
+    let manifest = json!({"id": "test.doc", "name": "Doc", "version": "1.0.0", "api": 3, "entry": {"wasm": "doc.wasm"}, "permissions": permissions});
     let manifest = serde_json::from_value(manifest).unwrap();
     let plugin = Plugin::in_process(manifest, plugin, dir.path().into(), dir.path().join("data"), Limits::default()).unwrap();
     (dir, plugin)
 }
 
 fn run(plugin: &Plugin, command: &str, host: &mut Document) -> Result<(), String> {
-    plugin.call::<Value>(&Call::Command { command: command.into() }, None, host).map(drop).map_err(|e| e.to_string())
+    plugin
+        .call::<Value>(&Call::Core(CoreCall::Command { command: command.into(), invoke: Default::default() }), None, host)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -97,7 +101,7 @@ fn an_edit_reaches_the_host_as_one_request_in_step_order() {
 
 fn send(edit: Value) -> craft_plugin::Result<()> {
     let edit: DocEdit = serde_json::from_value(edit)?;
-    craft_plugin::host::call::<Value>(&HostCall::DocEdit { edit }, &[]).map(drop)
+    craft_plugin::host::call::<Value>(&HostCall::Doc(DocHostCall::Edit { edit }), &[]).map(drop)
 }
 
 #[test]
@@ -159,7 +163,7 @@ impl Effect for Reads {
 #[test]
 fn doc_calls_are_refused_while_rendering() {
     let (_dir, plugin) = load(&["document.read", "document.write"], craft_plugin::Plugin::new().effect(Reads));
-    let cx = RenderCx { params: BTreeMap::new(), size: [2, 1], scale: 1.0, ..Default::default() };
+    let cx = RasterCx { params: BTreeMap::new(), size: [2, 1], scale: 1.0, ..Default::default() };
     let mut pixels = vec![[0.5; 4]; 2];
     plugin.render("reads", &cx, &Layout::pointwise(), None, &mut pixels, Document::default).unwrap();
     let answer = RENDER_READ.lock().unwrap().clone().unwrap();

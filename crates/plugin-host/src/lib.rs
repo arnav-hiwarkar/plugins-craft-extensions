@@ -33,7 +33,7 @@ pub use craft_plugin::{
     AudioRequest, Blend, Call, Camera, Channel, CommandSpec, ContributedPreset, Contributions, ControlsReply, Cull, Draw, EffectSpec, Entry, Focus,
     Form, FrameDesc, FrameRequest, Gradient, HookKind, HookReply, ItemKind, LayerPlacement, Layout, Light, LightKind, Manifest, MaskPath,
     MissingPolicy, PanelReply, PanelSpec, Param, ParamKind, ParamsAt, Permission, PickFile, Pixel, Place, Plan, PlanData, PlanImage, PlanPass,
-    PluginRef, Rect, RenderCx, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget, applied_padding,
+    PluginRef, RasterCx, Rect, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget, applied_padding,
     default_curves_text,
 };
 pub use host::{Access, AuxPlanes, Host, MAX_FRAME_SCALE, Origin, Pixels, Samples, check_frame};

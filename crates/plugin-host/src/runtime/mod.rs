@@ -7,6 +7,7 @@ mod serve;
 mod tasks;
 mod wasm;
 
+use craft_plugin::CoreCall;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -327,7 +328,7 @@ impl Engine {
     }
 
     pub fn start(self: &Arc<Self>, task: &str, args: Value, project: Project) -> Result<u64, String> {
-        let request = serde_json::to_vec(&Call::Task { task: task.into(), args }).map_err(|e| e.to_string())?;
+        let request = serde_json::to_vec(&Call::Core(CoreCall::Task { task: task.into(), args })).map_err(|e| e.to_string())?;
         let (id, slot) = self.identity.tasks.add(task, project)?;
         let (engine, running) = (self.clone(), slot.clone());
         let name = task.to_string();

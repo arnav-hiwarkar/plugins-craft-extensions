@@ -1,9 +1,10 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use craft_plugin::{Call, RenderCx, ToolEvent, ToolEventKind};
+use craft_plugin::{Call, RasterCx, ToolEvent, ToolEventKind};
 use craft_plugin_host::MAX_BACKLOG;
 use craft_plugin_host::forward::{AppQueue, Bound, Lanes, Live, Queued, Waker, merges};
 
@@ -115,24 +116,24 @@ impl Rig {
 }
 
 fn overlay(effect: &str) -> Call {
-    Call::Overlay { effect: effect.into(), cx: RenderCx::default() }
+    Call::Raster(RasterCall::Overlay { effect: effect.into(), cx: RasterCx::default() })
 }
 
 fn drag(handle: &str, value: &str) -> Call {
-    Call::Drag { effect: "e".into(), cx: RenderCx::default(), key: handle.into(), to: [0.0, 0.0], value: value.into() }
+    Call::Raster(RasterCall::Drag { effect: "e".into(), cx: RasterCx::default(), key: handle.into(), to: [0.0, 0.0], value: value.into() })
 }
 
 fn tool(kind: ToolEventKind, x: f64) -> Call {
-    Call::Tool { tool: "t".into(), event: ToolEvent { kind, comp: [x, 0.0], zoom: 1.0, ..Default::default() } }
+    Call::Core(CoreCall::Tool { tool: "t".into(), event: ToolEvent { kind, comp: [x, 0.0], zoom: 1.0, ..Default::default() } })
 }
 
 fn labels(calls: &[Call]) -> Vec<String> {
     calls
         .iter()
         .map(|call| match call {
-            Call::Overlay { effect, .. } => effect.clone(),
-            Call::Drag { key, value, .. } => format!("{key}:{value}"),
-            Call::Tool { event, .. } => format!("{:?}{}", event.kind, event.comp[0]),
+            Call::Raster(RasterCall::Overlay { effect, .. }) => effect.clone(),
+            Call::Raster(RasterCall::Drag { key, value, .. }) => format!("{key}:{value}"),
+            Call::Core(CoreCall::Tool { event, .. }) => format!("{:?}{}", event.kind, event.comp[0]),
             other => format!("{other:?}"),
         })
         .collect()
@@ -183,7 +184,7 @@ fn a_tool_lane_past_its_bound_drops_its_oldest_moves_and_keeps_every_key() {
     let of = |wanted: ToolEventKind| -> Vec<f64> {
         ran.iter()
             .filter_map(|call| match call {
-                Call::Tool { event, .. } if event.kind == wanted => Some(event.comp[0]),
+                Call::Core(CoreCall::Tool { event, .. }) if event.kind == wanted => Some(event.comp[0]),
                 _ => None,
             })
             .collect()
@@ -198,7 +199,7 @@ fn a_tool_lane_past_its_bound_drops_its_oldest_moves_and_keeps_every_key() {
 fn a_request_waiting_for_a_stopped_load_is_dropped_and_the_new_load_gets_its_own_worker() {
     let mut rig = Rig::new();
     let first = Load::new("test.reloaded");
-    let command = || Call::Command { command: "none".into() };
+    let command = || Call::Core(CoreCall::Command { command: "none".into(), invoke: Default::default() });
     rig.post(&first, 1, 0, command());
     rig.post(&first, 1, 0, command());
     rig.started.recv_timeout(PATIENCE).expect("the first request starts");

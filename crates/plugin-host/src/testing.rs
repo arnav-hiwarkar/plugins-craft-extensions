@@ -1,3 +1,4 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -5,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use craft_plugin::{
     AppEvent, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place,
-    Plan, PlanPass, Pointer, PointerPhase, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, Topic, UiEvent, UiEventKind, UiInput, Value,
+    Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, TaskStatus, ToolEvent, ToolEventKind, Topic, UiEvent, UiEventKind, UiInput, Value,
     Widget,
 };
 pub use serde_json::json;
@@ -604,13 +605,17 @@ impl TestPlugin {
 
     pub fn command(&self, id: &str) -> Result<(), String> {
         self.plugin
-            .call::<serde_json::Value>(&Call::Command { command: id.into() }, None, &mut TestHost::bare(&self.recorder))
+            .call::<serde_json::Value>(
+                &Call::Core(CoreCall::Command { command: id.into(), invoke: Default::default() }),
+                None,
+                &mut TestHost::bare(&self.recorder),
+            )
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {
-        let call = Call::Button { effect: effect.into(), param: param.into(), instance: 1, layer: 1 };
+        let call = Call::Raster(RasterCall::Button { effect: effect.into(), param: param.into(), instance: 1, layer: 1 });
         self.plugin.call::<serde_json::Value>(&call, None, &mut TestHost::bare(&self.recorder)).map(|_| ()).map_err(|e| e.to_string())
     }
 
@@ -643,12 +648,12 @@ impl TestPlugin {
     }
 
     pub fn migrate(&self, effect: &str, from: u32, values: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, String> {
-        let call = Call::Migrate { effect: effect.into(), from, values };
+        let call = Call::Core(CoreCall::Migrate { effect: effect.into(), from, values });
         self.plugin.call(&call, None, &mut TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
     }
 
     pub fn tool(&self, id: &str, event: ToolEvent) -> Result<Overlay, String> {
-        self.plugin.call(&Call::Tool { tool: id.into(), event }, None, &mut TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
+        self.plugin.call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, &mut TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
     }
 
     pub fn panel(&self, id: &str) -> Result<PanelTest<'_>, String> {
@@ -792,7 +797,7 @@ impl Render<'_> {
         self
     }
 
-    fn cx(&self, spec: &EffectSpec, source: &Picture, size: [u32; 2], offset: [f64; 2]) -> Result<RenderCx, String> {
+    fn cx(&self, spec: &EffectSpec, source: &Picture, size: [u32; 2], offset: [f64; 2]) -> Result<RasterCx, String> {
         let layer_size = [f64::from(source.width), f64::from(source.height)].map(|side| side / self.scale);
         let mut params: BTreeMap<String, Value> = spec
             .params
@@ -819,18 +824,16 @@ impl Render<'_> {
                 _ => {}
             }
         }
-        Ok(RenderCx {
+        Ok(RasterCx {
             params,
-            time: self.time,
-            comp_time: self.time,
-            frame_rate: 30.0,
             scale: self.scale,
             layer_size,
             offset,
             size,
             instance: 1,
             float: self.float,
-            linear: false,
+            space: false.into(),
+            time: Some(craft_plugin::TimeCx { time: self.time, comp_time: self.time, frame_rate: 30.0 }),
         })
     }
 
@@ -842,17 +845,23 @@ impl Render<'_> {
         let spec = self.plugin.spec(&self.effect)?;
         let cx = self.cx(spec, source, [source.width, source.height], [0.0; 2])?;
         let mut host = self.host(source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        let layout: Layout =
-            self.plugin.plugin.call(&Call::Layout { effect: self.effect.clone(), cx: cx.clone() }, None, &mut host).map_err(|e| e.to_string())?;
+        let layout: Layout = self
+            .plugin
+            .plugin
+            .call(&Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }), None, &mut host)
+            .map_err(|e| e.to_string())?;
         Ok(Layout { padding: layout.padding.map(|side| side.min(MAX_PADDING)), ..layout })
     }
 
     pub fn overlay(&self) -> Result<Overlay, String> {
         let source = self.source();
         let spec = self.plugin.spec(&self.effect)?;
-        let cx = RenderCx { scale: 1.0, ..self.cx(spec, &source, [source.width, source.height], [0.0; 2])? };
+        let cx = RasterCx { scale: 1.0, ..self.cx(spec, &source, [source.width, source.height], [0.0; 2])? };
         let mut host = self.host(&source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        self.plugin.plugin.call(&Call::Overlay { effect: self.effect.clone(), cx: cx.clone() }, None, &mut host).map_err(|e| e.to_string())
+        self.plugin
+            .plugin
+            .call(&Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }), None, &mut host)
+            .map_err(|e| e.to_string())
     }
 
     fn host<'h>(
@@ -861,7 +870,7 @@ impl Render<'_> {
         layers: &'h BTreeMap<String, Picture>,
         masks: &'h [MaskPath],
         aux: Option<&'h AuxPlanes>,
-        cx: &'h RenderCx,
+        cx: &'h RasterCx,
         pad: [u32; 4],
     ) -> TestHost<'h> {
         TestHost {
@@ -1009,7 +1018,7 @@ impl<'a> PanelTest<'a> {
         let subscribed: Vec<Topic> = self.state.iter().map(AppEvent::topic).filter(|topic| self.retained.subscribed(*topic)).collect();
         let input = UiInput { size: PANEL_SIZE, instance: self.instance.clone(), ..input };
         self.calls += 1;
-        let call = Call::Panel { panel: self.id.clone(), input };
+        let call = Call::Core(CoreCall::Panel { panel: self.id.clone(), input });
         let reply: Result<PanelReply, String> =
             self.plugin.plugin.call(&call, None, &mut TestHost::bare(&self.plugin.recorder)).map_err(|e| e.to_string());
         let failed = reply.as_ref().err().cloned();

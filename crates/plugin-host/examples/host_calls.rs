@@ -1,8 +1,9 @@
+use craft_plugin::RasterCall;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::Path;
 use std::time::Instant;
 
-use craft_plugin::{Call, Layout, Pixel, RenderCx, Value, native_target};
+use craft_plugin::{Call, Layout, Pixel, RasterCx, Value, native_target};
 use craft_plugin_host::{Bundle, Host, Limits, Plugin};
 use serde_json::json;
 
@@ -23,15 +24,21 @@ fn plugin(wasm: bool) -> Plugin {
     let _ = std::fs::remove_file(dir.join(&file));
     std::fs::copy(from.join(&file), dir.join(&file)).unwrap();
     let entry = if wasm { json!({"wasm": file}) } else { json!({"native": {native_target(): file}}) };
-    let manifest = json!({"id": "bench.host-calls", "name": "Host Calls", "version": "1", "entry": entry});
+    let manifest = json!({"id": "bench.host-calls", "name": "Host Calls", "version": "1.0.0", "api": 3, "entry": entry});
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     Plugin::load(&Bundle::open(&dir).unwrap(), Default::default(), dir.with_extension("data"), Limits::default()).unwrap()
 }
 
 fn render_ms(plugin: &Plugin, calls: u64) -> f64 {
-    let mut cx = RenderCx { size: SIZE, scale: 1.0, frame_rate: 24.0, layer_size: [8.0, 8.0], ..Default::default() };
+    let mut cx = RasterCx {
+        size: SIZE,
+        scale: 1.0,
+        time: Some(craft_plugin::TimeCx { frame_rate: 24.0, ..Default::default() }),
+        layer_size: [8.0, 8.0],
+        ..Default::default()
+    };
     cx.params.insert("calls".into(), Value::Number(calls as f64));
-    let layout: Layout = plugin.call(&Call::Layout { effect: EFFECT.into(), cx: cx.clone() }, None, &mut NoHost).unwrap();
+    let layout: Layout = plugin.call(&Call::Raster(RasterCall::Layout { effect: EFFECT.into(), cx: cx.clone() }), None, &mut NoHost).unwrap();
     let mut pixels: Vec<Pixel> = vec![[0.5; 4]; 64];
     let start = Instant::now();
     plugin.render(EFFECT, &cx, &layout, None, &mut pixels, || NoHost).unwrap();

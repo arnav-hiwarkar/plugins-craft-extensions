@@ -1,22 +1,20 @@
-use craft_plugin::{RenderCx, Scene};
+use craft_plugin::{RasterCx, Scene, TimeCx};
 
-fn cx(size: [u32; 2], scale: f64, offset: [f64; 2]) -> RenderCx {
-    RenderCx {
+fn cx(size: [u32; 2], scale: f64, offset: [f64; 2]) -> RasterCx {
+    RasterCx {
         params: Default::default(),
-        time: 0.0,
-        comp_time: 0.0,
-        frame_rate: 24.0,
         scale,
         layer_size: [640.0, 360.0],
         offset,
         size,
         instance: 0,
         float: true,
-        linear: true,
+        space: true.into(),
+        time: Some(TimeCx { time: 0.0, comp_time: 0.0, frame_rate: 24.0 }),
     }
 }
 
-fn pixel_through_clip_space(scene: &Scene, cx: &RenderCx, point: [f64; 3]) -> ([f64; 2], f64) {
+fn pixel_through_clip_space(scene: &Scene, cx: &RasterCx, point: [f64; 3]) -> ([f64; 2], f64) {
     let m = scene.view_projection(cx).expect("a scene with a projection");
     let p = [point[0] as f32, point[1] as f32, point[2] as f32, 1.0];
     let clip: [f64; 4] = std::array::from_fn(|row| (0..4).map(|col| f64::from(m[col * 4 + row] * p[col])).sum());

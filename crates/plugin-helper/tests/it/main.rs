@@ -1,11 +1,12 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use craft_plugin::CoreCall;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use craft_plugin::{Call, Layout, RenderCx, native_target};
+use craft_plugin::{Call, Layout, RasterCx, native_target};
 use craft_plugin_host::{ApprovedBundle, Host, Limits, Plugin, PluginError, Rect, Refusal, Registry};
 use serde_json::json;
 
@@ -64,7 +65,7 @@ impl Probe {
         let name = source.file_name().unwrap().to_str().unwrap();
         std::fs::copy(&source, bundle.join(name)).unwrap();
         let manifest = json!({
-            "id": "test.native-helper", "name": "Native probe", "version": "1.0.0",
+            "id": "test.native-helper", "name": "Native probe", "version": "1.0.0", "api": 3,
             "entry": {"native": {native_target(): name}}, "permissions": ["files.write"]
         });
         std::fs::write(bundle.join("plugin.json"), manifest.to_string()).unwrap();
@@ -82,7 +83,7 @@ impl Probe {
     }
 
     fn command(&self, command: &str) -> Result<(), PluginError> {
-        self.plugin.call(&Call::Command { command: command.into() }, None, &mut NoHost)
+        self.plugin.call(&Call::Core(CoreCall::Command { command: command.into(), invoke: Default::default() }), None, &mut NoHost)
     }
 
     fn pid(&self) -> u32 {
@@ -110,7 +111,7 @@ fn native_helper_renders_exact_pixels_and_proxies_host_bulk() {
         let probe = Probe::start(Duration::from_secs(2));
         let original = [0.125, 0.25, 0.5, 1.0];
         let mut pixels = vec![original; 64 * 64];
-        let cx = RenderCx { size: [64, 64], ..RenderCx::default() };
+        let cx = RasterCx { size: [64, 64], ..RasterCx::default() };
         let started = Instant::now();
         let rect = probe.plugin.render("invert", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
         eprintln!("native helper 64x64 render round-trip: {:?}", started.elapsed());
@@ -166,7 +167,7 @@ fn native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a
         assert!(running.is_dir(), "the running helper's lease keeps the folder it loaded");
         assert!(matches!(probe.command("crash"), Err(PluginError::Trap(_))));
         let mut pixels = vec![[0.125, 0.25, 0.5, 1.0]];
-        let cx = RenderCx { size: [1, 1], ..RenderCx::default() };
+        let cx = RasterCx { size: [1, 1], ..RasterCx::default() };
         probe.plugin.render("invert", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
         assert_eq!(pixels, [[0.625, 0.5, 0.25, 1.0]], "the restarted helper runs the approved files");
         drop(probe.plugin);

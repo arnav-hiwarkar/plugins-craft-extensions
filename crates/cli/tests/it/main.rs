@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output};
 
-const WASM: &[u8] = include_bytes!("../../../plugin-host/tests/it/fixtures/shared-before-levels.wasm");
+const WASM: &[u8] = include_bytes!("fixtures/shared.wasm");
 
 fn invoke(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_craft-ext")).current_dir(dir).args(args).output().unwrap()
@@ -32,7 +32,7 @@ fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     fs::write(project.join("en.json"), "{}").unwrap();
     let manifest_path = project.join("plugin.json");
     let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(manifest["api"], 2);
+    assert_eq!(manifest["api"], 3);
     manifest["help"] = "docs/help.md".into();
     manifest["changes"] = "CHANGES.md".into();
     manifest["strings"] = serde_json::json!({"en": "en.json"});
@@ -89,7 +89,7 @@ fn fixture(dir: &Path, manifest: &str) {
 #[test]
 fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
     assert_eq!(succeeds(dir.path(), &["check"]), "no fixtures: smoke render only\nChecked test.shared and rendered 1 effect(s).\n");
     let output = invoke(dir.path(), &["check", "--bless"]);
     assert!(!output.status.success());
@@ -110,7 +110,7 @@ fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
 #[test]
 fn check_reports_a_broken_manifest() {
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), r#"{"id":"invalid plugin","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+    fixture(dir.path(), r#"{"id":"invalid plugin","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
     let output = invoke(dir.path(), &["check"]);
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
@@ -171,7 +171,7 @@ fn check_compares_named_fixtures_and_bless_replaces_the_expected_image() {
     use craft_plugin_host::testing::Picture;
 
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
     let folder = dir.path().join("fixtures/white");
     let input = Picture { width: 1, height: 1, pixels: vec![[1.0; 4]] };
     input.save(&folder.join("input.png")).unwrap();
@@ -215,7 +215,7 @@ fn check_rejects_symlinked_fixture_directories_and_baselines() {
     use craft_plugin_host::testing::Picture;
 
     let dir = tempfile::tempdir().unwrap();
-    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+    fixture(dir.path(), r#"{"id":"test.shared","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
     let root = dir.path().join("fixtures");
     fs::create_dir(&root).unwrap();
     let folder = root.join("white");

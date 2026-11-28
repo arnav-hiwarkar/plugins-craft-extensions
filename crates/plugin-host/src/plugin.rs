@@ -1,3 +1,4 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -10,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use craft_plugin::{
-    Call, Contributions, FrameDesc, HookKind, HookReply, Layout, LogLevel, Manifest, Outcome, Permission, Pixel, Plan, PlanImage, PlanPass, Rect,
-    RenderCx, Rendered, TaskState, Value, Window,
+    Call, Contributions, FrameDesc, HookKind, HookReply, Layout, LogLevel, Manifest, Outcome, Permission, Pixel, Plan, PlanImage, PlanPass, RasterCx,
+    Rect, Rendered, TaskState, Value, Window,
 };
 use craft_plugin::{ControlsReply, Overlay, PanelReply};
 use rayon::prelude::*;
@@ -271,8 +272,9 @@ impl Plugin {
             Some(contributions) => contributions,
             None => {
                 let seen = plugin.engine.journal().latest();
-                let reply = plugin.answer(&Call::Describe, Io::None, &mut NoHost, None);
-                let contributions: Contributions = plugin.logged(&Call::Describe, seen, reply.as_deref().map_err(Clone::clone).and_then(parse))?;
+                let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, &mut NoHost, None);
+                let contributions: Contributions =
+                    plugin.logged(&Call::Core(CoreCall::Describe), seen, reply.as_deref().map_err(Clone::clone).and_then(parse))?;
                 contributions.check().map_err(PluginError::Load)?;
                 if let Ok(reply) = reply {
                     plugin.engine.keep_described(&reply);
@@ -357,7 +359,7 @@ impl Plugin {
         if !self.contributions.hooks.contains(&kind) {
             return Ok(HookReply::Continue);
         }
-        self.call(&Call::Hook { kind, path: path.into() }, None, host)
+        self.call(&Call::Core(CoreCall::Hook { kind, path: path.into() }), None, host)
     }
 
     /// Whether `effect` declares that it changes nothing at these param values, so its input can be used as is.
@@ -366,7 +368,7 @@ impl Plugin {
     }
 
     pub fn call<R: DeserializeOwned + 'static>(&self, call: &Call, pixels: Option<&mut [Pixel]>, host: &mut dyn Host) -> Result<R, PluginError> {
-        if matches!(call, Call::Render { .. }) {
+        if matches!(call, Call::Raster(RasterCall::Render { .. })) {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
         let io = pixels.map_or(Io::None, Io::InPlace);
@@ -377,7 +379,7 @@ impl Plugin {
     /// cache: [`Plugin::cached_in`] reads them back, and [`Plugin::keep`] makes them visible
     /// to every later call.
     pub fn call_staged<R: DeserializeOwned + 'static>(&self, call: &Call, host: &mut dyn Host, memo: &Memo) -> Result<R, PluginError> {
-        if matches!(call, Call::Render { .. }) {
+        if matches!(call, Call::Raster(RasterCall::Render { .. })) {
             return Err(PluginError::Failed("a render call stages its frame through Plugin::render; call render".into()));
         }
         self.exchange(call, Io::None, host, Some(&memo.0))
@@ -397,7 +399,7 @@ impl Plugin {
     pub fn render<H: Host>(
         &self,
         effect: &str,
-        cx: &RenderCx,
+        cx: &RasterCx,
         layout: &Layout,
         area: Option<Rect>,
         pixels: &mut Vec<Pixel>,
@@ -441,7 +443,7 @@ impl Plugin {
                     origin: [0, (top + band * even_rows) as u32],
                     ..Default::default()
                 };
-                Call::Render { effect: effect.into(), cx: cx.clone(), frame }
+                Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame })
             };
             let (mut output, _) = frames::take((bottom - top) * width);
             output.copy_from_slice(&pixels[top * width..bottom * width]);
@@ -497,9 +499,12 @@ impl Plugin {
                 (top as usize, &[])
             } else {
                 let needed = match (layout.maps_input && separate, layout.reach) {
-                    (true, _) => {
-                        self.exchange::<Rect>(&Call::Input { effect: effect.into(), cx: cx.clone(), out }, Io::None, &mut make_host(), Some(&memo))?
-                    }
+                    (true, _) => self.exchange::<Rect>(
+                        &Call::Raster(RasterCall::Input { effect: effect.into(), cx: cx.clone(), out }),
+                        Io::None,
+                        &mut make_host(),
+                        Some(&memo),
+                    )?,
                     (false, Some(reach)) => out.grown(reach),
                     (false, None) => full,
                 };
@@ -510,7 +515,7 @@ impl Plugin {
             let mut host = make_host();
             let reply = if !separate {
                 let frame = FrameDesc { width: cx.size[0], height: (last - first) as u32, origin: [0, first as u32], ..Default::default() };
-                let call = Call::Render { effect: effect.into(), cx: cx.clone(), frame };
+                let call = Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame });
                 let io = Io::Region { input: held, output: written, skip: (top as usize - first) * width };
                 self.exchange(&call, io, &mut host, Some(&memo))?
             } else {
@@ -518,7 +523,7 @@ impl Plugin {
                 let origin = [area.left as u32, top as u32];
                 let frame =
                     FrameDesc { width: out_width as u32, height: (written.len() / out_width) as u32, origin, input: Some(window), spread: false };
-                let call = Call::Render { effect: effect.into(), cx: cx.clone(), frame };
+                let call = Call::Raster(RasterCall::Render { effect: effect.into(), cx: cx.clone(), frame });
                 if ignores {
                     self.exchange(&call, Io::Draw { out: written, at: out }, &mut host, Some(&memo))?
                 } else {
@@ -585,7 +590,7 @@ impl Plugin {
     pub fn run_passes<H: Host>(
         &self,
         effect: &str,
-        cx: &RenderCx,
+        cx: &RasterCx,
         plan: &Plan,
         pixels: &mut Vec<Pixel>,
         make_host: impl Fn() -> H + Sync,
@@ -698,7 +703,7 @@ impl Plugin {
     fn run_pass<H: Host>(
         &self,
         effect: &str,
-        cx: &RenderCx,
+        cx: &RasterCx,
         pass: &PlanPass,
         src: Image,
         aux: Option<Image>,
@@ -715,7 +720,7 @@ impl Plugin {
             let src_window = src.window(band, pass.reach);
             let aux_window = aux.as_ref().map(|aux| aux.window(band, pass.aux_reach.or(pass.reach)));
             let (src_held, aux_held) = (src.held(src_window), aux.as_ref().zip(aux_window).map_or(&[][..], |(aux, window)| aux.held(window)));
-            let call = Call::Pass {
+            let call = Call::Raster(RasterCall::Pass {
                 effect: effect.into(),
                 cx: cx.clone(),
                 kernel: pass.kernel.clone(),
@@ -725,25 +730,28 @@ impl Plugin {
                 aux: aux_window,
                 out: band,
                 spread: false,
-            };
+            });
             self.exchange::<()>(&call, Io::Pass { src: src_held, aux: aux_held, out: rows }, &mut make_host(), Some(memo))
         })
     }
 
     fn budget(&self, call: &Call) -> Duration {
         match call {
-            Call::Describe
-            | Call::Layout { .. }
-            | Call::Input { .. }
-            | Call::Panel { .. }
-            | Call::Controls { .. }
-            | Call::Overlay { .. }
-            | Call::Drag { .. }
-            | Call::Migrate { .. }
-            | Call::Tool { .. } => self.limits.interactive,
-            Call::Render { .. } | Call::Pass { .. } | Call::Command { .. } | Call::Button { .. } | Call::Task { .. } | Call::Hook { .. } => {
-                self.limits.work
-            }
+            Call::Core(CoreCall::Describe)
+            | Call::Raster(RasterCall::Layout { .. })
+            | Call::Raster(RasterCall::Input { .. })
+            | Call::Core(CoreCall::Panel { .. })
+            | Call::Core(CoreCall::Controls { .. })
+            | Call::Raster(RasterCall::Overlay { .. })
+            | Call::Raster(RasterCall::Drag { .. })
+            | Call::Core(CoreCall::Migrate { .. })
+            | Call::Core(CoreCall::Tool { .. }) => self.limits.interactive,
+            Call::Raster(RasterCall::Render { .. })
+            | Call::Raster(RasterCall::Pass { .. })
+            | Call::Core(CoreCall::Command { .. })
+            | Call::Raster(RasterCall::Button { .. })
+            | Call::Core(CoreCall::Task { .. })
+            | Call::Core(CoreCall::Hook { .. }) => self.limits.work,
         }
     }
 
@@ -768,7 +776,7 @@ impl Plugin {
     }
 
     fn exchange<R: DeserializeOwned + 'static>(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<R, PluginError> {
-        let renders = matches!(call, Call::Render { .. } | Call::Pass { .. });
+        let renders = matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. }));
         if renders && called_off(host) {
             return Err(PluginError::Cancelled);
         }
@@ -817,7 +825,8 @@ impl Plugin {
 
     fn answer(&self, call: &Call, io: Io, host: &mut dyn Host, memo: Option<&Staged>) -> Result<Vec<u8>, PluginError> {
         let request = serde_json::to_vec(call).map_err(|e| PluginError::Protocol(e.to_string()))?;
-        let cancel = if matches!(call, Call::Render { .. } | Call::Pass { .. }) { host.cancel() } else { None };
+        let cancel =
+            if matches!(call, Call::Raster(RasterCall::Render { .. }) | Call::Raster(RasterCall::Pass { .. })) { host.cancel() } else { None };
         self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), self.budget(call), Scope { cancel, memo })
     }
 }
@@ -886,38 +895,45 @@ fn copied_band_rows(area: Rect, height: usize, width: usize, reach: usize, bands
 
 fn what(call: &Call) -> String {
     match call {
-        Call::Describe => "describing the plugin".into(),
-        Call::Layout { effect, .. } => format!("layout of effect `{effect}`"),
-        Call::Render { effect, .. } => format!("render of effect `{effect}`"),
-        Call::Input { effect, .. } => format!("input area of effect `{effect}`"),
-        Call::Pass { effect, kernel, .. } => format!("pass `{kernel}` of effect `{effect}`"),
-        Call::Panel { panel, .. } => format!("panel `{panel}`"),
-        Call::Command { command } => format!("command `{command}`"),
-        Call::Task { task, .. } => format!("task `{task}`"),
-        Call::Controls { effect, param, .. } => format!("controls of `{param}` in effect `{effect}`"),
-        Call::Overlay { effect, .. } => format!("overlay of effect `{effect}`"),
-        Call::Drag { effect, key, .. } => format!("drag of handle `{key}` in effect `{effect}`"),
-        Call::Tool { tool, .. } => format!("tool `{tool}`"),
-        Call::Button { effect, param, .. } => format!("button `{param}` of effect `{effect}`"),
-        Call::Migrate { effect, from, .. } => format!("migration of effect `{effect}` from state version {from}"),
-        Call::Hook { kind, path } => format!("{kind:?} hook for `{path}`"),
+        Call::Core(CoreCall::Describe) => "describing the plugin".into(),
+        Call::Raster(RasterCall::Layout { effect, .. }) => format!("layout of effect `{effect}`"),
+        Call::Raster(RasterCall::Render { effect, .. }) => format!("render of effect `{effect}`"),
+        Call::Raster(RasterCall::Input { effect, .. }) => format!("input area of effect `{effect}`"),
+        Call::Raster(RasterCall::Pass { effect, kernel, .. }) => format!("pass `{kernel}` of effect `{effect}`"),
+        Call::Core(CoreCall::Panel { panel, .. }) => format!("panel `{panel}`"),
+        Call::Core(CoreCall::Command { command, .. }) => format!("command `{command}`"),
+        Call::Core(CoreCall::Task { task, .. }) => format!("task `{task}`"),
+        Call::Core(CoreCall::Controls { effect, param, .. }) => format!("controls of `{param}` in effect `{effect}`"),
+        Call::Raster(RasterCall::Overlay { effect, .. }) => format!("overlay of effect `{effect}`"),
+        Call::Raster(RasterCall::Drag { effect, key, .. }) => format!("drag of handle `{key}` in effect `{effect}`"),
+        Call::Core(CoreCall::Tool { tool, .. }) => format!("tool `{tool}`"),
+        Call::Raster(RasterCall::Button { effect, param, .. }) => format!("button `{param}` of effect `{effect}`"),
+        Call::Core(CoreCall::Migrate { effect, from, .. }) => format!("migration of effect `{effect}` from state version {from}"),
+        Call::Core(CoreCall::Hook { kind, path }) => format!("{kind:?} hook for `{path}`"),
     }
 }
 
 fn origin(call: &Call, level: u32) -> (Origin, Instance) {
     match call {
-        Call::Tool { .. } | Call::Overlay { .. } | Call::Drag { .. } if level < SEPARATE_INSTANCES_LEVEL => (Origin::Interactive, Instance::Main),
-        Call::Describe
-        | Call::Panel { .. }
-        | Call::Controls { .. }
-        | Call::Command { .. }
-        | Call::Button { .. }
-        | Call::Migrate { .. }
-        | Call::Hook { .. } => (Origin::Interactive, Instance::Main),
-        Call::Tool { .. } => (Origin::Interactive, Instance::Tool),
-        Call::Overlay { .. } | Call::Drag { .. } => (Origin::Interactive, Instance::Pooled),
-        Call::Layout { .. } | Call::Input { .. } | Call::Render { .. } | Call::Pass { .. } => (Origin::Render, Instance::Pooled),
-        Call::Task { .. } => (Origin::Task, Instance::Pooled),
+        Call::Core(CoreCall::Tool { .. }) | Call::Raster(RasterCall::Overlay { .. }) | Call::Raster(RasterCall::Drag { .. })
+            if level < SEPARATE_INSTANCES_LEVEL =>
+        {
+            (Origin::Interactive, Instance::Main)
+        }
+        Call::Core(CoreCall::Describe)
+        | Call::Core(CoreCall::Panel { .. })
+        | Call::Core(CoreCall::Controls { .. })
+        | Call::Core(CoreCall::Command { .. })
+        | Call::Raster(RasterCall::Button { .. })
+        | Call::Core(CoreCall::Migrate { .. })
+        | Call::Core(CoreCall::Hook { .. }) => (Origin::Interactive, Instance::Main),
+        Call::Core(CoreCall::Tool { .. }) => (Origin::Interactive, Instance::Tool),
+        Call::Raster(RasterCall::Overlay { .. }) | Call::Raster(RasterCall::Drag { .. }) => (Origin::Interactive, Instance::Pooled),
+        Call::Raster(RasterCall::Layout { .. })
+        | Call::Raster(RasterCall::Input { .. })
+        | Call::Raster(RasterCall::Render { .. })
+        | Call::Raster(RasterCall::Pass { .. }) => (Origin::Render, Instance::Pooled),
+        Call::Core(CoreCall::Task { .. }) => (Origin::Task, Instance::Pooled),
     }
 }
 
@@ -1002,9 +1018,10 @@ mod tests {
         };
         let built = |api: Option<u32>| Contributions { api, ..Contributions::default() };
         assert_eq!(validate(&manifest(craft_plugin::API), &built(Some(craft_plugin::API))), Ok(()));
-        assert_eq!(validate(&manifest(1), &built(None)), Ok(()), "a plugin that does not report its SDK is taken at its manifest");
-        let lower = validate(&manifest(1), &built(Some(craft_plugin::API))).unwrap_err();
-        assert!(lower.contains("plugin.json asks for api 1") && lower.contains(&format!("\"api\": {}", craft_plugin::API)), "{lower}");
+        assert_eq!(validate(&manifest(craft_plugin::API), &built(None)), Ok(()), "a plugin that does not report its SDK is taken at its manifest");
+        let lower = validate(&manifest(craft_plugin::API), &built(Some(craft_plugin::API + 1))).unwrap_err();
+        let asked = format!("plugin.json asks for api {}", craft_plugin::API);
+        assert!(lower.contains(&asked) && lower.contains(&format!("\"api\": {}", craft_plugin::API + 1)), "{lower}");
     }
 
     #[test]

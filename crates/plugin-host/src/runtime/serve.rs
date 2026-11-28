@@ -1,3 +1,4 @@
+use craft_plugin::{CoreHostCall, DocHostCall, RasterHostCall, SceneHostCall, TimeReadsHostCall};
 use std::collections::BTreeSet;
 use std::fs::File;
 #[cfg(not(unix))]
@@ -169,19 +170,19 @@ impl Bulk {
 fn needs_the_app(call: &HostCall) -> bool {
     matches!(
         call,
-        HostCall::Command { .. }
-            | HostCall::Notify { .. }
-            | HostCall::Frame { .. }
-            | HostCall::Audio { .. }
-            | HostCall::ClipboardRead
-            | HostCall::ClipboardWrite { .. }
-            | HostCall::DataGet { .. }
-            | HostCall::DataSet { .. }
-            | HostCall::ShowPanel { .. }
-            | HostCall::ClosePanel { .. }
-            | HostCall::CommandState { .. }
-            | HostCall::DocRead { .. }
-            | HostCall::DocEdit { .. }
+        HostCall::Core(CoreHostCall::Command { .. })
+            | HostCall::Core(CoreHostCall::Notify { .. })
+            | HostCall::TimeReads(TimeReadsHostCall::Frame { .. })
+            | HostCall::TimeReads(TimeReadsHostCall::Audio { .. })
+            | HostCall::Core(CoreHostCall::ClipboardRead)
+            | HostCall::Core(CoreHostCall::ClipboardWrite { .. })
+            | HostCall::Core(CoreHostCall::DataGet { .. })
+            | HostCall::Core(CoreHostCall::DataSet { .. })
+            | HostCall::Core(CoreHostCall::ShowPanel { .. })
+            | HostCall::Core(CoreHostCall::ClosePanel { .. })
+            | HostCall::Core(CoreHostCall::CommandState { .. })
+            | HostCall::Doc(DocHostCall::Read { .. })
+            | HostCall::Doc(DocHostCall::Edit { .. })
     )
 }
 
@@ -233,12 +234,12 @@ pub(crate) fn refuse_oversized(request: &[u8], bulk: usize) -> Option<(Vec<u8>, 
 
 fn oversized(call: &HostCall, bulk: usize) -> Option<String> {
     let (limit, refused) = match call {
-        HostCall::WriteFile { .. } | HostCall::CachePut { .. } => return None,
-        HostCall::UploadImage { width, height, .. } => {
+        HostCall::Core(CoreHostCall::WriteFile { .. }) | HostCall::Core(CoreHostCall::CachePut { .. }) => return None,
+        HostCall::Core(CoreHostCall::UploadImage { width, height, .. }) => {
             let wanted = (*width as usize).saturating_mul(*height as usize).saturating_mul(4);
             (wanted, format!("a {width}x{height} image has {wanted} bytes, not {bulk}"))
         }
-        HostCall::DataSet { remove: false, key, .. } => (
+        HostCall::Core(CoreHostCall::DataSet { remove: false, key, .. }) => (
             MAX_DATA_VALUE,
             format!(
                 "`{key}` would hold {bulk} bytes, and one data value holds at most {} KiB; split it over several keys or keep it in a file under Root::Data",
@@ -297,7 +298,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
     gate::check(&call, cx.host, cx.plugin, cx.origin)?;
     let plain = |value: Value| Ok((value, Bulk::None));
     match call {
-        HostCall::Log { level: asked, message } => {
+        HostCall::Core(CoreHostCall::Log { level: asked, message }) => {
             let level = match asked {
                 LogLevel::Info => log::Level::Info,
                 LogLevel::Warn => log::Level::Warn,
@@ -307,29 +308,32 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             cx.plugin.journal.push(asked, message);
             plain(Value::Null)
         }
-        HostCall::Notify { message } => {
+        HostCall::Core(CoreHostCall::Notify { message }) => {
             cx.host.notify(&cx.plugin.text(message));
             plain(Value::Null)
         }
-        HostCall::Command { id, params } => cx.host.command(&id, params).map(|value| (value, Bulk::None)),
-        HostCall::Layer { param, time } => image(cx.host.layer(&param, time)),
-        HostCall::Source { time } => image(cx.host.source(time)),
-        HostCall::Masks => plain(json!(cx.host.masks())),
-        HostCall::MaskCoverage { mask, rows, size } => {
+        HostCall::Core(CoreHostCall::Command { id, params }) => cx.host.command(&id, params).map(|value| (value, Bulk::None)),
+        HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.layer(&param, None)),
+        HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.layer(&param, Some(time))),
+        HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.source(time)),
+        HostCall::Raster(RasterHostCall::Masks) => plain(json!(cx.host.masks())),
+        HostCall::Raster(RasterHostCall::MaskCoverage { mask, rows, size }) => {
             let first_row = rows.map_or(0, |[first, _]| first);
             cx.host.mask_coverage(mask, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| coverage_reply(found, first_row))
         }
-        HostCall::Aux { channels, rows, size } => {
+        HostCall::Raster(RasterHostCall::Aux { channels, rows, size }) => {
             let channels = Channel::unique(&channels);
             let first_row = rows.map_or(0, |[first, _]| first);
             cx.host.aux(&channels, rows, size)?.map_or(Ok((Value::Null, Bulk::None)), |found| aux_reply(found, &channels, first_row))
         }
-        HostCall::Scene => cx.host.scene().map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into()),
-        HostCall::SceneAt { time } => cx.host.scene_at(time).map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into()),
-        HostCall::Placement { param, time } => {
+        HostCall::Scene(SceneHostCall::Scene) => cx.host.scene().map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into()),
+        HostCall::Scene(SceneHostCall::SceneAt { time }) => {
+            cx.host.scene_at(time).map(|scene| (json!(scene), Bulk::None)).ok_or("no scene here".into())
+        }
+        HostCall::Scene(SceneHostCall::Placement { param, time }) => {
             cx.host.placement(&param, time).map(|placement| (json!(placement), Bulk::None)).ok_or(format!("no layer is chosen in {param}"))
         }
-        HostCall::ReadFile { root, path, error_kind } => {
+        HostCall::Core(CoreHostCall::ReadFile { root, path, error_kind }) => {
             let file = if root == Root::User && !cx.plugin.grants.contains(&Permission::FilesRead) {
                 cx.plugin.open_picked(&path, false)
             } else {
@@ -342,28 +346,28 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
                 Err(failed) => Err(failed.message),
             }
         }
-        HostCall::WriteFile { root: Root::User, path } if !cx.plugin.grants.contains(&Permission::FilesWrite) => {
+        HostCall::Core(CoreHostCall::WriteFile { root: Root::User, path }) if !cx.plugin.grants.contains(&Permission::FilesWrite) => {
             let mut file = cx.plugin.open_picked(&path, true)?;
             file.set_len(0).and_then(|()| file.write_all(bulk)).map_err(|e| format!("{path}: {e}"))?;
             plain(Value::Null)
         }
-        HostCall::WriteFile { root, path } => {
+        HostCall::Core(CoreHostCall::WriteFile { root, path }) => {
             let at = resolve(cx.plugin, root, &path)?;
             let mut file = open_file(&at, FileAccess::Create).map_err(|e| format!("{path}: {e}"))?;
             regular(&file).and_then(|()| file.set_len(0)).and_then(|()| file.write_all(bulk)).map_err(|e| format!("{path}: {e}"))?;
             plain(Value::Null)
         }
-        HostCall::ListFiles { root, path } => {
+        HostCall::Core(CoreHostCall::ListFiles { root, path }) => {
             let dir = resolve(cx.plugin, root, &path)?;
             let mut names = list_files(&dir).map_err(|e| format!("{path}: {e}"))?;
             names.sort();
             plain(json!(names))
         }
-        HostCall::CacheGet { key } => Ok(match memo_get(cx, &key) {
+        HostCall::Core(CoreHostCall::CacheGet { key }) => Ok(match memo_get(cx, &key) {
             Some(bytes) => (Value::Bool(true), Bulk::Shared(bytes)),
             None => (Value::Bool(false), Bulk::None),
         }),
-        HostCall::CachePut { key } => {
+        HostCall::Core(CoreHostCall::CachePut { key }) => {
             match cx.memo {
                 Some(memo) => cx.plugin.cache.check(&key, bulk).map(|()| memo.set(key, Some(bulk.into())))?,
                 None => cx.plugin.cache.put(key, bulk)?,
@@ -373,8 +377,8 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             }
             plain(Value::Null)
         }
-        HostCall::CacheHas { key } => plain(Value::Bool(memo_get(cx, &key).is_some())),
-        HostCall::CacheRemove { key } => {
+        HostCall::Core(CoreHostCall::CacheHas { key }) => plain(Value::Bool(memo_get(cx, &key).is_some())),
+        HostCall::Core(CoreHostCall::CacheRemove { key }) => {
             match cx.memo {
                 Some(memo) => memo.set(key, None),
                 None => cx.plugin.cache.remove(&key),
@@ -384,25 +388,27 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             }
             plain(Value::Null)
         }
-        HostCall::Start { task, args } => {
+        HostCall::Core(CoreHostCall::Start { task, args }) => {
             let project = cx.task.as_ref().map_or_else(|| cx.host.project_closed(), |task| task.project());
             cx.engine.start(&task, args, project).map(|id| (json!(id), Bulk::None))
         }
-        HostCall::Task { id } => cx.plugin.tasks.get(id).map(|slot| (json!(slot.state()), Bulk::None)).ok_or(format!("no task {id}")),
-        HostCall::Cancel { id } => match cx.plugin.tasks.cancel(id) {
+        HostCall::Core(CoreHostCall::Task { id }) => {
+            cx.plugin.tasks.get(id).map(|slot| (json!(slot.state()), Bulk::None)).ok_or(format!("no task {id}"))
+        }
+        HostCall::Core(CoreHostCall::Cancel { id }) => match cx.plugin.tasks.cancel(id) {
             true => plain(Value::Null),
             false => Err(format!("no task {id}")),
         },
-        HostCall::Progress { fraction, message } => {
+        HostCall::Core(CoreHostCall::Progress { fraction, message }) => {
             let task = cx.task.as_ref().ok_or("only a task reports progress; run the work with host::start so it is a task")?;
             task.progress(fraction, cx.plugin.text(message)).map(|()| (Value::Null, Bulk::None))
         }
-        HostCall::Frame { request } => image(Some(cx.host.frame(&request)?)),
-        HostCall::Audio { request } => {
+        HostCall::TimeReads(TimeReadsHostCall::Frame { request }) => image(Some(cx.host.frame(&request)?)),
+        HostCall::TimeReads(TimeReadsHostCall::Audio { request }) => {
             let audio = cx.host.audio(&request)?;
             Ok((json!(AudioDesc { channels: audio.channels, rate: audio.rate }), Bulk::Floats(audio.samples)))
         }
-        HostCall::PickFile { request } => {
+        HostCall::Core(CoreHostCall::PickFile { request }) => {
             let started = Instant::now();
             let chosen = cx.host.pick_file(&request);
             cx.paused += started.elapsed();
@@ -412,7 +418,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             }
             plain(json!(chosen.map(|path| path.to_string_lossy().into_owned())))
         }
-        HostCall::Form { mut form } => {
+        HostCall::Core(CoreHostCall::Form { mut form }) => {
             form.check()?;
             if let Some(words) = cx.plugin.words.get() {
                 form.localise(words);
@@ -422,25 +428,35 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             cx.paused += started.elapsed();
             plain(json!(answer?.map(|values| form.answer(values)).transpose()?))
         }
-        HostCall::Locale => plain(json!(crate::locale::locale())),
-        HostCall::CommandState { command, enabled, checked } => cx.host.command_state(&command, enabled, checked).map(|()| (Value::Null, Bulk::None)),
-        HostCall::ShowPanel { panel, instance } => cx.host.panel(&panel, instance.as_deref(), true).map(|()| (Value::Null, Bulk::None)),
-        HostCall::ClosePanel { panel, instance } => cx.host.panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None)),
-        HostCall::UploadImage { key, width, height } => cx.plugin.images.put(key, width, height, bulk).map(|()| (Value::Null, Bulk::None)),
-        HostCall::RemoveImage { key } => plain(json!(cx.plugin.images.remove(&key))),
-        HostCall::ParamsAt { time } => cx.host.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into()),
-        HostCall::ClipboardRead => cx.host.clipboard().map(|text| (json!(text), Bulk::None)),
-        HostCall::ClipboardWrite { text } => cx.host.set_clipboard(&text).map(|()| (Value::Null, Bulk::None)),
-        HostCall::DataGet { place, key } => Ok(match cx.host.data(&cx.plugin.id, place, &key)? {
+        HostCall::Core(CoreHostCall::Locale) => plain(json!(crate::locale::locale())),
+        HostCall::Core(CoreHostCall::CommandState { command, enabled, checked }) => {
+            cx.host.command_state(&command, enabled, checked).map(|()| (Value::Null, Bulk::None))
+        }
+        HostCall::Core(CoreHostCall::ShowPanel { panel, instance }) => {
+            cx.host.panel(&panel, instance.as_deref(), true).map(|()| (Value::Null, Bulk::None))
+        }
+        HostCall::Core(CoreHostCall::ClosePanel { panel, instance }) => {
+            cx.host.panel(&panel, instance.as_deref(), false).map(|()| (Value::Null, Bulk::None))
+        }
+        HostCall::Core(CoreHostCall::UploadImage { key, width, height }) => {
+            cx.plugin.images.put(key, width, height, bulk).map(|()| (Value::Null, Bulk::None))
+        }
+        HostCall::Core(CoreHostCall::RemoveImage { key }) => plain(json!(cx.plugin.images.remove(&key))),
+        HostCall::TimeReads(TimeReadsHostCall::ParamsAt { time }) => {
+            cx.host.params_at(time).map(|answer| (json!(answer), Bulk::None)).ok_or("no parameters at that time".into())
+        }
+        HostCall::Core(CoreHostCall::ClipboardRead) => cx.host.clipboard().map(|text| (json!(text), Bulk::None)),
+        HostCall::Core(CoreHostCall::ClipboardWrite { text }) => cx.host.set_clipboard(&text).map(|()| (Value::Null, Bulk::None)),
+        HostCall::Core(CoreHostCall::DataGet { place, key }) => Ok(match cx.host.data(&cx.plugin.id, place, &key)? {
             Some(bytes) => (Value::Bool(true), Bulk::Bytes(bytes)),
             None => (Value::Bool(false), Bulk::None),
         }),
-        HostCall::DataSet { place, key, remove } => {
+        HostCall::Core(CoreHostCall::DataSet { place, key, remove }) => {
             cx.host.set_data(&cx.plugin.id, place, &key, (!remove).then(|| bulk.to_vec()))?;
             plain(Value::Null)
         }
-        HostCall::DocRead { reads } => super::doc::read(cx.host, &reads).map(|answers| (json!(answers), Bulk::None)),
-        HostCall::DocEdit { edit } => super::doc::edit(cx.host, &edit).map(|made| (json!(made), Bulk::None)),
+        HostCall::Doc(DocHostCall::Read { reads }) => super::doc::read(cx.host, &reads).map(|answers| (json!(answers), Bulk::None)),
+        HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host, &edit).map(|made| (json!(made), Bulk::None)),
     }
 }
 
@@ -650,20 +666,20 @@ mod tests {
     #[test]
     fn a_data_write_over_its_limit_is_refused_from_the_request_before_its_bytes_are_read() {
         let refused = |request: &str, bulk| refuse_oversized(request.as_bytes(), bulk).map(|(reply, _)| String::from_utf8(reply).unwrap());
-        let set = r#"{"call":"data_set","place":"project","key":"track","remove":false}"#;
+        let set = r#"{"profile":"core","call":"data_set","place":"project","key":"track","remove":false}"#;
         assert_eq!(refused(set, 256 << 10), None);
         assert_eq!(
             refused(set, usize::MAX).unwrap(),
             r#"{"err":"`track` would hold 18446744073709551615 bytes, and one data value holds at most 256 KiB; split it over several keys or keep it in a file under Root::Data"}"#
         );
-        assert_eq!(refused(r#"{"call":"upload_image","key":"k","width":2,"height":3}"#, 24), None);
+        assert_eq!(refused(r#"{"profile":"core","call":"upload_image","key":"k","width":2,"height":3}"#, 24), None);
         assert_eq!(
-            refused(r#"{"call":"upload_image","key":"k","width":2,"height":3}"#, 25).unwrap(),
+            refused(r#"{"profile":"core","call":"upload_image","key":"k","width":2,"height":3}"#, 25).unwrap(),
             r#"{"err":"a 2x3 image has 24 bytes, not 25"}"#
         );
-        assert_eq!(refused(r#"{"call":"cache_put","key":"k"}"#, 1 << 30), None);
+        assert_eq!(refused(r#"{"profile":"core","call":"cache_put","key":"k"}"#, 1 << 30), None);
         assert_eq!(
-            refused(r#"{"call":"log","level":"info","message":"hi"}"#, 1).unwrap(),
+            refused(r#"{"profile":"core","call":"log","level":"info","message":"hi"}"#, 1).unwrap(),
             r#"{"err":"this host call takes no data, and 1 bytes came with it; send it without data"}"#
         );
     }

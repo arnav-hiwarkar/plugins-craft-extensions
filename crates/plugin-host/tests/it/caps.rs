@@ -1,7 +1,8 @@
+use craft_plugin::{CoreCall, RasterCall};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use craft_plugin::{Cx, Effect, EffectSpec, Frame, HookKind, HookReply, Layout, Param, RenderCx, Value};
+use craft_plugin::{Cx, Effect, EffectSpec, Frame, HookKind, HookReply, Layout, Param, RasterCx, Value};
 use craft_plugin_host::{Host, Limits, Plugin, PluginError};
 use serde_json::json;
 
@@ -21,7 +22,7 @@ fn load(manifest: serde_json::Value, plugin: craft_plugin::Plugin, files: &[(&st
 }
 
 fn manifest(id: &str) -> serde_json::Value {
-    json!({"id": id, "name": "Caps", "version": "1.0.0", "api": 2, "entry": {"wasm": "caps.wasm"}})
+    json!({"id": id, "name": "Caps", "version": "1.0.0", "api": 3, "entry": {"wasm": "caps.wasm"}})
 }
 
 #[test]
@@ -73,7 +74,7 @@ impl Effect for Darken {
 }
 
 fn darken(plugin: &Plugin, amount: f64) -> (craft_plugin::Rect, Vec<craft_plugin::Pixel>) {
-    let cx = RenderCx { params: BTreeMap::from([("amount".to_string(), Value::Number(amount))]), size: [4, 2], scale: 1.0, ..Default::default() };
+    let cx = RasterCx { params: BTreeMap::from([("amount".to_string(), Value::Number(amount))]), size: [4, 2], scale: 1.0, ..Default::default() };
     let mut pixels = vec![[0.8, 0.6, 0.4, 1.0]; 8];
     let rect = plugin.render("darken", &cx, &Layout::pointwise(), None, &mut pixels, || Quiet).unwrap();
     (rect, pixels)
@@ -184,7 +185,14 @@ fn a_form_shows_its_labels_from_the_plugins_string_table() {
     let table = r#"{"title": "Einstellungen", "mode": "Modus", "soft": "Weich"}"#;
     let (_dir, loaded) = load(manifest, craft_plugin::Plugin::new().command("ask", "Ask", ask), &[("strings/de.json", table)]);
     let mut asked = Forms::default();
-    loaded.unwrap().call::<()>(&craft_plugin::Call::Command { command: "ask".into() }, None, &mut asked).unwrap();
+    loaded
+        .unwrap()
+        .call::<()>(
+            &craft_plugin::Call::Core(craft_plugin::CoreCall::Command { command: "ask".into(), invoke: Default::default() }),
+            None,
+            &mut asked,
+        )
+        .unwrap();
     let form = &asked.shown[0];
     assert_eq!(form.title, "Einstellungen");
     assert_eq!(
@@ -223,8 +231,9 @@ fn shown(locale: &str) -> Shown {
     let (_dir, loaded) = load(manifest, plugin, &[("strings/en.json", MARKED_EN), ("strings/de.json", MARKED_DE)]);
     let plugin = loaded.unwrap();
     let mut host = Forms::default();
-    let panel =
-        |input: UiInput, host: &mut Forms| -> PanelReply { plugin.call(&Call::Panel { panel: "settings".into(), input }, None, host).unwrap() };
+    let panel = |input: UiInput, host: &mut Forms| -> PanelReply {
+        plugin.call(&Call::Core(CoreCall::Panel { panel: "settings".into(), input }), None, host).unwrap()
+    };
     let first = panel(UiInput::default(), &mut host);
     let mut texts = Vec::new();
     let mut go = 0;
@@ -239,7 +248,8 @@ fn shown(locale: &str) -> Shown {
         }
     }
     panel(UiInput { events: vec![UiEvent { id: go, kind: UiEventKind::Click }], ..Default::default() }, &mut host);
-    let overlay: craft_plugin::Overlay = plugin.call(&Call::Overlay { effect: "marked".into(), cx: RenderCx::default() }, None, &mut Quiet).unwrap();
+    let overlay: craft_plugin::Overlay =
+        plugin.call(&Call::Raster(RasterCall::Overlay { effect: "marked".into(), cx: RasterCx::default() }), None, &mut Quiet).unwrap();
     let marks = overlay.marks.iter().filter_map(|mark| if let Shape::Text { text, .. } = &mark.shape { Some(text.clone()) } else { None }).collect();
     let veto = plugin.hook(&mut Quiet, HookKind::BeforeExport, "/out/a.gif").unwrap();
     Shown { texts, go, form: host.shown.pop().expect("the click opened a form"), marks, veto }
