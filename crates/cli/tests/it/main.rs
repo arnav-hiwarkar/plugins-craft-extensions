@@ -637,7 +637,7 @@ fn every_code_template_passes_its_own_tests_and_checks_with_only_the_placeholder
 }
 
 #[test]
-fn the_data_template_packs_a_preset_and_its_lut_with_no_code() {
+fn the_data_template_packs_its_lut_with_no_code() {
     let dir = tempfile::tempdir().unwrap();
     succeeds(dir.path(), &["new", "film-looks", "--template", "data"]);
     let project = dir.path().join("film-looks");
@@ -649,7 +649,8 @@ fn the_data_template_packs_a_preset_and_its_lut_with_no_code() {
     archive.by_name("plugin.json").unwrap().read_to_string(&mut text).unwrap();
     let manifest = craft_plugin::Manifest::parse(&text).unwrap();
     assert!(manifest.is_data_only());
-    assert_eq!((manifest.name.as_str(), manifest.contributes.presets[0].name.as_str()), ("Film Looks", "Film Looks Warm"));
+    assert_eq!((manifest.name.as_str(), manifest.contributes.luts.as_slice()), ("Film Looks", ["warm.cube".to_string()].as_slice()));
+    assert!(manifest.contributes.presets.is_empty());
 }
 
 #[test]

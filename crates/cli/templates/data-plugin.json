@@ -2,12 +2,7 @@
   "id": "com.example.{{name}}",
   "name": "{{title}}",
   "version": "0.1.0",
-  "description": "{{title}}: a preset and a LUT, with no code.",
+  "description": "{{title}}: a colour lookup table, with no code.",
   "license": "MIT OR Apache-2.0",
-  "contributes": {
-    "presets": [
-      { "effect": "ec.color.tint", "name": "{{title}} Warm", "values": { "white": [1.0, 0.92, 0.8, 1.0], "amount": 60.0 } }
-    ],
-    "luts": ["warm.cube"]
-  }
+  "contributes": { "luts": ["warm.cube"] }
 }

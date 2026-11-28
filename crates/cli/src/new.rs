@@ -93,6 +93,7 @@ enum Template {
 }
 
 const TEMPLATES: &str = "effect, gpu-effect, panel, tool, task, data";
+const READS_AND_WRITES: &[&str] = &["document.read", "document.write"];
 
 fn template(name: &str) -> Result<Template> {
     let tested = |lib, description, permissions| Ok(Template::Tested(Code { lib, description, permissions }));
@@ -100,8 +101,8 @@ fn template(name: &str) -> Result<Template> {
         "effect" => Ok(Template::Effect),
         "data" => Ok(Template::Data),
         "gpu-effect" => tested(include_str!("../templates/gpu-effect.rs"), "Tints the layer with a GPU kernel and the same pass on the CPU.", &[]),
-        "panel" => tested(include_str!("../templates/panel.rs"), "A panel that follows the selection and adds nulls.", &["document.write"]),
-        "tool" => tested(include_str!("../templates/tool.rs"), "A viewer tool that drops a null where you click.", &["document.write"]),
+        "panel" => tested(include_str!("../templates/panel.rs"), "A panel that keeps a count with the project.", READS_AND_WRITES),
+        "tool" => tested(include_str!("../templates/tool.rs"), "A viewer tool that keeps a pin where you click.", READS_AND_WRITES),
         "task" => tested(
             include_str!("../templates/task.rs"),
             "Measures the brightness of the picture in a background task with progress.",

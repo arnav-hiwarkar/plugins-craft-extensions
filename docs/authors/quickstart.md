@@ -35,8 +35,8 @@ the commit `craft-ext` was built from, so the plugin builds against the app's SD
 declared once with `params!`, the effect reads them into a struct, and `export!` makes the plugin loadable.
 
 `--template` picks another start: `gpu-effect` (a GPU kernel with the same pass on the CPU), `panel` (a panel
-that follows the selection and adds nulls), `tool` (a viewer tool that drops a null where you click), `task` (a
-background task with progress and cancel) or `data` (a preset and a LUT with no code). The code templates
+that keeps a count with the project), `tool` (a viewer tool that keeps a pin where you click), `task` (a
+background task with progress and cancel) or `data` (a LUT with no code). The code templates
 come with their own tests; the default, `effect`, comes with one fixture. This is the whole `src/lib.rs` the
 default wrote:
 
