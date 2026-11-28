@@ -7,8 +7,9 @@ use std::time::Duration;
 use craft_ext_core::catalogue::{Revocation, Severity};
 use craft_ext_core::version::{Version, VersionReq};
 use craft_ext_market::SNAPSHOT;
+use craft_plugin::Read;
 use craft_plugin_host::lifecycle::{AppAdapter, AppId, Changed, Lifecycle, Loaded, Options, PluginInfo, PluginState, StoreAt};
-use craft_plugin_host::{Bundle, BundleError, EffectRegistry, Refusal, Registry, TaskStatus};
+use craft_plugin_host::{Bundle, BundleError, Offer, RasterRegistry, Refusal, Registry, TaskStatus};
 use serde_json::{Value, json};
 
 use super::{Kind, Recorder};
@@ -18,6 +19,7 @@ const APP: &str = "testapp";
 #[derive(Default)]
 struct App {
     no_native: bool,
+    no_scene: bool,
     events: Mutex<Vec<String>>,
 }
 
@@ -31,8 +33,16 @@ impl App {
     }
 }
 
-impl EffectRegistry for App {
-    type Loaded = Loaded;
+impl Offer for App {
+    fn offers(&self, _read: &Read) -> bool {
+        true
+    }
+}
+
+impl RasterRegistry for App {
+    fn supports(&self, _kind: &craft_plugin::ParamKind) -> bool {
+        true
+    }
 
     fn register(&self, loaded: &Arc<Loaded>) {
         self.note(format!("register {}", loaded.bundle.manifest.id));
@@ -46,6 +56,22 @@ impl EffectRegistry for App {
 impl AppAdapter for App {
     fn app(&self) -> AppId {
         AppId { id: APP, name: "Test App", version: Version::new(1, 0, 0) }
+    }
+
+    fn raster(&self) -> Option<&dyn RasterRegistry> {
+        Some(self)
+    }
+
+    fn time_reads(&self) -> Option<&dyn Offer> {
+        Some(self)
+    }
+
+    fn scene(&self) -> Option<&dyn Offer> {
+        (!self.no_scene).then_some(self as &dyn Offer)
+    }
+
+    fn doc(&self) -> Option<&dyn Offer> {
+        Some(self)
     }
 
     fn runs_native(&self) -> bool {
@@ -613,6 +639,28 @@ fn a_native_plugin_is_unavailable_where_native_plugins_cannot_run_and_a_sandboxe
     assert_eq!(native.state, PluginState::Unavailable);
     assert!(native.error.is_some());
     assert_eq!(listed(&plugins, "test.unavailable-sandboxed").state, PluginState::Running);
+}
+
+#[test]
+fn a_plugin_needing_a_missing_profile_is_refused_at_install() {
+    let root = tempfile::tempdir().unwrap();
+    let suite = root.path().join("suite");
+    let mut registry = Registry::for_app(&suite, &store_app());
+    let installed = registry.install(&probe_bundle(root.path(), "test.needs-scene", "1.0.0", json!({"wasm": "probe.wasm"}))).unwrap();
+    registry.approve(&installed).unwrap();
+    drop(registry);
+    let open = |no_scene: bool| {
+        Lifecycle::open(App { no_scene, ..App::default() }, options(StoreAt::Suite { root: suite.clone(), legacy: None }, no_revocations))
+    };
+    let without = open(true);
+    let refused = listed(&without, "test.needs-scene");
+    assert_ne!(refused.state, PluginState::Running);
+    assert_eq!(refused.error.as_deref(), Some("plugin needs the scene, which Test App does not offer; it cannot be installed here"));
+    assert!(!without.app().events.lock().unwrap().iter().any(|event| event == "register test.needs-scene"));
+    drop(without);
+    assert_eq!(listed(&open(false), "test.needs-scene").state, PluginState::Running);
+    let caps = craft_plugin_host::lifecycle::caps(&App { no_scene: true, ..App::default() });
+    assert!(!caps.contains(&craft_plugin::AppCap::Scene) && caps.contains(&craft_plugin::AppCap::MaskDetail));
 }
 
 fn revoke_poll_revoked(_: &Path) -> Vec<Revocation> {

@@ -1,5 +1,5 @@
 use craft_plugin::{CoreHostCall, DocHostCall, RasterHostCall, SceneHostCall, TimeReadsHostCall};
-use craft_plugin::{EffectSpec, HostCall, Permission, Place, Root};
+use craft_plugin::{EffectSpec, HostCall, Permission, Place, Read, Root};
 
 use super::serve::Identity;
 use crate::host::{Access, Host, Origin};
@@ -93,21 +93,31 @@ fn access(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -
 }
 
 fn undeclared(call: &HostCall, spec: &EffectSpec) -> Option<String> {
-    let other_time = match call {
-        HostCall::Raster(RasterHostCall::Aux { channels, .. }) => {
-            let missing: Vec<String> =
-                channels.iter().filter(|channel| !spec.reads_aux.contains(channel)).map(|channel| format!("Channel::{channel:?}")).collect();
-            return (!missing.is_empty()).then(|| format!(".reads_aux([{}])", missing.join(", ")));
+    let needs: Vec<Read> = match call {
+        HostCall::Raster(RasterHostCall::Aux { channels, .. }) => channels.iter().cloned().map(Read::Aux).collect(),
+        HostCall::Scene(SceneHostCall::Scene) | HostCall::Scene(SceneHostCall::Placement { time: None, .. }) => vec![Read::Scene],
+        HostCall::Scene(SceneHostCall::SceneAt { .. }) | HostCall::Scene(SceneHostCall::Placement { time: Some(_), .. }) => {
+            vec![Read::Scene, Read::OtherFrames]
         }
-        HostCall::Scene(SceneHostCall::SceneAt { .. }) => true,
-        HostCall::Scene(SceneHostCall::Placement { time, .. }) => time.is_some(),
-        _ => return None,
+        HostCall::TimeReads(TimeReadsHostCall::LayerAt { .. }) | HostCall::TimeReads(TimeReadsHostCall::Source { .. }) => vec![Read::OtherFrames],
+        HostCall::TimeReads(TimeReadsHostCall::ParamsAt { .. }) if spec.reads.contains(&Read::ParamHistory) => Vec::new(),
+        HostCall::TimeReads(TimeReadsHostCall::ParamsAt { .. }) => vec![Read::OtherFrames],
+        _ => Vec::new(),
     };
-    match (spec.reads_scene, spec.reads_other_frames || !other_time) {
-        (false, _) => Some(if other_time { ".reads_scene().reads_other_frames()" } else { ".reads_scene()" }.into()),
-        (true, false) => Some(".reads_other_frames()".into()),
-        (true, true) => None,
+    let missing: Vec<Read> = needs.into_iter().filter(|read| !spec.reads.contains(read)).collect();
+    let channels: Vec<String> =
+        missing.iter().filter_map(|read| if let Read::Aux(channel) = read { Some(format!("Channel::{channel:?}")) } else { None }).collect();
+    let mut declare = String::new();
+    if missing.contains(&Read::Scene) {
+        declare.push_str(".reads_scene()");
     }
+    if missing.contains(&Read::OtherFrames) {
+        declare.push_str(".reads_other_frames()");
+    }
+    if !channels.is_empty() {
+        declare.push_str(&format!(".reads_aux([{}])", channels.join(", ")));
+    }
+    (!declare.is_empty()).then_some(declare)
 }
 
 pub(crate) fn check(call: &HostCall, host: &dyn Host, plugin: &Identity, origin: Origin) -> Result<(), String> {

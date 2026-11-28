@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
@@ -348,22 +349,17 @@ pub struct EffectSpec {
     pub params: Vec<Param>,
     #[serde(default)]
     pub time_dependent: bool,
-    #[serde(default)]
-    pub reads_other_frames: bool,
-    #[serde(default)]
-    pub reads_scene: bool,
+    /// What the effect reads besides its own layer now; each read keys its cached frames.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reads: BTreeSet<Read>,
     #[serde(default)]
     pub shader: Option<String>,
     #[serde(default)]
     pub designer: Option<String>,
     #[serde(default)]
-    pub reads_param_history: bool,
-    #[serde(default)]
     pub presets: Vec<Preset>,
     #[serde(default)]
     pub version: u32,
-    #[serde(default)]
-    pub reads_aux: Vec<Channel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub identity: Vec<IdentityRule>,
 }
@@ -374,7 +370,71 @@ pub struct IdentityRule {
     pub when: BTreeMap<String, Value>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+/// Something an effect reads at render time besides its own layer at the current time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Read {
+    OtherFrames,
+    Scene,
+    Aux(Channel),
+    Masks,
+    ParamHistory,
+    Audio(ParamRef),
+    Geometry(ParamRef, GeometryKind),
+    File(ParamRef),
+    Persistent,
+    Model(String),
+}
+
+/// A parameter of the effect, named by its id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(transparent)]
+pub struct ParamRef(pub String);
+
+/// The shape a geometry read takes from the layer a parameter names.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum GeometryKind {
+    Mesh,
+    Path,
+    Points,
+}
+
+/// A part of the app a plugin may need: an app profile, or a detail one profile may offer.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCap {
+    Raster,
+    TimeReads,
+    Scene,
+    Doc,
+    MaskDetail,
+}
+
+impl fmt::Display for AppCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AppCap::Raster => "rendering effects",
+            AppCap::TimeReads => "reading other times",
+            AppCap::Scene => "the scene",
+            AppCap::Doc => "the document",
+            AppCap::MaskDetail => "mask detail",
+        })
+    }
+}
+
+impl Read {
+    /// The app profile that answers this read.
+    pub fn profile(&self) -> AppCap {
+        match self {
+            Read::OtherFrames | Read::ParamHistory | Read::Audio(_) => AppCap::TimeReads,
+            Read::Scene | Read::Geometry(..) => AppCap::Scene,
+            Read::Aux(_) | Read::Masks | Read::File(_) | Read::Persistent | Read::Model(_) => AppCap::Raster,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Channel {
     Depth,
@@ -471,18 +531,25 @@ impl EffectSpec {
         self
     }
 
-    pub fn reads_other_frames(mut self) -> Self {
-        self.reads_other_frames = true;
-        self
+    pub fn reads_other_frames(self) -> Self {
+        self.reads([Read::OtherFrames])
     }
 
-    pub fn reads_scene(mut self) -> Self {
-        self.reads_scene = true;
-        self
+    pub fn reads_scene(self) -> Self {
+        self.reads([Read::Scene])
     }
 
-    pub fn reads_aux(mut self, channels: impl IntoIterator<Item = Channel>) -> Self {
-        self.reads_aux.extend(channels);
+    pub fn reads_aux(self, channels: impl IntoIterator<Item = Channel>) -> Self {
+        self.reads(channels.into_iter().map(Read::Aux))
+    }
+
+    /// Reads the layer's masks itself, so the app does not mask the effect's output afterwards.
+    pub fn reads_masks(self) -> Self {
+        self.reads([Read::Masks])
+    }
+
+    pub fn reads(mut self, reads: impl IntoIterator<Item = Read>) -> Self {
+        self.reads.extend(reads);
         self
     }
 
@@ -496,9 +563,8 @@ impl EffectSpec {
         self
     }
 
-    pub fn reads_param_history(mut self) -> Self {
-        self.reads_param_history = true;
-        self
+    pub fn reads_param_history(self) -> Self {
+        self.reads([Read::ParamHistory])
     }
 
     /// Declares that the effect changes nothing when every named param has its value, such as `[("amount", Value::Number(0.0))]`.

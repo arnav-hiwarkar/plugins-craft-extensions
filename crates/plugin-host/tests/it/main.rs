@@ -1698,14 +1698,18 @@ fn an_effect_with_a_parameter_id_ten_thousand_groups_deep_is_refused_at_load_wit
 
 struct SlidersOnly;
 
-impl craft_plugin_host::EffectRegistry for SlidersOnly {
-    type Loaded = Plugin;
+impl craft_plugin_host::Offer for SlidersOnly {
+    fn offers(&self, _read: &craft_plugin::Read) -> bool {
+        true
+    }
+}
 
+impl craft_plugin_host::RasterRegistry for SlidersOnly {
     fn supports(&self, kind: &craft_plugin::ParamKind) -> bool {
         matches!(kind, craft_plugin::ParamKind::Slider { .. })
     }
 
-    fn register(&self, _loaded: &std::sync::Arc<Plugin>) {}
+    fn register(&self, _loaded: &std::sync::Arc<craft_plugin_host::lifecycle::Loaded>) {}
 
     fn unregister(&self, _plugin: &str) {}
 }
@@ -1713,17 +1717,17 @@ impl craft_plugin_host::EffectRegistry for SlidersOnly {
 #[test]
 fn an_app_with_only_sliders_refuses_a_curve_at_load_and_names_it() {
     use craft_plugin::ParamKind;
-    use craft_plugin_host::EffectRegistry;
+    use craft_plugin_host::admit;
     let loaded = load(Kind::Wasm, &[]);
     let mut found = loaded.plugin.contributions().clone();
     found.effects.retain(|effect| effect.id == "report");
     found.effects[0].params.retain(|param| matches!(param.kind, ParamKind::Slider { .. } | ParamKind::Curve { .. }));
     assert_eq!(
-        SlidersOnly.admit(&found).unwrap_err(),
+        admit(&SlidersOnly, &found).unwrap_err(),
         "effect `report` parameter `tone` is a curve control, which this app does not offer; remove it or use another kind"
     );
     found.effects[0].params.retain(|param| matches!(param.kind, ParamKind::Slider { .. }));
-    assert_eq!(SlidersOnly.admit(&found), Ok(()));
+    assert_eq!(admit(&SlidersOnly, &found), Ok(()));
 }
 
 fn sprite(kind: Kind, whole: bool, drawn: bool, size: [u32; 2], part: Option<Rect>) -> (Rect, Vec<Pixel>) {

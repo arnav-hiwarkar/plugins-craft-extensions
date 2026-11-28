@@ -319,6 +319,8 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         HostCall::Raster(RasterHostCall::Layer { param }) => image(cx.host.layer(&param, None)),
         HostCall::TimeReads(TimeReadsHostCall::LayerAt { param, time }) => image(cx.host.layer(&param, Some(time))),
         HostCall::TimeReads(TimeReadsHostCall::Source { time }) => image(cx.host.source(time)),
+        HostCall::Raster(RasterHostCall::Masks) if !reads_masks(cx.host) => plain(json!([])),
+        HostCall::Raster(RasterHostCall::MaskCoverage { .. }) if !reads_masks(cx.host) => plain(Value::Null),
         HostCall::Raster(RasterHostCall::Masks) => plain(json!(cx.host.masks())),
         HostCall::Raster(RasterHostCall::MaskCoverage { mask, rows, size }) => {
             let first_row = rows.map_or(0, |[first, _]| first);
@@ -464,6 +466,10 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
         HostCall::Doc(DocHostCall::Read { reads }) => super::doc::read(cx.host, &reads).map(|answers| (json!(answers), Bulk::None)),
         HostCall::Doc(DocHostCall::Edit { edit }) => super::doc::edit(cx.host, &edit).map(|made| (json!(made), Bulk::None)),
     }
+}
+
+fn reads_masks(host: &dyn Host) -> bool {
+    host.effect().is_none_or(|spec| spec.reads.contains(&craft_plugin::Read::Masks))
 }
 
 fn image(pixels: Option<Pixels>) -> Result<(Value, Bulk), String> {

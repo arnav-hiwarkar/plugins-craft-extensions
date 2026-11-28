@@ -670,7 +670,7 @@ impl Plugin {
             return Ok(());
         }
         plan.check(cx.size).map_err(PluginError::Failed)?;
-        if !plan.sources.is_empty() && !make_host().effect().is_some_and(|spec| spec.reads_other_frames) {
+        if !plan.sources.is_empty() && !make_host().effect().is_some_and(|spec| spec.reads.contains(&craft_plugin::Read::OtherFrames)) {
             return Err(PluginError::Failed("the plan reads source frames at other times; declare `.reads_other_frames()` on the effect".into()));
         }
         let mut sources: Vec<Vec<Pixel>> = Vec::with_capacity(plan.sources.len());

@@ -100,7 +100,7 @@ struct AskMasks;
 
 impl Effect for AskMasks {
     fn spec(&self) -> EffectSpec {
-        EffectSpec::new("ask-masks", "Ask Masks", "Probe").param(Param::slider("calls", "Calls", 0.0, 0.0..=1000.0))
+        EffectSpec::new("ask-masks", "Ask Masks", "Probe").param(Param::slider("calls", "Calls", 0.0, 0.0..=1000.0)).reads_masks()
     }
 
     fn render(&self, cx: &Cx, _frame: &mut Frame) -> Result<()> {
@@ -962,7 +962,7 @@ struct ReadInputs;
 
 impl Effect for ReadInputs {
     fn spec(&self) -> EffectSpec {
-        EffectSpec::new("read-inputs", "Read Inputs", "Probe").param(Param::layer("matte", "Matte"))
+        EffectSpec::new("read-inputs", "Read Inputs", "Probe").param(Param::layer("matte", "Matte")).reads_masks().reads_other_frames()
     }
 
     fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
@@ -1112,7 +1112,7 @@ struct MaskCover;
 
 impl Effect for MaskCover {
     fn spec(&self) -> EffectSpec {
-        EffectSpec::new("mask-cover", "Mask Cover", "Probe").param(Param::mask("path", "Path"))
+        EffectSpec::new("mask-cover", "Mask Cover", "Probe").param(Param::mask("path", "Path")).reads_masks()
     }
 
     fn layout(&self, _cx: &Cx) -> Layout {

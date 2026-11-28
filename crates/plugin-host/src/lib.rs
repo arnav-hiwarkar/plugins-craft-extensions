@@ -23,15 +23,15 @@ mod runtime;
 #[cfg(all(feature = "testing", not(target_family = "wasm")))]
 pub mod testing;
 
-pub use app::{EffectRegistry, ParamValues};
+pub use app::{Offer, ParamValues, RasterRegistry, admit};
 pub use craft_ext_store::package::{
     EXTENSION as PACKAGE_EXTENSION, MAX_ENTRIES as PACKAGE_MAX_ENTRIES, MAX_UNPACKED_BYTES as PACKAGE_MAX_BYTES, PackageError, unpack,
 };
 pub use craft_ext_store::presets::{Preset, PresetError, Presets};
 pub use craft_ext_store::{App, Approved, ApprovedBundle, Bundle, BundleError, Consent, Refusal, Registry, Roots, install_root};
 pub use craft_plugin::{
-    AudioRequest, Blend, Call, Camera, Channel, CommandSpec, ContributedPreset, Contributions, ControlsReply, Cull, Draw, EffectSpec, Entry, Focus,
-    Form, FrameDesc, FrameRequest, Gradient, HookKind, HookReply, ItemKind, LayerPlacement, Layout, Light, LightKind, Manifest, MaskPath,
+    AppCap, AudioRequest, Blend, Call, Camera, Channel, CommandSpec, ContributedPreset, Contributions, ControlsReply, Cull, Draw, EffectSpec, Entry,
+    Focus, Form, FrameDesc, FrameRequest, Gradient, HookKind, HookReply, ItemKind, LayerPlacement, Layout, Light, LightKind, Manifest, MaskPath,
     MissingPolicy, PanelReply, PanelSpec, Param, ParamKind, ParamsAt, Permission, PickFile, Pixel, Place, Plan, PlanData, PlanImage, PlanPass,
     PluginRef, RasterCx, Rect, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget, applied_padding,
     default_curves_text,

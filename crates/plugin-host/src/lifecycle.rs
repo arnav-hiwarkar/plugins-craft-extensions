@@ -15,7 +15,9 @@ use craft_ext_store::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Bundle, BundleError, Consent, EffectRegistry, Limits, Permission, Plugin, Refusal, Registry, RunMode};
+use craft_plugin::{AppCap, Contributions, Manifest, Read};
+
+use crate::{Bundle, BundleError, Consent, Limits, Offer, Permission, Plugin, RasterRegistry, Refusal, Registry, RunMode};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_ISSUES: &str = "https://github.com/arnav-hiwarkar/craft-plugins/issues";
@@ -159,8 +161,18 @@ impl AppId {
     }
 }
 
-pub trait AppAdapter: EffectRegistry<Loaded = Loaded> + Send + Sync + 'static {
+/// The app's side of the kit. Each profile it offers is an accessor that answers `Some`; the kit computes its caps
+/// from them with [`caps`].
+pub trait AppAdapter: Send + Sync + 'static {
     fn app(&self) -> AppId;
+
+    fn raster(&self) -> Option<&dyn RasterRegistry>;
+
+    fn time_reads(&self) -> Option<&dyn Offer>;
+
+    fn scene(&self) -> Option<&dyn Offer>;
+
+    fn doc(&self) -> Option<&dyn Offer>;
 
     fn runs_native(&self) -> bool {
         cfg!(any(target_os = "linux", target_os = "macos"))
@@ -175,6 +187,51 @@ pub trait AppAdapter: EffectRegistry<Loaded = Loaded> + Send + Sync + 'static {
     }
 
     fn unregister_data(&self, _plugin: &str) {}
+}
+
+/// What `app` offers plugins: one cap per profile it answers, and mask detail when its raster profile reads masks.
+pub fn caps(app: &dyn AppAdapter) -> BTreeSet<AppCap> {
+    let profiles = [
+        (AppCap::Raster, app.raster().is_some()),
+        (AppCap::TimeReads, app.time_reads().is_some()),
+        (AppCap::Scene, app.scene().is_some()),
+        (AppCap::Doc, app.doc().is_some()),
+        (AppCap::MaskDetail, app.raster().is_some_and(|raster| raster.offers(&Read::Masks))),
+    ];
+    profiles.into_iter().filter_map(|(cap, offered)| offered.then_some(cap)).collect()
+}
+
+/// What a plugin needs of the app: rendering for effects, each declared read's profile, the document for document permissions.
+pub fn needs(manifest: &Manifest, contributions: &Contributions) -> BTreeSet<AppCap> {
+    let effects = (!contributions.effects.is_empty()).then_some(AppCap::Raster);
+    let reads = contributions.effects.iter().flat_map(|effect| effect.reads.iter().map(Read::profile));
+    let doc = manifest
+        .permissions
+        .iter()
+        .any(|permission| matches!(permission, Permission::DocumentRead | Permission::DocumentWrite))
+        .then_some(AppCap::Doc);
+    effects.into_iter().chain(reads).chain(doc).collect()
+}
+
+/// Refuses a plugin that needs a cap `app` does not offer, or declares a read its profile does not answer.
+fn check_needs(app: &dyn AppAdapter, manifest: &Manifest, contributions: &Contributions) -> Result<(), String> {
+    let name = app.app().name;
+    let offered = caps(app);
+    if let Some(cap) = needs(manifest, contributions).into_iter().find(|cap| !offered.contains(cap)) {
+        return Err(format!("plugin needs {cap}, which {name} does not offer; it cannot be installed here"));
+    }
+    let profile = |read: &Read| match read.profile() {
+        AppCap::Raster => app.raster().map(|raster| raster as &dyn Offer),
+        AppCap::TimeReads => app.time_reads(),
+        AppCap::Scene => app.scene(),
+        AppCap::Doc => app.doc(),
+        AppCap::MaskDetail => None,
+    };
+    let reads = contributions.effects.iter().flat_map(|effect| &effect.reads);
+    match reads.into_iter().find(|read| !profile(read).is_some_and(|offer| offer.offers(read))) {
+        Some(read) => Err(format!("plugin needs to read {read:?}, which {name} does not offer; it cannot be installed here")),
+        None => Ok(()),
+    }
 }
 
 pub enum StoreAt {
@@ -234,7 +291,7 @@ pub struct Lifecycle<A: AppAdapter> {
     state: Mutex<State>,
 }
 
-fn load(app: &impl AppAdapter, registry: &Registry, bundle: &Bundle, digest: &str, grants: BTreeSet<Permission>) -> Result<Arc<Loaded>, String> {
+fn load(app: &dyn AppAdapter, registry: &Registry, bundle: &Bundle, digest: &str, grants: BTreeSet<Permission>) -> Result<Arc<Loaded>, String> {
     let id = &bundle.manifest.id;
     let data_dir = registry.data_dir(id);
     let plugin = Plugin::open_with_protected_paths(bundle, digest, grants, data_dir.clone(), Limits::default(), registry.protected_paths(id))
@@ -243,7 +300,10 @@ fn load(app: &impl AppAdapter, registry: &Registry, bundle: &Bundle, digest: &st
     bundle.manifest.version.hash(&mut hasher);
     digest.hash(&mut hasher);
     crate::validate(&bundle.manifest, plugin.contributions())?;
-    app.admit(plugin.contributions())?;
+    check_needs(app, &bundle.manifest, plugin.contributions())?;
+    if let Some(raster) = app.raster() {
+        crate::admit(raster, plugin.contributions())?;
+    }
     let loaded = Loaded {
         bundle: bundle.clone(),
         plugin,
@@ -355,7 +415,9 @@ impl State {
         }
         match load(app, &self.registry, &bundle, &digest, grants) {
             Ok(loaded) => {
-                app.register(&loaded);
+                if let Some(raster) = app.raster() {
+                    raster.register(&loaded);
+                }
                 self.changed.effects = true;
                 PluginStatus::Running(loaded)
             }
@@ -374,7 +436,9 @@ impl State {
             PluginStatus::Running(loaded) => {
                 loaded.stopped.store(true, Ordering::Release);
                 loaded.plugin.cancel_all();
-                app.unregister(id);
+                if let Some(raster) = app.raster() {
+                    raster.unregister(id);
+                }
                 self.changed.effects = true;
             }
             PluginStatus::Failed(_) | PluginStatus::Unavailable | PluginStatus::Refused(_) => {}
