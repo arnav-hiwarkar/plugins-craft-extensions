@@ -531,24 +531,17 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// A single-app plugin folder: bundles, `store.json` and its lock all in `root`.
-    /// It knows no app version, so it refuses every release that names app versions.
-    pub fn open(root: &Path) -> Registry {
+    /// A single-app plugin folder for `app` at its version: bundles, `store.json` and its lock all in `root`.
+    pub fn open(root: &Path, app: &App) -> Registry {
         let paths = Paths { root: root.to_path_buf(), meta: root.to_path_buf(), app: String::new(), apps: None, runs: root.join(RUNS_DIR) };
-        Registry::with(paths, App::unversioned(""))
+        Registry::with(paths, app.clone())
     }
 
-    /// The suite store as app `app_id`: bundles in `<suite>/plugins/<id>/<digest>/`, metadata in
-    /// `<suite>/store.json`, this app's run markers in `<suite>/apps/<app_id>/.runs/`. It knows no app version,
-    /// so install, update, approval and loading refuse every release that names app versions; apps use
-    /// [`Registry::for_app_at`].
-    pub fn for_app(suite_root: &Path, app_id: &str) -> Registry {
-        Registry::in_suite(suite_root, App::unversioned(app_id))
-    }
-
-    /// Like [`Registry::for_app`] for `app` at its version: install, update, approval and loading refuse a
-    /// release it cannot run, and the store remembers the version so other apps' changes never move it onto one.
-    pub fn for_app_at(suite_root: &Path, app: &App) -> Registry {
+    /// The suite store as `app` at its version: bundles in `<suite>/plugins/<id>/<digest>/`, metadata in
+    /// `<suite>/store.json`, this app's run markers in `<suite>/apps/<app id>/.runs/`. Install, update, approval
+    /// and loading refuse a release it cannot run, and the store remembers the version so other apps' changes
+    /// never move it onto one.
+    pub fn for_app(suite_root: &Path, app: &App) -> Registry {
         Registry::in_suite(suite_root, app.clone())
     }
 
@@ -689,7 +682,7 @@ impl Registry {
         }
         self.mark_created()?;
         let result = change(self, &mut store)?;
-        if self.app.is_versioned() && !self.app.id.is_empty() {
+        if self.app.is_versioned() && self.paths.apps.is_some() {
             store.seen.insert(self.app.id.clone(), self.app.clone());
         }
         let doomed = self.doomed(&mut store);
@@ -1029,7 +1022,7 @@ impl Registry {
     /// App `app` as this registry knows it: itself (never what another process recorded for it), an app the
     /// caller named, or the version it last recorded.
     fn target(&self, store: &Store, app: &str) -> Option<App> {
-        if app == self.app.id {
+        if app == self.paths.app {
             return Some(self.app.clone());
         }
         self.known.iter().find(|known| known.id == app).cloned().or_else(|| store.seen.get(app).cloned())

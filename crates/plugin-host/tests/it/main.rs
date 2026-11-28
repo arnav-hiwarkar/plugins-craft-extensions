@@ -18,6 +18,10 @@ mod lifecycle;
 mod package;
 mod testing;
 
+fn app(id: &str) -> craft_plugin_host::App {
+    craft_plugin_host::App::new(id, id, "1.0.0")
+}
+
 fn build(extra: &[&str]) {
     let status = Command::new(env!("CARGO"))
         .args(["build", "--release", "--quiet", "--manifest-path"])
@@ -861,12 +865,12 @@ fn a_render_called_off_after_a_band_leaves_no_cache_entry_behind() {
 fn an_installed_plugin_runs_only_after_the_user_approves_exactly_what_it_asks_for() {
     let (source, _) = bundle(Kind::Wasm, &["document.read"]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     assert_eq!(registry.grants(&installed), Err(Refusal::NotApproved), "installed plugins start disabled");
 
     registry.approve(&installed).unwrap();
-    let reopened = Registry::open(root.path());
+    let reopened = Registry::open(root.path(), &app("effectcraft"));
     assert_eq!(reopened.grants(&installed), Ok(BTreeSet::from([Permission::DocumentRead])));
 
     let manifest = installed.dir.join("plugin.json");
@@ -885,7 +889,7 @@ fn an_installed_plugin_runs_only_after_the_user_approves_exactly_what_it_asks_fo
 fn approval_covers_the_exact_files_and_a_reused_version_with_other_files_is_refused() {
     let (source, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
     assert_eq!(registry.grants(&installed), Ok(BTreeSet::new()));
@@ -910,52 +914,52 @@ fn approval_covers_the_exact_files_and_a_reused_version_with_other_files_is_refu
 fn a_run_that_ended_without_a_clean_quit_quarantines_its_unsandboxed_plugins() {
     let (source, _) = bundle(Kind::Native, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut crashed = Registry::open(root.path());
+    let mut crashed = Registry::open(root.path(), &app("effectcraft"));
     let installed = crashed.install(source.path()).unwrap();
     crashed.approve(&installed).unwrap();
     crashed.mark_running(&std::collections::BTreeMap::from([("test.probe".to_string(), installed.folder_digest().unwrap())])).unwrap();
 
-    let mut alongside = Registry::open(root.path());
+    let mut alongside = Registry::open(root.path(), &app("effectcraft"));
     assert_eq!(alongside.recover().unwrap(), Vec::<String>::new(), "a run that is still going is left alone");
     drop(crashed);
 
-    let mut next = Registry::open(root.path());
+    let mut next = Registry::open(root.path(), &app("effectcraft"));
     assert_eq!(next.recover().unwrap(), ["test.probe"]);
     let why = "it was turned off because the app closed unexpectedly while it ran unsandboxed";
     assert_eq!(next.grants(&installed).map_err(|e| e.to_string()), Err(why.to_string()));
-    assert_eq!(Registry::open(root.path()).recover().unwrap(), Vec::<String>::new(), "the marker is gone");
+    assert_eq!(Registry::open(root.path(), &app("effectcraft")).recover().unwrap(), Vec::<String>::new(), "the marker is gone");
     next.approve(&installed).unwrap();
-    assert_eq!(Registry::open(root.path()).grants(&installed), Ok(BTreeSet::new()), "approving turns it back on");
+    assert_eq!(Registry::open(root.path(), &app("effectcraft")).grants(&installed), Ok(BTreeSet::new()), "approving turns it back on");
 
     next.mark_running(&std::collections::BTreeMap::from([("test.probe".to_string(), installed.folder_digest().unwrap())])).unwrap();
     next.end_run().unwrap();
-    assert_eq!(Registry::open(root.path()).recover().unwrap(), Vec::<String>::new(), "a clean quit quarantines nothing");
+    assert_eq!(Registry::open(root.path(), &app("effectcraft")).recover().unwrap(), Vec::<String>::new(), "a clean quit quarantines nothing");
 }
 
 #[test]
 fn a_process_opened_before_a_restart_keeps_the_quarantine_that_restart_wrote() {
     let (source, _) = bundle(Kind::Native, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut crashed = Registry::open(root.path());
+    let mut crashed = Registry::open(root.path(), &app("effectcraft"));
     let installed = crashed.install(source.path()).unwrap();
     crashed.approve(&installed).unwrap();
     crashed.mark_running(&std::collections::BTreeMap::from([("test.probe".to_string(), installed.folder_digest().unwrap())])).unwrap();
-    let mut desktop = Registry::open(root.path());
+    let mut desktop = Registry::open(root.path(), &app("effectcraft"));
     drop(crashed);
 
-    assert_eq!(Registry::open(root.path()).recover().unwrap(), ["test.probe"]);
+    assert_eq!(Registry::open(root.path(), &app("effectcraft")).recover().unwrap(), ["test.probe"]);
     desktop.disable("test.probe").unwrap();
     let why = "the app closed unexpectedly while it ran unsandboxed".to_string();
-    assert_eq!(Registry::open(root.path()).grants(&installed), Err(Refusal::Quarantined(why.clone())));
+    assert_eq!(Registry::open(root.path(), &app("effectcraft")).grants(&installed), Err(Refusal::Quarantined(why.clone())));
     assert_eq!(desktop.grants(&installed), Err(Refusal::Quarantined(why)));
-    assert!(!Registry::open(root.path()).consent("test.probe").unwrap().enabled);
+    assert!(!Registry::open(root.path(), &app("effectcraft")).consent("test.probe").unwrap().enabled);
 }
 
 #[test]
 fn a_native_plugin_needs_explicit_trust_beyond_its_permissions() {
     let (source, _) = bundle(Kind::Native, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     assert_eq!(registry.mode(&installed.manifest), craft_plugin::RunMode::Unsandboxed);
     assert_eq!(registry.grants(&installed), Err(Refusal::NotApproved));
@@ -1076,7 +1080,7 @@ fn a_link_in_the_data_folder_cannot_redirect_a_write_outside_it() {
 fn a_half_finished_install_is_not_treated_as_an_installed_plugin() {
     let (source, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
     registry.approve(&installed).unwrap();
 
@@ -1085,7 +1089,7 @@ fn a_half_finished_install_is_not_treated_as_an_installed_plugin() {
     for file in ["plugin.json", "probe.wasm"] {
         std::fs::copy(source.path().join(file), staged.join(file)).unwrap();
     }
-    let listed: Vec<_> = Registry::open(root.path()).bundles().into_iter().flatten().map(|b| b.dir).collect();
+    let listed: Vec<_> = Registry::open(root.path(), &app("effectcraft")).bundles().into_iter().flatten().map(|b| b.dir).collect();
     assert_eq!(listed, std::slice::from_ref(&installed.dir));
 
     let again = registry.install(source.path()).unwrap();
@@ -1097,7 +1101,7 @@ fn a_half_finished_install_is_not_treated_as_an_installed_plugin() {
 fn an_update_whose_entry_file_is_missing_keeps_the_working_install() {
     let (source, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let installed = registry.install(source.path()).unwrap();
 
     let broken = tempfile::tempdir().unwrap();
@@ -1118,7 +1122,7 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
     each_kind(|kind| {
         let (source, _) = bundle(kind, &["files.read", "files.write"]);
         let root = tempfile::tempdir().unwrap();
-        let mut registry = Registry::for_app(root.path(), "effectcraft");
+        let mut registry = Registry::for_app(root.path(), &app("effectcraft"));
         let installed = registry.install(source.path()).unwrap();
         registry.approve(&installed).unwrap();
         let craft_plugin_host::ApprovedBundle { bundle: running, digest, grants } = registry.approved(&installed).unwrap();
@@ -1931,7 +1935,7 @@ fn an_entry_named_in_another_case_than_its_file_is_refused_at_install() {
     let text = std::fs::read_to_string(&manifest).unwrap().replace("probe.wasm", "Probe.wasm");
     std::fs::write(&manifest, text).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let refused = Registry::open(root.path()).install(dir.path()).unwrap_err();
+    let refused = Registry::open(root.path(), &app("effectcraft")).install(dir.path()).unwrap_err();
     assert!(matches!(refused, craft_plugin_host::BundleError::MissingEntry(_)), "{refused}");
 }
 
@@ -1939,7 +1943,7 @@ fn an_entry_named_in_another_case_than_its_file_is_refused_at_install() {
 fn an_approved_start_reads_its_manifest_from_the_bytes_it_hashed_not_from_an_older_copy() {
     let (dir, _) = bundle(Kind::Wasm, &[]);
     let root = tempfile::tempdir().unwrap();
-    let mut registry = Registry::open(root.path());
+    let mut registry = Registry::open(root.path(), &app("effectcraft"));
     let older = registry.install(dir.path()).unwrap();
     registry.approve(&older).unwrap();
     let approved = registry.approved(&older).unwrap();

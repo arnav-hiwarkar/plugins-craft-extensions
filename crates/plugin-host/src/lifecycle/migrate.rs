@@ -91,13 +91,13 @@ pub(super) fn migrate(app: &AppId, legacy: &Path, suite: &Path, revocations: fn(
         return Ok(());
     }
 
-    let mut target = Registry::for_app(suite, app.id);
+    let mut target = Registry::for_app(suite, &app.store());
     if target.root().canonicalize().ok().as_deref() == Some(&legacy.canonicalize()?) {
         return Err("the old plug-in folder is also the shared bundle folder".into());
     }
     target.set_revocations(revocations(suite));
     recover(&mut target, app)?;
-    let mut source = Registry::open(legacy);
+    let mut source = Registry::open(legacy, &app.store());
     recover(&mut source, app)?;
     let mut retry = false;
     for bundle in source.try_bundles()? {
@@ -124,7 +124,9 @@ mod tests {
 
     use super::*;
 
-    const APP: &str = "testapp";
+    fn app() -> craft_ext_store::App {
+        craft_ext_store::App::new("testapp", "Test App", "1.0.0")
+    }
 
     fn data_bundle(dir: &Path, id: &str) -> PathBuf {
         let bundle = dir.join(id);
@@ -140,12 +142,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let suite = root.path().join("suite");
         let id = "test.migration-keeps-choice";
-        let mut source = Registry::open(&root.path().join("Plugins"));
-        let mut launcher = Registry::for_app(&suite, APP);
+        let mut source = Registry::open(&root.path().join("Plugins"), &app());
+        let mut launcher = Registry::for_app(&suite, &app());
         let installed = source.install(&data_bundle(root.path(), id)).unwrap();
         source.approve(&installed).unwrap();
         launcher.install(&installed.dir).unwrap();
-        let mut target = Registry::for_app(&suite, APP);
+        let mut target = Registry::for_app(&suite, &app());
         assert!(target.consent(id).is_none());
         launcher.disable(id).unwrap();
 
@@ -158,8 +160,8 @@ mod tests {
     #[test]
     fn migration_does_not_transfer_consent_to_a_changed_shared_bundle() {
         let root = tempfile::tempdir().unwrap();
-        let mut source = Registry::open(&root.path().join("Plugins"));
-        let mut target = Registry::for_app(&root.path().join("suite"), APP);
+        let mut source = Registry::open(&root.path().join("Plugins"), &app());
+        let mut target = Registry::for_app(&root.path().join("suite"), &app());
         let bundle = source.install(&data_bundle(root.path(), "test.changed-migration")).unwrap();
         source.approve(&bundle).unwrap();
         let installed = target.install(&bundle.dir).unwrap();

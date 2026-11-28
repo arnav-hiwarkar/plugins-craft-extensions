@@ -26,7 +26,7 @@ pub use craft_ext_store::package::{
     EXTENSION as PACKAGE_EXTENSION, MAX_ENTRIES as PACKAGE_MAX_ENTRIES, MAX_UNPACKED_BYTES as PACKAGE_MAX_BYTES, PackageError, unpack,
 };
 pub use craft_ext_store::presets::{Preset, PresetError, Presets};
-pub use craft_ext_store::{Approved, ApprovedBundle, Bundle, BundleError, Consent, Refusal, Registry, Roots, install_root};
+pub use craft_ext_store::{App, Approved, ApprovedBundle, Bundle, BundleError, Consent, Refusal, Registry, Roots, install_root};
 pub use craft_plugin::{
     AudioRequest, Blend, Call, Camera, Channel, CommandSpec, ContributedPreset, Contributions, ControlsReply, Cull, Draw, EffectSpec, Entry, Focus,
     Form, FrameDesc, FrameRequest, Gradient, HookKind, HookReply, ItemKind, LayerPlacement, Layout, Light, LightKind, Manifest, MaskPath,

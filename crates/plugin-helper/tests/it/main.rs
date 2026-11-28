@@ -9,6 +9,10 @@ use craft_plugin::{Call, Layout, RenderCx, native_target};
 use craft_plugin_host::{ApprovedBundle, Host, Limits, Plugin, PluginError, Rect, Refusal, Registry};
 use serde_json::json;
 
+fn app(id: &str) -> craft_plugin_host::App {
+    craft_plugin_host::App::new(id, id, "1.0.0")
+}
+
 const FIXTURE: &str = "CRAFT_NATIVE_PROBE_CASE";
 const BINARY: &str = env!("CARGO_BIN_EXE_craft-plugin-helper");
 
@@ -65,7 +69,7 @@ impl Probe {
         });
         std::fs::write(bundle.join("plugin.json"), manifest.to_string()).unwrap();
         std::fs::write(bundle.join("amount"), [3]).unwrap();
-        let mut registry = Registry::for_app(&root.path().join("suite"), "effectcraft");
+        let mut registry = Registry::for_app(&root.path().join("suite"), &app("effectcraft"));
         let installed = registry.install(&bundle).unwrap();
         registry.approve(&installed).unwrap();
         let data = registry.data_dir(&installed.manifest.id);
@@ -153,12 +157,12 @@ fn native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a
     with_helper("native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a_new_version", || {
         let probe = Probe::start(Duration::from_secs(2));
         let (source, suite) = (probe.root.path().join("bundle"), probe.root.path().join("suite"));
-        let running = Registry::for_app(&suite, "effectcraft").bundle("test.native-helper").unwrap().dir;
+        let running = Registry::for_app(&suite, &app("effectcraft")).bundle("test.native-helper").unwrap().dir;
         std::fs::write(source.join("amount"), [1]).unwrap();
         let manifest = std::fs::read_to_string(source.join("plugin.json")).unwrap().replace("1.0.0", "1.0.1");
         std::fs::write(source.join("plugin.json"), manifest).unwrap();
-        let newer = Registry::for_app(&suite, "photocraft").install(&source).unwrap();
-        Registry::for_app(&suite, "effectcraft").approve(&newer).unwrap();
+        let newer = Registry::for_app(&suite, &app("photocraft")).install(&source).unwrap();
+        Registry::for_app(&suite, &app("effectcraft")).approve(&newer).unwrap();
         assert!(running.is_dir(), "the running helper's lease keeps the folder it loaded");
         assert!(matches!(probe.command("crash"), Err(PluginError::Trap(_))));
         let mut pixels = vec![[0.125, 0.25, 0.5, 1.0]];
@@ -166,7 +170,7 @@ fn native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a
         probe.plugin.render("invert", &cx, &Layout::pointwise(), None, &mut pixels, || NoHost).unwrap();
         assert_eq!(pixels, [[0.625, 0.5, 0.25, 1.0]], "the restarted helper runs the approved files");
         drop(probe.plugin);
-        Registry::for_app(&suite, "photocraft").install(&source).unwrap();
+        Registry::for_app(&suite, &app("photocraft")).install(&source).unwrap();
         assert!(!running.exists(), "once unloaded, the old version is collected");
     });
 }
@@ -184,7 +188,7 @@ fn native_helper_quarantines_after_four_crashes() {
         assert_eq!(probe.plugin.failure().as_deref(), Some("it was turned off because its native helper stopped four times"));
         let suite = probe.root.path().join("suite");
         drop(probe.plugin);
-        let restarted = Registry::for_app(&suite, "effectcraft");
+        let restarted = Registry::for_app(&suite, &app("effectcraft"));
         let bundle = restarted.bundles().pop().unwrap().unwrap();
         assert!(matches!(
             restarted.approved(&bundle),
