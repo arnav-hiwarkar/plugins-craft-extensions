@@ -816,3 +816,61 @@ fn a_stale_update_neither_replaces_a_newer_install_nor_reinstalls_after_removal(
     assert!(matches!(&removed, BundleError::NotInstalled(_)), "{removed}");
     assert!(ec.current(GLOW).is_none());
 }
+
+#[test]
+fn try_bundles_fails_on_a_malformed_store() {
+    let legacy = TempDir::new().unwrap();
+    let mut single = Registry::open(legacy.path());
+    single.install(bundle("1.0.0", &[]).path()).unwrap();
+    assert_eq!(single.try_bundles().unwrap().len(), 1);
+
+    std::fs::write(legacy.path().join(STORE_FILE), b"{ not json").unwrap();
+    assert!(Registry::open(legacy.path()).try_bundles().is_err());
+    std::fs::remove_file(legacy.path().join(STORE_FILE)).unwrap();
+    assert!(Registry::open(legacy.path()).try_bundles().is_err(), "a store that existed and is gone is not empty");
+}
+
+#[test]
+fn import_keeps_archive_digest_so_a_digest_revocation_applies() {
+    let legacy = TempDir::new().unwrap();
+    let suite = TempDir::new().unwrap();
+    let sha = "ab".repeat(32);
+    let mut old = Registry::open(legacy.path());
+    let installed = old.install_from_store(bundle("1.0.0", &[]).path(), Origin::store(&sha, "alice")).unwrap();
+    old.approve(&installed).unwrap();
+    let (mut ec, _) = apps(suite.path());
+
+    let imported = ec.import_release(&old, GLOW).unwrap();
+    assert_eq!(imported.folder_digest(), installed.folder_digest());
+    ec.approve(&imported).unwrap();
+    assert_eq!(ec.grants(&imported), Ok(BTreeSet::new()));
+    let by_digest = Revocation { id: None, versions: None, sha256: Some(sha.clone()), ..revocation(Severity::Disable) };
+    ec.set_revocations(vec![by_digest.clone()]);
+    assert_eq!(ec.grants(&imported), Err(Refusal::Revoked(Severity::Disable)));
+
+    let elsewhere = TempDir::new().unwrap();
+    let mut blocked = Registry::for_app(elsewhere.path(), "effectcraft");
+    blocked.set_revocations(vec![Revocation { severity: Severity::BlockNew, ..by_digest }]);
+    assert!(matches!(blocked.import_release(&old, GLOW), Err(BundleError::Refused(_, Refusal::Revoked(Severity::BlockNew)))));
+}
+
+#[test]
+fn import_keeps_catalogue_origin_for_updates() {
+    let legacy = TempDir::new().unwrap();
+    let suite = TempDir::new().unwrap();
+    let sha = "ab".repeat(32);
+    let mut old = Registry::open(legacy.path());
+    old.install_from_store(bundle("1.0.0", &[]).path(), Origin::store(&sha, "alice")).unwrap();
+    let (mut ec, _) = apps(suite.path());
+
+    ec.import_release(&old, GLOW).unwrap();
+    assert_eq!(ec.origin(GLOW), Some(Origin::store(&sha, "alice")));
+    assert!(matches!(ec.install(bundle("1.1.0", &[]).path()), Err(BundleError::WouldReplaceStorePackage(_))));
+    ec.import_release(&old, GLOW).unwrap();
+    assert_eq!(ec.origins(GLOW), [Origin::store(&sha, "alice")], "importing again adds nothing");
+
+    let other = TempDir::new().unwrap();
+    let mut changed = Registry::for_app(other.path(), "effectcraft");
+    changed.install(bundle("2.0.0", &[]).path()).unwrap();
+    assert!(matches!(changed.import_release(&old, GLOW), Err(BundleError::Rejected(_))));
+}
