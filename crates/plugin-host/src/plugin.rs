@@ -441,6 +441,7 @@ impl Plugin {
                 failures().remove(&key);
             }
             Err(PluginError::Cancelled) => {}
+            Err(PluginError::Trap(why)) if why.contains("time limit") => {}
             Err(error) => {
                 let inputs = before.map_or_else(|| inputs(pixels), |(_, _, now)| now);
                 failures().insert(key, Failed { inputs, error: error.clone() });
