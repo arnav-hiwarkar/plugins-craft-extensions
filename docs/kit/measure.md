@@ -37,7 +37,11 @@ counts belong to the app's GPU crate (study S3).
 
 ## The suite
 
-`cargo run --release -p craft-plugin-host --example suite --features testing -- [--json out.json] [--check bench/baseline.json]`
+`cargo run --release -p craft-plugin-host --example suite --features testing -- [--json out.json] [--check bench/baseline.json] [--case <name>]...`
+
+`--case` runs only the named cases (repeat it for several), for example `--case plan-passes-1080p --case
+native-plan-passes-1080p` to compare a native plugin through the helper with its sandboxed twin. With `--check`,
+cases left out are reported as missing from the suite, so a full run is the one to gate.
 
 It builds the probe plugin for `wasm32-unknown-unknown` (as `tests/it` does), loads it sandboxed and
 runs each case on a rayon pool of the case's thread count, so band counts do not depend on the machine.
