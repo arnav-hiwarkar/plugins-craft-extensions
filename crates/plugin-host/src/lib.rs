@@ -3,6 +3,7 @@ mod app;
 mod cache;
 pub mod data;
 mod host;
+mod idle;
 mod images;
 mod journal;
 pub mod kernels;
@@ -34,6 +35,7 @@ pub use craft_plugin::{
     PluginRef, Rect, RenderCx, RunMode, Saved, Scene, TaskSpec, TaskState, TaskStatus, UiEvent, UiEventKind, UiInput, Value, Widget, applied_padding,
     default_curves_text,
 };
+pub use craft_plugin::{Invoke, Trigger, invoke};
 pub use host::{Access, AuxPlanes, Host, MAX_FRAME_SCALE, Origin, Pixels, Samples, check_frame};
 pub use images::{MAX_IMAGE_SIDE, PluginImage};
 pub use journal::{LogLine, LogPage};

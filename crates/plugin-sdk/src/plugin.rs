@@ -6,11 +6,12 @@ use serde::Serialize;
 
 use crate::abi::Pixels;
 use crate::effect::{Cx, Effect, Frame, Pass, Rows};
+use crate::invoke::{Invoke, Trigger};
 use crate::ui::{Panel, Ui};
 use crate::viewer::{Overlay, Space, Tool, ToolSpec};
 use crate::wire::{
     Call, CommandSpec, Context, Contributions, ControlsReply, EffectSpec, HookKind, HookReply, HostCall, Outcome, PanelPlace, PanelReply, PanelSize,
-    PanelSpec, Pixel, TaskSpec, Window,
+    PanelSpec, Pixel, TaskSpec, Timer, Topic, Window,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +51,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-type CommandFn = Box<dyn Fn() -> Result<()> + Send + Sync>;
+type CommandFn = Box<dyn Fn(&Invoke) -> Result<serde_json::Value> + Send + Sync>;
+type ListenFn = Box<dyn Fn(&Invoke) -> Result<()> + Send + Sync>;
 type TaskFn = Box<dyn Fn(&Task) -> Result<serde_json::Value> + Send + Sync>;
 type HookFn = Box<dyn Fn(&str) -> Result<HookReply> + Send + Sync>;
 
@@ -106,6 +108,8 @@ pub struct Plugin {
     tasks: Vec<(TaskSpec, TaskFn)>,
     tools: Vec<(ToolSpec, Mutex<Box<dyn Tool>>)>,
     hooks: Vec<(HookKind, HookFn)>,
+    listeners: Vec<(Vec<Topic>, ListenFn)>,
+    timers: Vec<(Timer, ListenFn)>,
     last: Last,
 }
 
@@ -135,8 +139,11 @@ impl Plugin {
         self
     }
 
-    pub fn command(mut self, id: &str, title: &str, run: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
-        self.commands.push((CommandSpec { id: id.into(), title: title.into(), ..Default::default() }, Box::new(run)));
+    /// A command the app shows in menus and runs by automation. `run` gets how it was called, the clicked or selected
+    /// layers and keys and any automation `args`; what it returns goes back to automation.
+    pub fn command<R: Serialize>(mut self, id: &str, title: &str, run: impl Fn(&Invoke) -> Result<R> + Send + Sync + 'static) -> Self {
+        let run: CommandFn = Box::new(move |invoke| json(&run(invoke)?));
+        self.commands.push((CommandSpec { id: id.into(), title: title.into(), ..Default::default() }, run));
         self.last = Last::Command;
         self
     }
@@ -163,6 +170,22 @@ impl Plugin {
     pub fn hook(mut self, kind: HookKind, run: impl Fn(&str) -> Result<HookReply> + Send + Sync + 'static) -> Self {
         self.hooks.retain(|(declared, _)| *declared != kind);
         self.hooks.push((kind, Box::new(run)));
+        self.last = Last::Nothing;
+        self
+    }
+
+    /// Runs `run` on each app event of these topics, with no panel open. Several listeners may share a topic.
+    pub fn on(mut self, topics: &[Topic], run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.listeners.push((topics.to_vec(), Box::new(run)));
+        self.last = Last::Nothing;
+        self
+    }
+
+    /// Runs `run` every `ms` milliseconds while the plugin is loaded. The app never runs one timer twice at once and
+    /// drops the ticks that pass while it runs. Declaring the same name twice keeps the last one.
+    pub fn every(mut self, name: &str, ms: u32, run: impl Fn(&Invoke) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.timers.retain(|(timer, _)| timer.name != name);
+        self.timers.push((Timer { name: name.into(), ms, repeat: true }, Box::new(run)));
         self.last = Last::Nothing;
         self
     }
@@ -252,6 +275,8 @@ impl Plugin {
             bounded: true,
             ui_level: crate::wire::UI_LEVEL,
             hooks: self.hooks.iter().map(|(kind, _)| *kind).collect(),
+            listens: self.listens(),
+            timers: self.timers.iter().map(|(timer, _)| timer.clone()).collect(),
         }
     }
 
@@ -358,9 +383,20 @@ impl Plugin {
                 let PanelReply { widgets, topics, timers, .. } = ui.reply();
                 json(&ControlsReply { widgets, value: (edited != value).then_some(edited), topics, timers })
             }
-            Call::Command { command } => {
+            Call::Command { command, invoke } => {
                 let (_, run) = self.commands.iter().find(|(spec, _)| spec.id == command).ok_or_else(|| Error(format!("no command `{command}`")))?;
-                run()?;
+                run(&invoke)
+            }
+            Call::Event { invoke } => {
+                let Trigger::Event(event) = &invoke.from else { return Err("an event call must come from an app event".into()) };
+                let topic = event.topic();
+                self.listeners.iter().filter(|(topics, _)| topics.contains(&topic)).try_for_each(|(_, run)| run(&invoke))?;
+                Ok(serde_json::Value::Null)
+            }
+            Call::Timer { invoke } => {
+                let Trigger::Timer(name) = &invoke.from else { return Err("a timer call must come from a timer".into()) };
+                let (_, run) = self.timers.iter().find(|(timer, _)| timer.name == *name).ok_or_else(|| Error(format!("no timer `{name}`")))?;
+                run(&invoke)?;
                 Ok(serde_json::Value::Null)
             }
             Call::Task { task, args } => {
@@ -398,6 +434,13 @@ impl Plugin {
                 json(&overlay)
             }
         }
+    }
+
+    fn listens(&self) -> Vec<Topic> {
+        let mut topics: Vec<Topic> = self.listeners.iter().flat_map(|(topics, _)| topics.iter().copied()).collect();
+        topics.sort();
+        topics.dedup();
+        topics
     }
 
     fn find_effect(&self, id: &str) -> Result<&dyn Effect> {
@@ -575,7 +618,7 @@ mod tests {
             .size(PanelSize::Large)
             .keys(&["Delete"])
             .help("https://example.org/inspector")
-            .command("tidy", "Tidy Layers", || Ok(()))
+            .command("tidy", "Tidy Layers", |_| Ok(()))
             .menu("Layer/Arrange")
             .context(Context::Layers)
             .context(Context::Layers)
@@ -621,11 +664,11 @@ mod tests {
     #[test]
     fn a_modifier_after_the_wrong_contribution_says_where_it_belongs() {
         assert_eq!(
-            misplaced_message(|| Plugin::new().command("a", "A", || Ok(())).place(PanelPlace::Float)),
+            misplaced_message(|| Plugin::new().command("a", "A", |_| Ok(())).place(PanelPlace::Float)),
             "`.place(..)` sets a panel, but it follows Command; call it right after the `.panel(..)` it belongs to"
         );
         assert_eq!(
-            misplaced_message(|| Plugin::new().command("a", "A", || Ok(())).panel("p", "P", Count::default()).shortcut("Cmd+T")),
+            misplaced_message(|| Plugin::new().command("a", "A", |_| Ok(())).panel("p", "P", Count::default()).shortcut("Cmd+T")),
             "`.shortcut(..)` sets a command, but it follows Panel; call it right after the `.command(..)` it belongs to"
         );
         assert_eq!(
@@ -670,7 +713,7 @@ mod tests {
 
     #[test]
     fn an_icon_name_outside_icons_is_a_warning_naming_what_carries_it() {
-        let plugin = Plugin::new().panel("p", "P", Count::default()).icon("list").command("c", "C", || Ok(())).icon("wands");
+        let plugin = Plugin::new().panel("p", "P", Count::default()).icon("list").command("c", "C", |_| Ok(())).icon("wands");
         assert_eq!(
             plugin.contributions().warnings(),
             ["command `c` names icon `wands`, which is not in craft_plugin::ICONS, so the app draws a letter; pick a name from ICONS"]

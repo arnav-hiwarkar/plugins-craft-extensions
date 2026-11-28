@@ -9,11 +9,11 @@ use std::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use craft_plugin::{AppEvent, ControlsReply, Invoke, Overlay, PanelReply, Trigger};
 use craft_plugin::{
     Call, Contributions, FrameDesc, HookKind, HookReply, Layout, LogLevel, Manifest, Outcome, Permission, Pixel, Plan, PlanImage, PlanPass, Rect,
     RenderCx, Rendered, TaskState, Value, Window,
 };
-use craft_plugin::{ControlsReply, Overlay, PanelReply};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 
@@ -218,6 +218,7 @@ pub struct Plugin {
     limits: Limits,
     contributions: Contributions,
     warned_gradients: Mutex<HashMap<String, u64>>,
+    idle: crate::idle::Idle,
 }
 
 struct NoHost;
@@ -259,7 +260,14 @@ impl Plugin {
     }
 
     fn described(manifest: Manifest, dir: &Path, engine: Arc<Engine>, limits: Limits) -> Result<Plugin, PluginError> {
-        let mut plugin = Plugin { manifest, engine, limits, contributions: Contributions::default(), warned_gradients: Mutex::default() };
+        let mut plugin = Plugin {
+            manifest,
+            engine,
+            limits,
+            contributions: Contributions::default(),
+            warned_gradients: Mutex::default(),
+            idle: Default::default(),
+        };
         let kept = plugin.engine.described().and_then(|reply| parse::<Contributions>(&reply).ok().filter(|found| found.check().is_ok()));
         plugin.contributions = match kept {
             Some(contributions) => contributions,
@@ -274,6 +282,7 @@ impl Plugin {
                 contributions
             }
         };
+        plugin.idle = crate::idle::Idle::new(&plugin.contributions.timers);
         plugin.engine.know_tasks(plugin.contributions.tasks.iter().map(|task| task.id.clone()).collect());
         let (words, unread) = crate::locale::localise(&plugin.manifest, dir, &mut plugin.contributions);
         plugin.engine.keep_words(words);
@@ -347,6 +356,40 @@ impl Plugin {
             return Ok(HookReply::Continue);
         }
         self.call(&Call::Hook { kind, path: path.into() }, None, host)
+    }
+
+    /// Runs a command with how it was called and what was clicked or selected; returns what the command returns.
+    pub fn run_command(&self, host: &mut dyn Host, command: &str, invoke: Invoke) -> Result<serde_json::Value, PluginError> {
+        self.call(&Call::Command { command: command.into(), invoke }, None, host)
+    }
+
+    /// Tells the plugin's listeners about an app event. A plugin that listens to no such topic is not called.
+    pub fn event(&self, host: &mut dyn Host, event: AppEvent, invoke: Invoke) -> Result<(), PluginError> {
+        if !self.contributions.listens.contains(&event.topic()) {
+            return Ok(());
+        }
+        self.call(&Call::Event { invoke: Invoke { from: Trigger::Event(event), ..invoke } }, None, host)
+    }
+
+    /// The plugin's timers due at `now` (any fixed clock the app keeps), each at most once however many ticks passed,
+    /// leaving out a timer whose last run has not finished. The first call only starts the clock.
+    pub fn due_timers(&self, now: Duration) -> Vec<String> {
+        self.idle.due(now)
+    }
+
+    /// When [`Plugin::due_timers`] next has something to give; `Some(0)` before the clock starts, `None` with no timers.
+    pub fn next_timer(&self) -> Option<Duration> {
+        self.idle.next_due()
+    }
+
+    /// Runs timer `name`. Returns `Ok(false)` without calling the plugin when the same timer is still running.
+    pub fn timer(&self, host: &mut dyn Host, name: &str, invoke: Invoke) -> Result<bool, PluginError> {
+        if !self.idle.declared(name) {
+            return Err(PluginError::Failed(format!("the plugin declares no timer `{name}`")));
+        }
+        let Some(_running) = self.idle.start(name) else { return Ok(false) };
+        self.call::<()>(&Call::Timer { invoke: Invoke { from: Trigger::Timer(name.into()), ..invoke } }, None, host)?;
+        Ok(true)
     }
 
     /// Whether `effect` declares that it changes nothing at these param values, so its input can be used as is.
@@ -716,9 +759,14 @@ impl Plugin {
             | Call::Drag { .. }
             | Call::Migrate { .. }
             | Call::Tool { .. } => self.limits.interactive,
-            Call::Render { .. } | Call::Pass { .. } | Call::Command { .. } | Call::Button { .. } | Call::Task { .. } | Call::Hook { .. } => {
-                self.limits.work
-            }
+            Call::Render { .. }
+            | Call::Pass { .. }
+            | Call::Command { .. }
+            | Call::Event { .. }
+            | Call::Timer { .. }
+            | Call::Button { .. }
+            | Call::Task { .. }
+            | Call::Hook { .. } => self.limits.work,
         }
     }
 
@@ -867,7 +915,15 @@ fn what(call: &Call) -> String {
         Call::Input { effect, .. } => format!("input area of effect `{effect}`"),
         Call::Pass { effect, kernel, .. } => format!("pass `{kernel}` of effect `{effect}`"),
         Call::Panel { panel, .. } => format!("panel `{panel}`"),
-        Call::Command { command } => format!("command `{command}`"),
+        Call::Command { command, .. } => format!("command `{command}`"),
+        Call::Event { invoke } => match &invoke.from {
+            Trigger::Event(event) => format!("listener for {:?} events", event.topic()),
+            _ => "listener".into(),
+        },
+        Call::Timer { invoke } => match &invoke.from {
+            Trigger::Timer(name) => format!("timer `{name}`"),
+            _ => "timer".into(),
+        },
         Call::Task { task, .. } => format!("task `{task}`"),
         Call::Controls { effect, param, .. } => format!("controls of `{param}` in effect `{effect}`"),
         Call::Overlay { effect, .. } => format!("overlay of effect `{effect}`"),
@@ -886,6 +942,8 @@ fn origin(call: &Call, level: u32) -> (Origin, Instance) {
         | Call::Panel { .. }
         | Call::Controls { .. }
         | Call::Command { .. }
+        | Call::Event { .. }
+        | Call::Timer { .. }
         | Call::Button { .. }
         | Call::Migrate { .. }
         | Call::Hook { .. } => (Origin::Interactive, Instance::Main),

@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    AppEvent, Call, Channel, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place, Plan,
-    PlanPass, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, UiEvent, UiEventKind, UiInput, Value, View, Widget,
+    AppEvent, Call, Channel, EffectSpec, FrameRequest, Invoke, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel, Place,
+    Plan, PlanPass, Rect, RenderCx, Scene, TaskStatus, ToolEvent, ToolEventKind, UiEvent, UiEventKind, UiInput, Value, View, Widget,
 };
 pub use serde_json::json;
 
@@ -569,10 +569,22 @@ impl TestPlugin {
     }
 
     pub fn command(&self, id: &str) -> Result<(), String> {
-        self.plugin
-            .call::<serde_json::Value>(&Call::Command { command: id.into() }, None, &mut TestHost::bare(&self.recorder))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.run(id, Invoke::default()).map(drop)
+    }
+
+    /// Runs a command as the app would from `invoke.from`, with its clicked layers, keys and automation args.
+    pub fn run(&self, id: &str, invoke: Invoke) -> Result<serde_json::Value, String> {
+        self.plugin.run_command(&mut TestHost::bare(&self.recorder), id, invoke).map_err(|e| e.to_string())
+    }
+
+    /// Sends an app event to the plugin's listeners, as the app does with no panel open.
+    pub fn event(&self, event: AppEvent) -> Result<(), String> {
+        self.plugin.event(&mut TestHost::bare(&self.recorder), event, Invoke::default()).map_err(|e| e.to_string())
+    }
+
+    /// Runs timer `name` once; `Ok(false)` when it is still running elsewhere.
+    pub fn timer(&self, name: &str) -> Result<bool, String> {
+        self.plugin.timer(&mut TestHost::bare(&self.recorder), name, Invoke::default()).map_err(|e| e.to_string())
     }
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {

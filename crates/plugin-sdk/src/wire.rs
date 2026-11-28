@@ -21,7 +21,9 @@ pub enum Call {
     Input { effect: String, cx: RenderCx, out: Rect },
     Pass { effect: String, cx: RenderCx, kernel: String, f: Vec<f32>, u: Vec<u32>, src: Window, aux: Option<Window>, out: Window, spread: bool },
     Panel { panel: String, input: UiInput },
-    Command { command: String },
+    Command { command: String, invoke: crate::invoke::Invoke },
+    Event { invoke: crate::invoke::Invoke },
+    Timer { invoke: crate::invoke::Invoke },
     Task { task: String, args: serde_json::Value },
     Controls { effect: String, param: String, instance: u64, value: String, input: UiInput },
     Overlay { effect: String, cx: RenderCx },
@@ -104,6 +106,10 @@ pub struct Contributions {
     pub ui_level: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listens: Vec<Topic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timers: Vec<Timer>,
 }
 
 pub const UI_LEVEL: u32 = 2;
@@ -118,6 +124,7 @@ impl Contributions {
         self.effects.iter().try_for_each(|effect| effect.check_bounded(self.bounded))?;
         self.effects.iter().try_for_each(EffectSpec::check_identity)?;
         self.tools.iter().try_for_each(|tool| self.check_options(&tool.id, tool.options.as_deref()))?;
+        self.timers.iter().try_for_each(Timer::check_plugin_timer)?;
         self.panels.iter().try_for_each(PanelSpec::check)
     }
 

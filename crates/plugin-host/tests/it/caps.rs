@@ -107,7 +107,7 @@ fn labels(locale: &str, files: &[(&str, &str)], strings: serde_json::Value) -> (
     craft_plugin_host::set_locale(locale);
     let mut manifest = manifest("test.locali");
     manifest["strings"] = strings;
-    let (_dir, loaded) = load(manifest, craft_plugin::Plugin::new().effect(Labelled).command("hello", "@hello", || Ok(())), files);
+    let (_dir, loaded) = load(manifest, craft_plugin::Plugin::new().effect(Labelled).command("hello", "@hello", |_| Ok(())), files);
     let plugin = loaded.unwrap();
     let effect = &plugin.contributions().effects[0];
     let shown = vec![effect.name.clone(), effect.category.clone(), effect.params[0].name.clone(), plugin.contributions().commands[0].title.clone()];

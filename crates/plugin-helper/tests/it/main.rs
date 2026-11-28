@@ -78,7 +78,7 @@ impl Probe {
     }
 
     fn command(&self, command: &str) -> Result<(), PluginError> {
-        self.plugin.call(&Call::Command { command: command.into() }, None, &mut NoHost)
+        self.plugin.call(&Call::Command { command: command.into(), invoke: Default::default() }, None, &mut NoHost)
     }
 
     fn pid(&self) -> u32 {

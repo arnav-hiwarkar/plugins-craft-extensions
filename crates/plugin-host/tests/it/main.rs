@@ -14,6 +14,7 @@ use craft_plugin_host::{Access, AuxPlanes, Bundle, Host, Limits, Memo, Pixels, P
 use serde_json::{Value, json};
 
 mod caps;
+mod invoke;
 mod lifecycle;
 mod package;
 mod testing;
@@ -211,7 +212,7 @@ fn cx(width: u32, height: u32) -> RenderCx {
 }
 
 fn command(loaded: &Loaded, id: &str, host: &mut Recorder) -> Result<(), PluginError> {
-    loaded.plugin.call(&Call::Command { command: id.into() }, None, host)
+    loaded.plugin.call(&Call::Command { command: id.into(), invoke: Default::default() }, None, host)
 }
 
 fn each_kind(test: impl Fn(Kind)) {
@@ -731,7 +732,7 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
     }
     let loaded = load(Kind::Wasm, &[]);
     std::fs::write(loaded._dir.path().join("relay.json"), json!({"command": "comp.info", "params": {}}).to_string()).unwrap();
-    let late = loaded.plugin.call::<()>(&Call::Command { command: "relay".into() }, None, &mut Slow).unwrap_err();
+    let late = loaded.plugin.call::<()>(&Call::Command { command: "relay".into(), invoke: Default::default() }, None, &mut Slow).unwrap_err();
     assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
 }
 
@@ -1131,7 +1132,10 @@ fn a_plugin_with_file_access_cannot_touch_the_apps_plugin_folders() {
         let entry = running.entry_path().unwrap();
         let attempt = |command: &str, target: &Path| {
             aim_at(&registry.data_dir("test.probe"), target);
-            plugin.call::<()>(&Call::Command { command: command.into() }, None, &mut Recorder::default()).unwrap_err().to_string()
+            plugin
+                .call::<()>(&Call::Command { command: command.into(), invoke: Default::default() }, None, &mut Recorder::default())
+                .unwrap_err()
+                .to_string()
         };
         for target in [compiled.join("planted.cwasm"), consent.clone(), entry.clone()] {
             let error = attempt("write-user", &target);
@@ -1158,7 +1162,10 @@ fn time_spent_in_a_file_dialog_does_not_count_against_the_call_limit() {
     let chosen = outside.path().join("chosen.txt");
     std::fs::write(&chosen, "chosen slowly").unwrap();
     let loaded = load(Kind::Wasm, &["files.write"]);
-    loaded.plugin.call::<()>(&Call::Command { command: "pick-and-read".into() }, None, &mut SlowPicker(chosen.clone())).unwrap();
+    loaded
+        .plugin
+        .call::<()>(&Call::Command { command: "pick-and-read".into(), invoke: Default::default() }, None, &mut SlowPicker(chosen.clone()))
+        .unwrap();
     assert_eq!(std::fs::read_to_string(loaded.data.path().join("data/picked.txt")).unwrap(), "chosen slowly");
     assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "overwritten");
 }
@@ -1183,7 +1190,10 @@ fn a_staged_call_keeps_its_cache_writes_apart_until_they_are_kept() {
     each_kind(|kind| {
         let loaded = load(kind, &[]);
         let memo = Memo::default();
-        loaded.plugin.call_staged::<()>(&Call::Command { command: "put-table".into() }, &mut Recorder::default(), &memo).unwrap();
+        loaded
+            .plugin
+            .call_staged::<()>(&Call::Command { command: "put-table".into(), invoke: Default::default() }, &mut Recorder::default(), &memo)
+            .unwrap();
         assert_eq!(loaded.plugin.cached("table"), None, "{kind:?}: a staged write stays out of the plugin's cache");
         assert_eq!(loaded.plugin.cached_in(&memo, "table").as_deref(), Some(&[4u8, 5, 6][..]), "{kind:?}");
         loaded.plugin.keep(memo);
@@ -1365,12 +1375,16 @@ fn a_picked_file_replaced_by_a_link_is_refused_and_a_new_save_target_is_not_foll
         let target = outside.path().join("new.txt");
         let saver = load(kind, &[]);
         let mut host = Recorder { picked: Some(target.clone()), ..Default::default() };
-        saver.plugin.call::<()>(&Call::Command { command: "pick-and-save".into() }, None, &mut host).unwrap();
+        saver.plugin.call::<()>(&Call::Command { command: "pick-and-save".into(), invoke: Default::default() }, None, &mut host).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved", "{kind:?}");
         std::fs::remove_file(&target).unwrap();
         std::os::unix::fs::symlink(&secret, &target).unwrap();
         aim(&saver, &target);
-        let error = saver.plugin.call::<()>(&Call::Command { command: "write-user".into() }, None, &mut host).unwrap_err().to_string();
+        let error = saver
+            .plugin
+            .call::<()>(&Call::Command { command: "write-user".into(), invoke: Default::default() }, None, &mut host)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("is no longer the file the user picked"), "{kind:?} {error}");
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "not for the plugin", "{kind:?}");
     });

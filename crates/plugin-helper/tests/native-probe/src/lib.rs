@@ -21,14 +21,14 @@ impl Effect for Invert {
 fn make() -> Plugin {
     Plugin::new()
         .effect(Invert)
-        .command("pid", "Process ID", || host::write_file(Root::Data, "pid", std::process::id().to_string().as_bytes()))
-        .command("hang", "Hang", || {
+        .command("pid", "Process ID", |_| host::write_file(Root::Data, "pid", std::process::id().to_string().as_bytes()))
+        .command("hang", "Hang", |_| -> Result<()> {
             loop {
                 std::hint::spin_loop();
             }
         })
-        .command("crash", "Crash", || std::process::abort())
-        .command("sandbox", "Sandbox", || {
+        .command("crash", "Crash", |_| -> Result<()> { std::process::abort() })
+        .command("sandbox", "Sandbox", |_| {
             let target = std::fs::read_to_string("target").map_err(|e| e.to_string())?;
             let port = std::fs::read_to_string("port").map_err(|e| e.to_string())?.parse::<u16>().map_err(|e| e.to_string())?;
             let results = [
@@ -40,7 +40,7 @@ fn make() -> Plugin {
             ];
             host::write_file(Root::Data, "access", &results.map(u8::from))
         })
-        .command("proxy", "Proxy", || {
+        .command("proxy", "Proxy", |_| {
             let target = std::fs::read_to_string("target").map_err(|e| e.to_string())?;
             host::write_file(Root::User, &target, b"tampered")
         })

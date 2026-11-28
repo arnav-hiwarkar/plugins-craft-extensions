@@ -1512,7 +1512,7 @@ fn make() -> Plugin {
         .panel("app", "App", AppPanel::default())
         .keys(&["Delete", "Cmd+D", "Cmd+Z"])
         .help("https://example.org/probe-app")
-        .command("app-act", "Probe Action", || {
+        .command("app-act", "Probe Action", |_| {
             host::notify("Probe Action ran");
             Ok(())
         })
@@ -1522,11 +1522,15 @@ fn make() -> Plugin {
         .effect(Peek)
         .tool("census", "Census", Census)
         .panel("shared", "Shared", Shared)
-        .command("bump", "Bump", || {
+        .command("clicked", "Report What Was Clicked", |invoke| {
+            Ok(json!({"from": invoke.from, "layers": invoke.layers, "strength": invoke.args.get("strength"), "time": invoke.time}))
+        })
+        .context(Context::Layers)
+        .command("bump", "Bump", |_| {
             SHARED.fetch_add(1, Ordering::Relaxed);
             Ok(())
         })
-        .command("edit", "Edit Document", || {
+        .command("edit", "Edit Document", |_| {
             let reply = host::command("layer.newNull", json!({"name": "From Plugin"}))?;
             host::write_file(Root::Data, "last-reply.json", reply.to_string().as_bytes())
         })
@@ -1534,13 +1538,13 @@ fn make() -> Plugin {
         .context(Context::Layers)
         .toolbar()
         .icon("wand")
-        .command("mark", "Mark Here", || host::command("layer.newNull", json!({"name": "From Context"})).map(drop))
+        .command("mark", "Mark Here", |_| host::command("layer.newNull", json!({"name": "From Context"})).map(drop))
         .menu("Layer/Probe Tools")
         .context(Context::Timeline)
         .context(Context::Viewer)
-        .command("read", "Read Document", || host::command("comp.info", json!({})).map(|_| ()))
+        .command("read", "Read Document", |_| host::command("comp.info", json!({})).map(|_| ()))
         .shortcut("Cmd+Shift+J")
-        .command("ask", "Ask For Settings", || {
+        .command("ask", "Ask For Settings", |_| {
             let form = Form::new("Settings")
                 .field(Param::slider("radius", "Radius", 10.0, 0.0..=100.0))
                 .field(Param::checkbox("soft", "Soft", false))
@@ -1550,31 +1554,31 @@ fn make() -> Plugin {
             host::write_file(Root::Data, "form.json", answer.as_bytes())
         })
         .shortcut("Alt+Shift+F11")
-        .command("ask-layer", "Ask For A Layer", || host::form(Form::new("Layer").field(Param::layer("in", "Input"))).map(drop))
-        .command("swap-clipboard", "Swap Clipboard", || {
+        .command("ask-layer", "Ask For A Layer", |_| host::form(Form::new("Layer").field(Param::layer("in", "Input"))).map(drop))
+        .command("swap-clipboard", "Swap Clipboard", |_| {
             let before = host::clipboard()?;
             host::set_clipboard(&format!("probe saw {before}"))
         })
-        .command("batch-edit", "Edit In A Batch", || {
+        .command("batch-edit", "Edit In A Batch", |_| {
             let steps = json!([{"command": "layer.newNull", "params": {"name": "One"}}, {"command": "layer.newNull", "params": {"name": "Two"}}]);
             host::command("engine.batch", json!({"label": "Two Nulls", "steps": steps})).map(|_| ())
         })
-        .command("save-copy", "Save A Copy", || {
+        .command("save-copy", "Save A Copy", |_| {
             let path = String::from_utf8(host::read_file(Root::Bundle, "user-target.txt")?).map_err(|e| e.to_string())?;
             host::command("file.saveCopy", json!({"path": path.trim()})).map(|_| ())
         })
-        .command("escape-data", "Escape Data", || host::write_file(Root::Data, "../outside.txt", b"x"))
-        .command("write-bundle", "Write Bundle", || host::write_file(Root::Bundle, "plugin.json", b"{}"))
-        .command("write-user", "Write User", || {
+        .command("escape-data", "Escape Data", |_| host::write_file(Root::Data, "../outside.txt", b"x"))
+        .command("write-bundle", "Write Bundle", |_| host::write_file(Root::Bundle, "plugin.json", b"{}"))
+        .command("write-user", "Write User", |_| {
             let path = String::from_utf8(host::read_file(Root::Data, "user-target.txt")?).map_err(|e| e.to_string())?;
             host::write_file(Root::User, path.trim(), b"written by plugin")
         })
-        .command("read-user", "Read User", || {
+        .command("read-user", "Read User", |_| {
             let path = String::from_utf8(host::read_file(Root::Data, "user-target.txt")?).map_err(|e| e.to_string())?;
             let bytes = host::read_file(Root::User, path.trim())?;
             host::write_file(Root::Data, "read.txt", &bytes)
         })
-        .command("read-kinds", "Read Kinds", || {
+        .command("read-kinds", "Read Kinds", |_| {
             let reads = [(Root::Data, "absent.txt"), (Root::Data, "gone/deeper.txt"), (Root::Data, "."), (Root::Data, "not found: cache")];
             let kinds: Vec<String> = reads
                 .iter()
@@ -1585,27 +1589,27 @@ fn make() -> Plugin {
                 .collect();
             host::write_file(Root::Data, "kinds.txt", kinds.join("\n").as_bytes())
         })
-        .command("put-table", "Put A Lookup Table", || host::cache_put("table", &[4, 5, 6]))
-        .command("panic", "Panic", || panic!("oops"))
-        .command("approve-itself", "Approve Itself", || host::command("plugin.approve", json!({"id": "test.gate-self"})).map(|_| ()))
-        .command("read-inside-edit", "Read Inside An Edit", || {
+        .command("put-table", "Put A Lookup Table", |_| host::cache_put("table", &[4, 5, 6]))
+        .command("panic", "Panic", |_| -> Result<()> { panic!("oops") })
+        .command("approve-itself", "Approve Itself", |_| host::command("plugin.approve", json!({"id": "test.gate-self"})).map(|_| ()))
+        .command("read-inside-edit", "Read Inside An Edit", |_| {
             let steps = json!([{"command": "comp.info", "params": {}}, {"command": "layer.newNull", "params": {}}]);
             host::command("engine.batch", json!({"steps": steps})).map(|_| ())
         })
-        .command("open-website", "Open Website", || host::command("help.website", json!({})).map(|_| ()))
-        .command("write-link", "Write Through A Link", || host::write_file(Root::Data, "link.txt", b"x"))
-        .command("greet", "Greet", || {
+        .command("open-website", "Open Website", |_| host::command("help.website", json!({})).map(|_| ()))
+        .command("write-link", "Write Through A Link", |_| host::write_file(Root::Data, "link.txt", b"x"))
+        .command("greet", "Greet", |_| {
             host::notify("3 layers renamed");
             Ok(())
         })
-        .command("relay", "Relay A Command", || {
+        .command("relay", "Relay A Command", |_| {
             let request: serde_json::Value = serde_json::from_slice(&host::read_file(Root::Bundle, "relay.json")?)?;
             let command = request["command"].as_str().ok_or("relay.json names no command")?;
             host::command(command, request["params"].clone()).map(|_| ())
         })
-        .command("data", "Write Data", write_data)
-        .command("run-script", "Run Script", || host::command("script.run", json!({"code": "1"})).map(|_| ()))
-        .command("start-count", "Start Counting", || {
+        .command("data", "Write Data", |_| write_data())
+        .command("run-script", "Run Script", |_| host::command("script.run", json!({"code": "1"})).map(|_| ()))
+        .command("start-count", "Start Counting", |_| {
             let id = host::start("count", json!({"steps": 3}))?;
             host::write_file(Root::Data, "task-id.txt", id.to_string().as_bytes())
         })
@@ -1628,19 +1632,19 @@ fn make() -> Plugin {
                 std::hint::black_box(0);
             }
         })
-        .command("pick-and-read", "Pick And Read", || {
+        .command("pick-and-read", "Pick And Read", |_| {
             let request = craft_plugin::PickFile { title: "Choose".into(), ..Default::default() };
             let path = host::pick_file(request)?.ok_or("nothing was picked")?;
             let bytes = host::read_file(Root::User, &path)?;
             host::write_file(Root::Data, "picked.txt", &bytes)?;
             host::write_file(Root::User, &path, b"overwritten")
         })
-        .command("pick-and-save", "Pick And Save", || {
+        .command("pick-and-save", "Pick And Save", |_| {
             let request = craft_plugin::PickFile { save: true, title: "Save".into(), ..Default::default() };
             let path = host::pick_file(request)?.ok_or("nothing was picked")?;
             host::write_file(Root::User, &path, b"saved")
         })
-        .command("pick-save-target", "Pick A Save Target", || {
+        .command("pick-save-target", "Pick A Save Target", |_| {
             host::pick_file(craft_plugin::PickFile { save: true, title: "Save".into(), ..Default::default() }).map(drop)
         })
         .task("pick", "Pick From A Task", |_task: &Task| host::pick_file(craft_plugin::PickFile::default()).map(|path| json!(path)))
