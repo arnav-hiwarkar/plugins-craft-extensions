@@ -702,3 +702,32 @@ fn a_plugin_image_is_uploaded_again_only_when_it_changes() {
     assert_eq!(images.texture(&ctx, "test.a", "thumb", Some(&short)), None);
     assert_eq!(images.texture(&ctx, "test.a", "thumb", None), None);
 }
+
+#[test]
+fn an_integer_slider_in_a_form_stops_on_whole_numbers() {
+    let dragged = |param: craft_plugin::Param| {
+        let form = craft_plugin::Form::new("Settings").field(param);
+        let mut harness = Harness::new_ui_state(
+            move |ui, (values, answer): &mut Asked| {
+                *answer = answer.or(draw_form(ui, &form, values, "plugin.test.form", &mut Bare::default()));
+            },
+            Asked::default(),
+        );
+        harness.run();
+        let rail = harness.get_by_role(egui::Role::Slider).rect();
+        harness.drag_at(rail.left_center());
+        harness.run();
+        harness.hover_at(rail.left_center() + vec2(rail.width() * 0.37, 0.0));
+        harness.run();
+        harness.drop_at(rail.left_center() + vec2(rail.width() * 0.37, 0.0));
+        harness.run();
+        match harness.state().0["count"] {
+            craft_plugin::Value::Number(n) => n,
+            ref other => panic!("{other:?}"),
+        }
+    };
+    let plain = dragged(craft_plugin::Param::slider("count", "Count", 0.0, 0.0..=10.0));
+    let whole = dragged(craft_plugin::Param::slider("count", "Count", 0.0, 0.0..=10.0).integer());
+    assert!(plain > 0.0 && plain.fract() != 0.0, "{plain}");
+    assert!(whole > 0.0 && whole.fract() == 0.0, "{whole}");
+}
