@@ -489,6 +489,14 @@ fn plugin() -> Plugin {
 craft_plugin::export!(plugin);
 "#;
 
+/// A level crate in a folder of its own, so `check` finds no other crate beside it.
+fn level_project(parent: &Path) -> std::path::PathBuf {
+    let project = parent.join("level");
+    fs::create_dir(&project).unwrap();
+    level_crate(&project);
+    project
+}
+
 fn level_crate(dir: &Path) {
     let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let sdk = kit.join("crates/plugin-sdk");
@@ -508,11 +516,11 @@ fn level_crate(dir: &Path) {
 fn render_builds_a_crate_and_draws_the_given_inputs_as_a_check_fixture_with_the_same_ones_does() {
     use craft_plugin_host::testing::Picture;
 
-    let dir = tempfile::tempdir().unwrap();
-    level_crate(dir.path());
+    let temp = tempfile::tempdir().unwrap();
+    let dir = level_project(temp.path());
     let in_target = |args: &[&str]| {
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("level-plugin");
-        Command::new(env!("CARGO_BIN_EXE_craft-ext")).current_dir(dir.path()).env("CARGO_TARGET_DIR", target).args(args).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_craft-ext")).current_dir(&dir).env("CARGO_TARGET_DIR", target).args(args).output().unwrap()
     };
     let passes = |args: &[&str]| {
         let output = in_target(args);
@@ -520,26 +528,26 @@ fn render_builds_a_crate_and_draws_the_given_inputs_as_a_check_fixture_with_the_
         String::from_utf8(output.stdout).unwrap()
     };
     let blue = Picture { width: 8, height: 4, pixels: vec![[0.0, 0.0, 0.6, 1.0]; 32] };
-    blue.save(&dir.path().join("blue.png")).unwrap();
+    blue.save(&dir.join("blue.png")).unwrap();
 
     let said = passes(&["render", "--set", "level=0.25", "--time", "5", "--in", "blue.png", "--out", "out.png"]);
     assert!(said.starts_with("rendered `level` at 8x4 in ") && said.contains("(sandboxed): out.png"), "{said}");
-    assert!(!dir.path().join("plugin.wasm").exists(), "render stages its build outside the plugin folder");
-    let out = Picture::open(&dir.path().join("out.png")).unwrap();
+    assert!(!dir.join("plugin.wasm").exists(), "render stages its build outside the plugin folder");
+    let out = Picture::open(&dir.join("out.png")).unwrap();
     assert_eq!(out.rgba8(), [64, 128, 153, 255].repeat(32));
 
     passes(&["render", ".", "--size", "6x2", "--pattern", "checker", "--set", "level=1"]);
-    let defaulted = Picture::open(&dir.path().join("target/level.png")).unwrap();
+    let defaulted = Picture::open(&dir.join("target/level.png")).unwrap();
     assert_eq!((defaulted.width, defaulted.height, defaulted.at(5, 1)[0]), (6, 2, 1.0));
     let compare = ["render", "--set", "level=0.25", "--time", "5", "--in", "blue.png", "--out", "again.png", "--compare"];
     assert!(passes(&[&compare[..], &["out.png"]].concat()).contains("matches the stored frame out.png"));
-    blue.save(&dir.path().join("other.png")).unwrap();
+    blue.save(&dir.join("other.png")).unwrap();
     let refused = in_target(&[&compare[..], &["other.png"]].concat());
     let error = String::from_utf8(refused.stderr).unwrap();
     assert!(!refused.status.success() && error.contains("32 of 32 pixels are off by more than 1/255"), "{error}");
 
     passes(&["build"]);
-    let folder = dir.path().join("fixtures/lit");
+    let folder = dir.join("fixtures/lit");
     blue.save(&folder.join("blue.png")).unwrap();
     let config = r#"{"effect":"level","params":{"level":1},"size":[2,2],"time":10,"layers":{"other":"blue.png"},"tolerance":1}"#;
     fs::write(folder.join("params.json"), config).unwrap();
@@ -724,7 +732,7 @@ impl Effect for Clock {
     }
 
     fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
-        let drawn = [cx.time as f32, 0.0, 0.0, 1.0];
+        let drawn = [cx.time.unwrap_or_default().time as f32, 0.0, 0.0, 1.0];
         frame.map(|_| drawn);
         Ok(())
     }
@@ -739,12 +747,12 @@ craft_plugin::export!(plugin);
 
 #[test]
 fn check_refuses_an_unmarked_time_dependence_and_a_parameter_declared_twice() {
-    let dir = tempfile::tempdir().unwrap();
-    level_crate(dir.path());
+    let temp = tempfile::tempdir().unwrap();
+    let dir = level_project(temp.path());
     let refused = |params: &str| {
-        fs::write(dir.path().join("src/lib.rs"), CLOCK_PLUGIN.replace("PARAMS", params)).unwrap();
-        passes_in(dir.path(), CRAFT_EXT, "clock", &["build"]);
-        let output = run_in(dir.path(), CRAFT_EXT, "clock", &["check"]);
+        fs::write(dir.join("src/lib.rs"), CLOCK_PLUGIN.replace("PARAMS", params)).unwrap();
+        passes_in(&dir, CRAFT_EXT, "clock", &["build"]);
+        let output = run_in(&dir, CRAFT_EXT, "clock", &["check"]);
         assert!(!output.status.success());
         String::from_utf8(output.stderr).unwrap()
     };
@@ -760,7 +768,7 @@ fn check_warns_about_a_missing_description_and_licence_and_refuses_an_id_the_nex
     let project = |name: &str| {
         let project = dir.path().join(name);
         fs::create_dir(&project).unwrap();
-        fixture(&project, r#"{"id":"test.shared","name":"Shared","version":"1.0.0","entry":{"wasm":"shared.wasm"}}"#);
+        fixture(&project, r#"{"id":"test.shared","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
         project
     };
     let first = project("first");
