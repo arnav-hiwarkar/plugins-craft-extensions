@@ -447,8 +447,8 @@ mod lowering {
 
 mod project {
     use craft_plugin::doc::BezierPath;
-    use craft_plugin::doc::LayerKind;
-    use craft_plugin::doc_core::{DocEdit, DocInfo, DocMade, DocOp, DocRead, DocValue, NodeRef, PropPath, Ref, motion};
+    use craft_plugin::doc::{LayerId, LayerKind};
+    use craft_plugin::doc_core::{DocEdit, DocInfo, DocMade, DocOp, DocRead, DocValue, NodeRef, PropPath, PropSpec, PropType, Ref, Unit, motion};
     use craft_plugin_host::doc_check::check_edit;
     use craft_plugin_host::testing::FakeDoc;
 
@@ -581,5 +581,63 @@ mod project {
         assert_eq!(value(&fake, inside[1].0, "color"), Some(DocValue::Color([0.0, 0.0, 1.0, 1.0])));
         let refused = DocEdit { label: "Odd".into(), ops: vec![create(motion::SHAPE_FILL, inside[0].0, vec![])] };
         assert!(applied(&mut fake, &refused).unwrap_err().contains("cannot hold"), "a path holds no fill");
+    }
+
+    #[test]
+    fn a_test_sets_a_layers_in_point() {
+        let mut fake = FakeDoc::new();
+        let late = fake.add_layer("Late", LayerKind::Null);
+        let early = fake.add_layer("Early", LayerKind::Null);
+        fake.set_span(late, [2.0, 9.0]).unwrap();
+        let read = |layer: u64| motion::layer_info(NodeRef(layer), &one(&fake, motion::layer_read(NodeRef(layer)))).unwrap().span;
+        assert_eq!(read(late.0), [2.0, 9.0]);
+        assert_eq!(read(early.0)[0], 0.0, "another layer keeps its in-point");
+        assert!(fake.set_span(LayerId(99), [0.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn the_comp_a_fake_document_starts_with_moves_into_a_folder() {
+        let mut fake = FakeDoc::new();
+        let (project, main) = (root(&fake), NodeRef(fake.comp.id.0));
+        let mut filing = DocEdit::new("File");
+        let folder = filing.step(create(motion::FOLDER, project, vec![("name", text("Comps"))]));
+        filing.step(DocOp::Move { node: main.into(), parent: folder, index: None });
+        let filed = applied(&mut fake, &filing).unwrap();
+        let folder = made(&filed, 0);
+
+        assert_eq!(children(&fake, project), [(folder, motion::FOLDER.to_string())]);
+        assert_eq!(children(&fake, folder), [(main, motion::COMP.to_string())]);
+        let DocInfo::Node(Some(parent)) = one(&fake, DocRead::Parent { node: main }) else { panic!("a parent") };
+        assert_eq!(parent.node, folder);
+
+        let before = fake.clone();
+        let layer = NodeRef(fake.add_layer("Plate", LayerKind::Null).0);
+        for target in [layer, main] {
+            let wrong = DocEdit { label: "Wrong".into(), ops: vec![DocOp::Move { node: main.into(), parent: target.into(), index: None }] };
+            assert!(fake.apply_edit(&wrong, |_, _| Ok(serde_json::Value::Null)).unwrap_err().contains("a folder"));
+        }
+        assert_eq!(children(&fake, folder), children(&before, folder));
+    }
+
+    #[test]
+    fn effect_params_added_to_a_schema_pass_the_document_check() {
+        let mut fake = FakeDoc::new();
+        let layer = fake.add_layer("Plate", LayerKind::Null);
+        let mut edit = DocEdit::new("Blur");
+        let effect = edit.step(create(motion::EFFECT, NodeRef(layer.0), vec![("effect", text("acme.blur"))]));
+        edit.step(DocOp::Set { node: effect, prop: "radius".into(), value: DocValue::Number(4.0) });
+        assert!(applied(&mut fake, &edit).unwrap_err().contains("radius"));
+
+        let radius = || PropSpec::new("radius", PropType::Number { unit: Unit::Pixels }).writable();
+        let clash = PropSpec::new("effect", PropType::Bool);
+        let mut schema = motion::schema("effectcraft");
+        schema.add_props(motion::EFFECT, [radius(), clash]).unwrap();
+        assert_eq!(schema.covers(&motion::family()), Ok(()), "a prop the family has keeps its type");
+        assert!(check_edit(&schema, "test.project", &edit, |node| fake.kind_of(node)).is_ok());
+        assert!(schema.add_props("planet", [radius()]).unwrap_err().contains("planet"));
+
+        fake.schema.add_props(motion::EFFECT, [radius()]).unwrap();
+        let done = applied(&mut fake, &edit).unwrap();
+        assert_eq!(value(&fake, made(&done, 0), "radius"), Some(DocValue::Number(4.0)));
     }
 }

@@ -37,6 +37,19 @@ impl Schema {
         self.kinds.iter().find(|kind| kind.name == name)
     }
 
+    /// Adds the properties an app gives `kind` beyond its family's, such as the params of its effects. A property
+    /// the kind already has keeps its first description.
+    pub fn add_props(&mut self, kind: &str, props: impl IntoIterator<Item = PropSpec>) -> Result<(), String> {
+        let app = &self.app;
+        let kind = self.kinds.iter_mut().find(|found| found.name == kind).ok_or_else(|| format!("{app} has no kind `{kind}`"))?;
+        for prop in props {
+            if kind.prop(&prop.name).is_none() {
+                kind.props.push(prop);
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that every kind and property `family` needs is in this schema with the same type, and writable and
     /// animatable where the family needs it.
     pub fn covers(&self, family: &[KindSpec]) -> Result<(), String> {

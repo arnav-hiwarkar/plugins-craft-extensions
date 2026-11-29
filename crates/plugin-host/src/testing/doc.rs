@@ -46,11 +46,13 @@ struct Item {
 pub struct FakeDoc {
     pub comp: CompInfo,
     pub selection: Selected,
-    /// The schema the kit checks this document's reads and edits against; a test adds the effect params it uses.
+    /// The schema the kit checks this document's reads and edits against; a test adds the params of the effects it
+    /// uses with [`Schema::add_props`].
     pub schema: Schema,
     /// What the app can run, answered to [`core::DocRead::Catalogue`].
     pub catalogue: Vec<core::CatalogueItem>,
     project: u64,
+    comp_parent: u64,
     layers: Vec<FakeLayer>,
     items: Vec<Item>,
     markers: Vec<(u64, Marker)>,
@@ -204,6 +206,7 @@ impl FakeDoc {
             schema,
             catalogue: Vec::new(),
             project: 1,
+            comp_parent: 1,
             layers: Vec::new(),
             items: Vec::new(),
             markers: Vec::new(),
@@ -261,6 +264,12 @@ impl FakeDoc {
     /// The layers of the comp `comp`, the first comp or one made by an edit.
     pub fn layers_in(&self, comp: NodeRef) -> Vec<LayerInfo> {
         self.layers.iter().filter(|layer| layer.comp == comp.0).map(|layer| layer.info.clone()).collect()
+    }
+
+    /// Sets when `layer` starts and ends, its in-point and out-point, in comp seconds.
+    pub fn set_span(&mut self, layer: LayerId, span: [f64; 2]) -> Result<(), String> {
+        self.layer_mut(layer)?.info.span = span;
+        Ok(())
     }
 
     pub fn prop(&self, layer: LayerId, path: &PropPath) -> Option<&FakeProp> {
@@ -367,7 +376,7 @@ impl FakeDoc {
 
     fn children(&self, target: &Target) -> Result<Vec<u64>, String> {
         Ok(match target {
-            Target::Project => [self.comp.id.0].into_iter().chain(self.items_under(self.project)).collect(),
+            Target::Project => self.items_under(self.project).collect(),
             Target::Comp => self.layers_of(self.comp.id.0).chain(self.markers.iter().map(|(id, _)| *id)).collect(),
             Target::Item(id) => self.items_under(*id).chain(self.layers_of(*id)).collect(),
             Target::Layer(id) => {
@@ -395,7 +404,7 @@ impl FakeDoc {
     fn parent(&self, target: &Target) -> Result<Option<u64>, String> {
         Ok(match target {
             Target::Project => None,
-            Target::Comp => Some(self.project),
+            Target::Comp => Some(self.comp_parent),
             Target::Item(id) => self.items.iter().find(|item| item.id == *id).map(|item| item.parent),
             Target::Layer(id) => Some(self.layer(*id)?.comp),
             Target::Marker(None, _) => Some(self.comp.id.0),
@@ -409,7 +418,8 @@ impl FakeDoc {
     }
 
     fn items_under(&self, parent: u64) -> impl Iterator<Item = u64> + '_ {
-        self.items.iter().filter(move |item| item.parent == parent).map(|item| item.id)
+        let comp = (self.comp_parent == parent).then_some(self.comp.id.0);
+        comp.into_iter().chain(self.items.iter().filter(move |item| item.parent == parent).map(|item| item.id))
     }
 
     fn layers_of(&self, comp: u64) -> impl Iterator<Item = u64> + '_ {
@@ -790,6 +800,12 @@ impl FakeDoc {
                     Target::Item(id) => {
                         let item = self.items.iter_mut().find(|item| item.id == id).ok_or(format!("no node {id}"))?;
                         item.parent = parent;
+                    }
+                    Target::Comp => {
+                        if !matches!(self.kind_of(NodeRef(parent)).as_deref(), Some(motion::PROJECT | motion::FOLDER)) {
+                            return Err("a comp moves into the project or a folder".into());
+                        }
+                        self.comp_parent = parent;
                     }
                     _ => return Err("the fake document moves layers and project items only".into()),
                 }
