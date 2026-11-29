@@ -2,6 +2,7 @@
 
 use crate::*;
 use egui::{Color32, RichText};
+use std::collections::BTreeMap;
 
 /// Colours the view uses, so each app can match its own look.
 #[derive(Clone, Debug)]
@@ -93,10 +94,54 @@ fn saved_line(words: Words, age: u64) -> String {
     words(word).replace("{n}", &n.to_string())
 }
 
-/// Draws the manager and returns the effects the host must carry out.
-pub fn show(model: &mut Model, ui: &mut egui::Ui, theme: &Theme, words: Words) -> Vec<Effect> {
-    let mut actions = Vec::new();
-    header(model, ui, words, &mut actions);
+/// Told of every control [`show`] draws, each frame: its automation id, its response and its visible text.
+pub type Register<'a> = &'a mut dyn FnMut(&str, &egui::Response, &str);
+
+fn tab_id(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Discover => "discover",
+        Tab::Installed => "installed",
+        Tab::Updates => "updates",
+        Tab::Problems => "problems",
+    }
+}
+
+fn fix_id(fix: Fix) -> &'static str {
+    match fix {
+        Fix::Update => "update",
+        Fix::Reinstall => "reinstall",
+        Fix::Review => "review",
+        Fix::Disable => "disable",
+        Fix::Uninstall => "uninstall",
+        Fix::Restart => "restart",
+    }
+}
+
+/// The controls of one frame: where each is reported, and what the pressed ones ask for.
+struct Controls<'a> {
+    register: Register<'a>,
+    actions: Vec<Action>,
+}
+
+impl Controls<'_> {
+    fn button(&mut self, ui: &mut egui::Ui, id: &str, text: String) -> bool {
+        let response = ui.button(&text);
+        (self.register)(id, &response, &text);
+        response.clicked()
+    }
+
+    fn choice(&mut self, ui: &mut egui::Ui, id: &str, chosen: bool, text: &str, shown: RichText) -> bool {
+        let response = ui.selectable_label(chosen, shown);
+        (self.register)(id, &response, text);
+        response.clicked()
+    }
+}
+
+/// Draws the manager and returns the effects the host must carry out. `register` hears the automation id of
+/// every control, all under `manager.`, so the app can find and press them.
+pub fn show(model: &mut Model, ui: &mut egui::Ui, theme: &Theme, words: Words, register: Register) -> Vec<Effect> {
+    let mut controls = Controls { register, actions: Vec::new() };
+    header(model, ui, words, &mut controls);
     if let Some(n) = model.notice() {
         ui.colored_label(theme.error, n);
     }
@@ -114,38 +159,42 @@ pub fn show(model: &mut Model, ui: &mut egui::Ui, theme: &Theme, words: Words) -
     let detail = model.detail();
     if let Some(detail) = detail {
         ui.columns(2, |cols| {
-            list(model, &mut cols[0], theme, words, &mut actions);
-            details(model, &detail, &mut cols[1], theme, words, &mut actions);
+            list(model, &mut cols[0], theme, words, &mut controls);
+            details(model, &detail, &mut cols[1], theme, words, &mut controls);
         });
     } else {
-        list(model, ui, theme, words, &mut actions);
+        list(model, ui, theme, words, &mut controls);
     }
-    consent(model, ui.ctx(), theme, words, &mut actions);
-    actions.into_iter().flat_map(|a| model.apply(a)).collect()
+    consent(model, ui.ctx(), theme, words, &mut controls);
+    controls.actions.into_iter().flat_map(|a| model.apply(a)).collect()
 }
 
-fn header(model: &Model, ui: &mut egui::Ui, words: Words, actions: &mut Vec<Action>) {
+fn header(model: &Model, ui: &mut egui::Ui, words: Words, controls: &mut Controls) {
     ui.horizontal(|ui| {
         for tab in Tab::ALL {
             let label = format!("{} ({})", words(tab_word(tab)), model.count(tab));
-            if ui.selectable_label(model.tab() == tab, label).clicked() {
-                actions.push(Action::SetTab(tab));
+            let id = format!("manager.tab.{}", tab_id(tab));
+            if controls.choice(ui, &id, model.tab() == tab, &label, label.as_str().into()) {
+                controls.actions.push(Action::SetTab(tab));
             }
         }
     });
     ui.horizontal(|ui| {
         let mut query = model.query().to_string();
-        if ui.add(egui::TextEdit::singleline(&mut query).hint_text(words(Word::SearchHint))).changed() {
-            actions.push(Action::SetQuery(query));
+        let hint = words(Word::SearchHint);
+        let search = ui.add(egui::TextEdit::singleline(&mut query).hint_text(hint.as_str()));
+        (controls.register)("manager.search", &search, &hint);
+        if search.changed() {
+            controls.actions.push(Action::SetQuery(query));
         }
-        if ui.button(words(Word::InstallFromFile)).clicked() {
-            actions.push(Action::ChooseFile);
+        if controls.button(ui, "manager.install-file", words(Word::InstallFromFile)) {
+            controls.actions.push(Action::ChooseFile);
         }
-        if ui.button(words(Word::Refresh)).clicked() {
-            actions.push(Action::Refresh);
+        if controls.button(ui, "manager.refresh", words(Word::Refresh)) {
+            controls.actions.push(Action::Refresh);
         }
-        if model.tab() == Tab::Updates && model.count(Tab::Updates) > 0 && ui.button(words(Word::UpdateAll)).clicked() {
-            actions.push(Action::UpdateAll);
+        if model.tab() == Tab::Updates && model.count(Tab::Updates) > 0 && controls.button(ui, "manager.update-all", words(Word::UpdateAll)) {
+            controls.actions.push(Action::UpdateAll);
         }
         if model.busy() {
             ui.spinner();
@@ -153,21 +202,29 @@ fn header(model: &Model, ui: &mut egui::Ui, words: Words, actions: &mut Vec<Acti
     });
 }
 
-fn list(model: &Model, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
+fn list(model: &Model, ui: &mut egui::Ui, theme: &Theme, words: Words, controls: &mut Controls) {
     egui::ScrollArea::vertical().id_salt("manager-list").show(ui, |ui| {
         if model.tab() == Tab::Problems {
             let problems = model.problems();
             if problems.is_empty() {
                 ui.label(RichText::new(words(Word::EmptyProblems)).color(theme.muted));
             }
+            let mut named = BTreeMap::new();
             for p in problems {
+                let app = p.app.as_ref().map(|app| format!(".{app}")).unwrap_or_default();
+                let mut id = format!("manager.problem.{}{app}.{}", p.plugin, fix_id(p.fix));
+                let same = named.entry(id.clone()).or_insert(0);
+                *same += 1;
+                if *same > 1 {
+                    id = format!("{id}.{same}");
+                }
                 ui.group(|ui| {
-                    if ui.selectable_label(model.selected() == Some(p.plugin.as_str()), &p.name).clicked() {
-                        actions.push(Action::Select(Some(p.plugin.clone())));
+                    if controls.choice(ui, &format!("{id}.select"), model.selected() == Some(p.plugin.as_str()), &p.name, p.name.as_str().into()) {
+                        controls.actions.push(Action::Select(Some(p.plugin.clone())));
                     }
                     ui.colored_label(theme.warn, &p.message);
-                    if ui.button(words(fix_word(p.fix))).clicked() {
-                        actions.push(Action::Fix { plugin: p.plugin.clone(), app: p.app.clone(), fix: p.fix });
+                    if controls.button(ui, &id, words(fix_word(p.fix))) {
+                        controls.actions.push(Action::Fix { plugin: p.plugin.clone(), app: p.app.clone(), fix: p.fix });
                     }
                 });
             }
@@ -187,18 +244,20 @@ fn list(model: &Model, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: 
             ui.label(RichText::new(words(word)).color(theme.muted));
         }
         for row in rows {
-            card(model, &row, ui, theme, words, actions);
+            card(model, &row, ui, theme, words, controls);
         }
     });
 }
 
-fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
+fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words, controls: &mut Controls) {
     let id = row.card.id.clone();
+    let control = |name: &str| format!("manager.card.{}.{name}", row.card.id);
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            if ui.selectable_label(model.selected() == Some(id.as_str()), RichText::new(&row.card.name).strong()).clicked() {
-                actions.push(Action::Select(Some(id.clone())));
+            let name = RichText::new(&row.card.name).strong();
+            if controls.choice(ui, &control("select"), model.selected() == Some(id.as_str()), &row.card.name, name) {
+                controls.actions.push(Action::Select(Some(id.clone())));
             }
             badge(ui, theme, words, row.card.tier);
             ui.label(RichText::new(&row.card.version).small().color(theme.muted));
@@ -218,8 +277,8 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
             Tab::Discover if !row.installed => {
                 if let Some(why) = &row.card.incompatible {
                     ui.colored_label(theme.warn, why);
-                } else if ui.button(words(Word::Install)).clicked() {
-                    actions.push(Action::Install(id.clone()));
+                } else if controls.button(ui, &control("install"), words(Word::Install)) {
+                    controls.actions.push(Action::Install(id.clone()));
                 }
             }
             Tab::Discover => {
@@ -227,9 +286,9 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
             }
             Tab::Updates => {
                 if let Some(v) = &row.update
-                    && ui.button(format!("{} {v}", words(Word::Update))).clicked()
+                    && controls.button(ui, &control("update"), format!("{} {v}", words(Word::Update)))
                 {
-                    actions.push(Action::Update(id.clone()));
+                    controls.actions.push(Action::Update(id.clone()));
                 }
                 if let Some(held) = &row.card.held {
                     ui.colored_label(theme.warn, held_line(words, held));
@@ -238,11 +297,11 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
             _ => {
                 if let Some(app) = model.scope().single_app() {
                     if row.enabled_in.iter().any(|a| a == app) {
-                        if ui.button(words(Word::TurnOff)).clicked() {
-                            actions.push(Action::Disable { plugin: id.clone(), app: None });
+                        if controls.button(ui, &control("toggle"), words(Word::TurnOff)) {
+                            controls.actions.push(Action::Disable { plugin: id.clone(), app: None });
                         }
-                    } else if ui.button(words(Word::TurnOn)).clicked() {
-                        actions.push(Action::Enable { plugin: id.clone(), app: None });
+                    } else if controls.button(ui, &control("toggle"), words(Word::TurnOn)) {
+                        controls.actions.push(Action::Enable { plugin: id.clone(), app: None });
                     }
                 } else if !row.enabled_in.is_empty() {
                     ui.label(format!("{}: {}", words(Word::EnabledIn), row.enabled_in.join(", ")));
@@ -252,14 +311,14 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
     });
 }
 
-fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
+fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: Words, controls: &mut Controls) {
     let id = d.card.id.clone();
     egui::ScrollArea::vertical().id_salt("manager-detail").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.heading(&d.card.name);
             badge(ui, theme, words, d.card.tier);
-            if ui.button(words(Word::Close)).clicked() {
-                actions.push(Action::Select(None));
+            if controls.button(ui, "manager.detail.close", words(Word::Close)) {
+                controls.actions.push(Action::Select(None));
             }
         });
         ui.label(format!("{}: {}   {}: {}", words(Word::Version), d.card.version, words(Word::By), d.card.author));
@@ -302,33 +361,33 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
                         continue;
                     }
                     let word = if toggle.on { Word::TurnOff } else { Word::TurnOn };
-                    if ui.button(named(words(word))).clicked() {
+                    if controls.button(ui, &format!("manager.detail.toggle.{}", toggle.app), named(words(word))) {
                         let (plugin, app) = (id.clone(), Some(toggle.app.clone()));
-                        actions.push(if toggle.on { Action::Disable { plugin, app } } else { Action::Enable { plugin, app } });
+                        controls.actions.push(if toggle.on { Action::Disable { plugin, app } } else { Action::Enable { plugin, app } });
                     }
                 }
                 if model.scope().single_app().is_none() && p.enabled.is_empty() {
                     ui.label(RichText::new(words(Word::NotEnabled)).color(theme.muted));
                 }
-                if p.settings_panel.is_some() && ui.button(words(Word::OpenSettings)).clicked() {
-                    actions.push(Action::OpenSettings(id.clone()));
+                if p.settings_panel.is_some() && controls.button(ui, "manager.detail.settings", words(Word::OpenSettings)) {
+                    controls.actions.push(Action::OpenSettings(id.clone()));
                 }
                 if let Some(v) = &p.update
-                    && ui.button(format!("{} {v}", words(Word::Update))).clicked()
+                    && controls.button(ui, "manager.detail.update", format!("{} {v}", words(Word::Update)))
                 {
-                    actions.push(Action::Update(id.clone()));
+                    controls.actions.push(Action::Update(id.clone()));
                 }
                 if let Some(v) = &p.previous_version
-                    && ui.button(format!("{} ({v})", words(Word::Rollback))).clicked()
+                    && controls.button(ui, "manager.detail.rollback", format!("{} ({v})", words(Word::Rollback)))
                 {
-                    actions.push(Action::Rollback(id.clone()));
+                    controls.actions.push(Action::Rollback(id.clone()));
                 }
-                if ui.button(words(Word::Uninstall)).clicked() {
-                    actions.push(Action::Uninstall(id.clone()));
+                if controls.button(ui, "manager.detail.uninstall", words(Word::Uninstall)) {
+                    controls.actions.push(Action::Uninstall(id.clone()));
                 }
             });
-        } else if d.card.incompatible.is_none() && ui.button(words(Word::Install)).clicked() {
-            actions.push(Action::Install(id.clone()));
+        } else if d.card.incompatible.is_none() && controls.button(ui, "manager.detail.install", words(Word::Install)) {
+            controls.actions.push(Action::Install(id.clone()));
         }
         for (word, text) in [(Word::Help, &d.help), (Word::Changes, &d.changes)] {
             if let Some(text) = text {
@@ -344,14 +403,14 @@ fn held_line(words: Words, held: &Held) -> String {
     format!("{} {}: {}", words(Word::NewerVersion), held.version, held.reason)
 }
 
-fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, actions: &mut Vec<Action>) {
+fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, controls: &mut Controls) {
     let focused = egui::Id::unique("craft-ext-manager consent focus");
     let Some(c) = model.consent() else {
         ctx.data_mut(|data| data.remove_temp::<(String, String)>(focused));
         return;
     };
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        actions.push(Action::Cancel);
+        controls.actions.push(Action::Cancel);
     }
     let sheet = (c.plugin.clone(), c.app.clone());
     let title = words(if c.update { Word::ConsentUpdateTitle } else { Word::ConsentTitle });
@@ -367,16 +426,18 @@ fn consent(model: &Model, ctx: &egui::Context, theme: &Theme, words: Words, acti
             ui.colored_label(theme.warn, words(Word::FullAccess));
         }
         ui.horizontal(|ui| {
-            let allow = ui.button(words(Word::Allow));
+            let text = words(Word::Allow);
+            let allow = ui.button(&text);
+            (controls.register)("manager.consent.allow", &allow, &text);
             if ctx.data(|data| data.get_temp::<(String, String)>(focused)).as_ref() != Some(&sheet) {
                 allow.request_focus();
                 ctx.data_mut(|data| data.insert_temp(focused, sheet.clone()));
             }
             if allow.clicked() {
-                actions.push(Action::Allow);
+                controls.actions.push(Action::Allow);
             }
-            if ui.button(words(Word::Cancel)).clicked() {
-                actions.push(Action::Cancel);
+            if controls.button(ui, "manager.consent.cancel", words(Word::Cancel)) {
+                controls.actions.push(Action::Cancel);
             }
         });
     });
