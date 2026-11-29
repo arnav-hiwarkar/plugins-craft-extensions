@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use craft_plugin::{MANIFEST_FILE, Manifest, RunMode};
 use craft_plugin_host::testing::{Picture, Render, TestPlugin};
-use craft_plugin_host::{Bundle, PACKAGE_MAX_BYTES, PACKAGE_MAX_ENTRIES};
+use craft_plugin_host::{Bundle, PACKAGE_MAX_BYTES, PACKAGE_MAX_ENTRIES, PluginError};
 
 use crate::{Result, bundle, file_in, fixture, new, render};
 
@@ -26,11 +26,7 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
     let staged = tempfile::tempdir().map_err(|error| context.error("load", error))?;
     bundle::copy(&dir, staged.path(), &manifest, &text).map_err(|error| context.error("load", error))?;
     let bundle = Bundle::open(staged.path()).map_err(|error| context.error("load", error))?.with_mode(RunMode::Sandboxed);
-    let plugin = TestPlugin::load(&bundle).map_err(|error| match error.strip_prefix("the plugin could not be loaded: ") {
-        Some(detail) if described_contribution(detail).is_none() => context.error("load", error),
-        Some(detail) => context.describe(detail, &error),
-        None => context.describe(&error, &error),
-    })?;
+    let plugin = TestPlugin::try_load(&bundle).map_err(|error| load_failed(context, &error))?;
     require_simd(&dir, &manifest).map_err(|error| context.error("load", error))?;
     let contributions = plugin.plugin().contributions();
     craft_plugin_host::validate(&bundle.manifest, contributions).map_err(|error| context.describe(&error, &error))?;
@@ -180,6 +176,15 @@ fn described_contribution(error: &str) -> Option<&str> {
     error.get(..kind.len() + id.len() + 3)
 }
 
+fn load_failed(context: Context<'_>, error: &PluginError) -> Box<dyn std::error::Error> {
+    let text = error.to_string();
+    match error {
+        PluginError::Load(detail) if described_contribution(detail).is_none() => context.error("load", text),
+        PluginError::Load(detail) => context.describe(detail, &text),
+        _ => context.describe(&text, &text),
+    }
+}
+
 fn render_effect(context: Context<'_>, render: Render<'_>) -> Result<Picture> {
     render.layout().map_err(|error| context.error("layout", error))?;
     render.run().map_err(|error| context.error("render", error))
@@ -272,7 +277,31 @@ fn wasm_features(module: &[u8]) -> Option<BTreeSet<String>> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{simd_module, wasm_features};
+    use craft_plugin_host::PluginError;
+
+    use super::{Context, load_failed, simd_module, wasm_features};
+
+    fn reported(error: PluginError) -> String {
+        load_failed(Context { plugin: "test.a", contribution: "bundle" }, &error).to_string()
+    }
+
+    #[test]
+    fn check_names_the_contribution_a_load_error_comes_from() {
+        let report = reported(PluginError::Load("effect `blur` declares `radius` twice".into()));
+        assert!(report.starts_with("plugin `test.a`, effect `blur`, describe: "), "{report}");
+        assert!(report.ends_with("effect `blur` declares `radius` twice"), "{report}");
+    }
+
+    #[test]
+    fn a_load_error_whose_text_changes_is_still_reported_as_a_load_error() {
+        for detail in ["the module exports no memory", "something nobody has worded yet"] {
+            let report = reported(PluginError::Load(detail.into()));
+            assert!(report.starts_with("plugin `test.a`, bundle, load: "), "{report}");
+            assert!(report.ends_with(detail), "{report}");
+        }
+        let other = reported(PluginError::Failed("the plugin could not be loaded: only worded like one".into()));
+        assert!(other.starts_with("plugin `test.a`, bundle, describe: "), "{other}");
+    }
 
     fn module(features: &[u8]) -> Vec<u8> {
         let mut section = vec![15];

@@ -7,7 +7,7 @@ use craft_plugin::{
     Param, Place, Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
 };
 use craft_plugin_host::testing::{FakeDoc, Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
-use craft_plugin_host::{AuxPlanes, Samples};
+use craft_plugin_host::{AuxPlanes, Bundle, PluginError, Samples};
 
 use super::{Kind, bundle};
 
@@ -729,4 +729,14 @@ fn a_param_of_an_effect_the_plugin_does_not_own_is_still_refused() {
     let unlisted = set(&plugin, effect, "blend", DocValue::Enum("multiply".into())).unwrap_err();
     assert!(unlisted.contains("multiply") || unlisted.contains("blend"), "{unlisted}");
     assert_eq!(plugin.doc(), before);
+}
+
+#[test]
+fn try_load_gives_check_a_load_error_for_a_module_that_is_not_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"{"id": "test.broken", "name": "Broken", "version": "1.0.0", "api": 3, "entry": {"wasm": "plugin.wasm"}}"#;
+    std::fs::write(dir.path().join("plugin.json"), manifest).unwrap();
+    std::fs::write(dir.path().join("plugin.wasm"), b"not a module").unwrap();
+    let refused = TestPlugin::try_load(&Bundle::open(dir.path()).unwrap());
+    assert!(matches!(refused, Err(PluginError::Load(_))), "{:?}", refused.err());
 }
