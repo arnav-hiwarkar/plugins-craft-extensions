@@ -9,6 +9,8 @@ craft-ext build demo
 craft-ext check demo
 ```
 
+`craft-ext new`, and `craft-ext pin <rev>`, record a kit commit only when it is on a remote branch and the kit checkout has no uncommitted changes. The checkout is the one `craft-ext` was built from, or the one `--kit DIR` names; `--allow-unpublished` records the commit anyway.
+
 The build writes `demo/plugin.wasm` and `demo/com.example.demo-0.1.0.craftplugin`. The check renders the `tint-white` fixture and compares the result with its expected image.
 
 ## Add a fixture

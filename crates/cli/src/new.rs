@@ -7,7 +7,7 @@ use craft_plugin_host::testing::Picture;
 
 use crate::args::Flags;
 use crate::pin::KIT_URL;
-use crate::{Result, USAGE};
+use crate::{Result, USAGE, kit};
 
 const CARGO: &str = r#"[package]
 name = "{{name}}"
@@ -113,7 +113,7 @@ fn template(name: &str) -> Result<Template> {
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<()> {
-    let flags = Flags::parse(args, &["--template"], &[])?;
+    let flags = Flags::parse(args, &["--template", kit::CHECKOUT], &[kit::WAIVE])?;
     let name = flags.directory.to_str().ok_or("plugin names must be valid UTF-8")?;
     if name == "." {
         return Err(USAGE.into());
@@ -160,6 +160,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<()> {
         Template::Data => vec![(MANIFEST_FILE, fill(DATA_MANIFEST)), ("warm.cube", DATA_LUT.into())],
     };
 
+    if !matches!(template, Template::Data) {
+        kit::require_published(&flags, env!("CRAFT_EXT_REV"))?;
+    }
     let dir = Path::new(name);
     fs::create_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let write = || -> Result<()> {
