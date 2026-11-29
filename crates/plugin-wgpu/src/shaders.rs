@@ -81,7 +81,7 @@ impl PluginGpu {
                 Err(_) => build(wgpu::ShaderSource::Wgsl(source.as_str().into())),
             }
             .map_err(|why| source_lines(&why, prelude_lines()));
-            let guard = module.is_ok().then(|| Arc::new(ShaderGuard::new(device, &self.flag_layout, digest(effect.wgsl))));
+            let guard = module.is_ok().then(|| Arc::new(ShaderGuard::new(device, &self.flag_layout, digest(effect.wgsl), self.stopped.clone())));
             Shader { revision: effect.revision, module, pipelines: HashMap::new(), draws: HashMap::new(), reported: BTreeSet::new(), guard }
         };
         let shader = match plugins.shaders.entry(effect.id.to_string()) {
