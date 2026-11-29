@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{Document, DocumentMut, Item, TableLike};
 
+use crate::args::Flags;
+use crate::kit;
+
 pub const KIT_URL: &str = "https://github.com/arnav-hiwarkar/plugins-craft-extensions";
 const SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const SKIPPED: [&str; 3] = ["target", ".git", "node_modules"];
@@ -21,7 +24,11 @@ pub fn run_check(roots: &[PathBuf]) -> crate::Result<()> {
     Ok(())
 }
 
-pub fn run_bump(root: &Path, rev: &str) -> crate::Result<()> {
+pub(crate) fn run_bump(flags: &Flags, rev: &str) -> crate::Result<()> {
+    let root = &flags.directory;
+    if is_commit(rev) {
+        kit::require_published(flags, rev)?;
+    }
     for manifest in bump(root, rev)? {
         println!("rewrote {}", manifest.display());
     }
