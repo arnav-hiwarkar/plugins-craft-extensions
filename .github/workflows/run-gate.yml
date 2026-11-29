@@ -3,7 +3,6 @@ name: Run gate
 on:
   push:
     branches: [plugins, "run/**", "integ/**"]
-    paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
 
 permissions:
