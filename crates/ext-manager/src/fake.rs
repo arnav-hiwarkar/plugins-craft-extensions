@@ -36,6 +36,7 @@ impl FakeBackend {
             revocation: None,
             incompatible: None,
             held: None,
+            fetch_problem: None,
         }
     }
 

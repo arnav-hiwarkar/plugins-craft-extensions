@@ -74,6 +74,8 @@ pub struct Card {
     pub incompatible: Option<String>,
     /// The newest release, when it is newer than `version` and no app in scope can run it.
     pub held: Option<Held>,
+    /// Why the catalogue's file for this plugin could not be read, so its releases are not known.
+    pub fetch_problem: Option<String>,
 }
 
 /// The catalogue as the backend read it.
