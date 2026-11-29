@@ -233,9 +233,11 @@ impl StoreBackend {
     fn keep(&self, id: &str, version: &str, from: &Path) -> Result<PathBuf, String> {
         let dest = self.archive_path(id, version);
         let dir = dest.parent().ok_or("no downloads folder")?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("could not keep the download: {e}"))?;
-        let staging = dest.with_extension("part");
-        std::fs::copy(from, &staging).and_then(|_| std::fs::rename(&staging, &dest)).map_err(|e| format!("could not keep the download: {e}"))?;
+        let failed = |e: std::io::Error| format!("could not keep the download: {e}");
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        let mut staging = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+        std::fs::File::open(from).and_then(|mut from| std::io::copy(&mut from, staging.as_file_mut())).map_err(failed)?;
+        staging.persist(&dest).map_err(|e| failed(e.error))?;
         Ok(dest)
     }
 
@@ -449,7 +451,10 @@ impl Backend for StoreBackend {
         self.bundle(id)?;
         self.shared().uninstall(id).map_err(|e| e.to_string())?;
         self.reload();
-        let _ = std::fs::remove_dir_all(self.suite.join(DOWNLOADS).join(id));
+        for (_, kept) in self.cached_versions(id) {
+            let _ = std::fs::remove_file(kept);
+        }
+        let _ = std::fs::remove_dir(self.suite.join(DOWNLOADS).join(id));
         Ok(())
     }
 
