@@ -1,4 +1,6 @@
 mod access;
+#[cfg(not(target_family = "wasm"))]
+pub mod conformance;
 mod data;
 mod guarded;
 mod saved;
