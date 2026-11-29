@@ -44,7 +44,7 @@ impl MemoryTotal {
 
     fn reserve(&self, bytes: usize) -> bool {
         let within = |held: usize| held.checked_add(bytes).filter(|total| *total <= self.limit);
-        self.held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, within).is_ok()
+        self.held.try_update(Ordering::Relaxed, Ordering::Relaxed, within).is_ok()
     }
 }
 
