@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use craft_plugin::math;
 use craft_plugin::prelude::*;
-use craft_plugin::{HookKind, HookReply, ListEvent, ListOptions};
+use craft_plugin::{FileKind, HookKind, HookReply, ListEvent, ListOptions, ParamRef, Read};
 use serde_json::json;
 
 struct Invert;
@@ -1524,6 +1524,27 @@ impl Effect for Lookout {
     }
 }
 
+struct ReadsFile;
+
+impl Effect for ReadsFile {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("reads-file", "Reads File", "Probe")
+            .param(Param::file("table", "Table", FileKind::Data, &["txt"]))
+            .reads([Read::File(ParamRef("table".into()))])
+    }
+
+    fn layout(&self, _cx: &Cx) -> Layout {
+        Layout::pointwise()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        let table = cx.file("table")?;
+        let first = f32::from(table.first().copied().unwrap_or(0));
+        frame.pixels.iter_mut().for_each(|pixel| *pixel = [table.len() as f32 / 255.0, first / 255.0, 0.0, 1.0]);
+        Ok(())
+    }
+}
+
 static HEARD: AtomicU32 = AtomicU32::new(0);
 
 fn heard(kind: HookKind) -> impl Fn(&str, &[String]) -> Result<HookReply> {
@@ -1546,6 +1567,7 @@ fn make() -> Plugin {
             Ok(())
         })
         .effect(Invert)
+        .effect(ReadsFile)
         .effect(Tinted)
         .effect(Renamed)
         .effect(Drift { declared: true })
