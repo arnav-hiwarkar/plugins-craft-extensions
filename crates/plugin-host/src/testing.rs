@@ -335,6 +335,7 @@ struct TestHost<'a> {
     layers: Option<&'a BTreeMap<String, Picture>>,
     masks: &'a [MaskPath],
     aux: Option<&'a AuxPlanes>,
+    scene: Option<&'a Scene>,
     other_frames: Option<(&'a SourceFrames, [u32; 4])>,
     params: Option<&'a BTreeMap<String, Value>>,
     layer_size: [f64; 2],
@@ -355,6 +356,7 @@ impl<'a> TestHost<'a> {
             layers: None,
             masks: &[],
             aux: None,
+            scene: None,
             other_frames: None,
             params: None,
             layer_size: [0.0; 2],
@@ -452,11 +454,11 @@ impl TestHost<'_> {
     }
 
     fn host_scene(&mut self) -> Option<Scene> {
-        Some(Scene::centred(self.layer_size))
+        Some(self.scene.cloned().unwrap_or_else(|| Scene::centred(self.layer_size)))
     }
 
     fn host_scene_at(&mut self, _comp_time: f64) -> Option<Scene> {
-        Some(Scene::centred(self.layer_size))
+        self.host_scene()
     }
 
     fn host_params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
@@ -756,6 +758,7 @@ impl TestPlugin {
             layers: BTreeMap::new(),
             masks: Vec::new(),
             aux: None,
+            scene: None,
             other_frames: None,
             time: 0.0,
             scale: 1.0,
@@ -938,6 +941,7 @@ pub struct Render<'a> {
     layers: BTreeMap<String, Picture>,
     masks: Vec<MaskPath>,
     aux: Option<AuxPlanes>,
+    scene: Option<Scene>,
     other_frames: Option<SourceFrames>,
     time: f64,
     scale: f64,
@@ -1004,6 +1008,12 @@ impl Render<'_> {
 
     pub fn aux(mut self, planes: AuxPlanes) -> Self {
         self.aux = Some(planes);
+        self
+    }
+
+    /// The scene the effect reads at every time; without one it is a camera centred on the layer.
+    pub fn scene(mut self, scene: Scene) -> Self {
+        self.scene = Some(scene);
         self
     }
 
@@ -1155,6 +1165,7 @@ impl Render<'_> {
             layers: Some(layers),
             masks,
             aux,
+            scene: self.scene.as_ref(),
             other_frames: self.other_frames.as_ref().map(|frames| (frames, pad)),
             params: Some(&cx.params),
             layer_size: cx.layer_size,

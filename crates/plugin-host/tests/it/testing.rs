@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use craft_plugin::{Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Shape, ToolEventKind, UiEventKind, Value};
+use craft_plugin::{
+    Camera, Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Scene, Shape, ToolEventKind, UiEventKind, Value,
+};
 use craft_plugin_host::AuxPlanes;
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
 
@@ -234,6 +236,21 @@ fn the_test_host_gives_coverage_of_the_masks_it_was_given() {
     assert!(all.at(1, 1)[0] > all.at(3, 3)[0] && all.at(3, 3)[0] == all.at(6, 6)[0], "the cut corner is as bare as outside");
     let second = render.set("path", 2.0).run().unwrap();
     assert!(second.at(3, 3)[0] > second.at(1, 1)[0], "the second mask alone");
+}
+
+#[test]
+fn the_test_host_gives_the_scene_it_was_given_and_a_camera_centred_on_the_layer_otherwise() {
+    let (_bundle, plugin) = probe();
+    let camera = |render: craft_plugin_host::testing::Render| {
+        let seen = render.size(8, 8).float().run().unwrap();
+        (seen.at(0, 0), seen.at(1, 0)[0])
+    };
+    let (centred, zoom) = camera(plugin.render("scene-camera"));
+    assert_eq!((centred[0], centred[1], centred[2] < 0.0, zoom > 0.0), (4.0, 4.0, true, true), "{centred:?} zoom {zoom}");
+    let given = Scene { camera: Some(Camera { position: [1.0, 2.0, -3.0], zoom: 5.0, ..Default::default() }), ..Default::default() };
+    assert_eq!(camera(plugin.render("scene-camera").scene(given)), ([1.0, 2.0, -3.0, 1.0], 5.0));
+    let error = plugin.render("scene-camera").scene(Scene::default()).run().unwrap_err();
+    assert!(error.contains("no scene camera"), "{error}");
 }
 
 #[test]
