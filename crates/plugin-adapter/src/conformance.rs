@@ -40,8 +40,8 @@ pub enum Edit {
 /// The app under test, as the suite drives it. Each case opens its own, over a scratch document it may change.
 ///
 /// The scratch document has a node that holds plugin data and can be duplicated. An app with the raster profile
-/// chooses a layer for the effect params `matte` and `other`, a mask of two points or more, a file for the param
-/// `file` if it offers file reads, and a camera if it offers the scene.
+/// chooses a layer for the effect params `matte` and `other`, a mask of two points or more, a file for the `reads-file` effect's param
+/// `table` if it offers file reads, and a camera if it offers the scene.
 pub trait Subject: Sized {
     /// The host one render is served with.
     type Raster: RasterCallHost + Clone + Send + Sync;
@@ -373,7 +373,7 @@ fn hooked<A: Subject>(probe: &Probe, kind: HookKind, action: &str, path: &Path, 
     let (mut asked, mut failed) = (false, None);
     let done = app.act(action, path, &mut |at_kind, at, files| {
         asked |= at_kind == kind && Path::new(at) == path;
-        if !answered {
+        if !answered || at_kind != kind {
             return HookReply::Continue;
         }
         probe.plugin.hook_files(&mut Headless, at_kind, at, files).unwrap_or_else(|error| {
@@ -507,7 +507,6 @@ fn raster_calls<A: Subject>(probe: &Probe, app: &mut A) -> Result<(), String> {
     let masks = offered(app.adapter(), &Read::Masks);
     let channels = [Channel::Depth, Channel::Normal, Channel::Uv, Channel::ObjectId, Channel::MaterialId, Channel::Coverage, Channel::Background];
     let channels: Vec<Channel> = channels.into_iter().filter(|channel| offered(app.adapter(), &Read::Aux(channel.clone()))).collect();
-    let file = offered(app.adapter(), &Read::File(ParamRef("file".into())));
     let mut host = answers(app.raster(PROBE_ID, &spec), "render")?;
     ensure(host.effect().id == spec.id, || format!("the render host of `{}` says it renders `{}`", spec.id, host.effect().id))?;
     let layer = answers(host.layer("matte"), "layer")?;
@@ -520,8 +519,10 @@ fn raster_calls<A: Subject>(probe: &Probe, app: &mut A) -> Result<(), String> {
         let found = answers(host.aux(std::slice::from_ref(&channel), None, None)?, "aux")?;
         ensure(found.planes.iter().any(|(held, _)| *held == channel), || format!("the app offers {channel:?} and sent no plane of it"))?;
     }
-    if file {
-        host.file("file").map_err(|why| format!("the app offers file reads and did not answer one: {why}"))?;
+    let table = ParamRef("table".into());
+    if offered(app.adapter(), &Read::File(table.clone())) {
+        let mut host = answers(app.raster(PROBE_ID, &probe.effect("reads-file")?), "render")?;
+        host.file(&table.0).map_err(|why| format!("the app offers file reads and did not answer one: {why}"))?;
     }
     Ok(())
 }
