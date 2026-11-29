@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -194,11 +195,14 @@ fn paths(entry: &Path, bundle: &Path, data: &Path, protected: &[PathBuf], roots:
 }
 
 fn executable() -> Result<PathBuf, PluginError> {
-    let path = match std::env::var_os("CRAFT_PLUGIN_HELPER") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().map_err(load_error)?.with_file_name("craft-plugin-helper"),
-    };
+    let exe = std::env::current_exe().map_err(load_error)?;
+    let path = helper_path(std::env::var_os("CRAFT_PLUGIN_HELPER"), cfg!(feature = "helper-override"), &exe);
     path.canonicalize().map_err(|error| PluginError::Load(format!("{}: {error}", path.display())))
+}
+
+/// The helper beside `exe`, unless this build lets `over` name another one.
+fn helper_path(over: Option<OsString>, allowed: bool, exe: &Path) -> PathBuf {
+    over.filter(|_| allowed).map_or_else(|| exe.with_file_name("craft-plugin-helper"), PathBuf::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -220,7 +224,6 @@ const PROFILE: &str = r#"
 
 #[cfg(target_os = "macos")]
 fn sandboxed_command(helper: &Path, bundle: &Path, data: &Path) -> Command {
-    use std::ffi::OsString;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.args(["-p", PROFILE]);
     for (key, path) in [("HELPER=", helper), ("BUNDLE=", bundle), ("DATA=", data)] {
@@ -444,6 +447,16 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PluginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_build_ignores_the_helper_override() {
+        let exe = Path::new("/opt/app/editor");
+        let set = || Some(OsString::from("/tmp/another-helper"));
+        let beside = Path::new("/opt/app/craft-plugin-helper");
+        assert_eq!(helper_path(set(), false, exe), beside);
+        assert_eq!(helper_path(set(), true, exe), Path::new("/tmp/another-helper"));
+        assert_eq!(helper_path(None, true, exe), beside);
+    }
 
     #[test]
     fn only_the_designated_roots_may_hold_the_helper_folders() {

@@ -17,7 +17,7 @@ craft-ext-core.workspace = true
 craft-ext-market = { path = "../ext-market" }
 craft-ext-store.workspace = true
 craft-plugin = { path = "../plugin-sdk" }
-craft-plugin-host = { path = "../plugin-host", features = ["testing"] }
+craft-plugin-host = { path = "../plugin-host", features = ["testing", "helper-override"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.27"
