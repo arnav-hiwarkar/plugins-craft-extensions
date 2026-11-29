@@ -37,7 +37,13 @@ pub fn pins(root: &Path) -> Result<Vec<(PathBuf, Pin)>, String> {
     let mut found = Vec::new();
     let mut problems = Vec::new();
     for path in &manifests {
-        let Ok(doc) = read(path)?.parse::<DocumentMut>() else { continue };
+        let doc = match read(path)?.parse::<DocumentMut>() {
+            Ok(doc) => doc,
+            Err(error) => {
+                problems.push(unreadable(path, &error));
+                continue;
+            }
+        };
         each_kit_dep(doc.as_table(), &mut |name, dep| match manifest_pin(name, dep) {
             Ok(Some(pin)) => found.push((path.clone(), pin)),
             Ok(None) => {}
@@ -88,19 +94,25 @@ pub fn bump(root: &Path, rev: &str) -> Result<Vec<PathBuf>, String> {
         return Err(format!("`{rev}` is not {COMMIT}"));
     }
     let (manifests, _) = files(root)?;
-    let mut rewritten = Vec::new();
+    let mut changes = Vec::new();
     for path in manifests {
         let text = read(&path)?;
-        let Ok(doc) = Document::parse(text.as_str()) else { continue };
+        let doc = Document::parse(text.as_str()).map_err(|error| unreadable(&path, &error))?;
         let mut edits = Vec::new();
         each_kit_dep(doc.as_table(), &mut |_, dep| edits.extend(dep.into_iter().flat_map(|dep| repin(&text, dep, rev))));
         if edits.is_empty() {
             continue;
         }
-        fs::write(&path, edited(&text, edits)).map_err(|error| format!("{}: {error}", path.display()))?;
-        rewritten.push(path);
+        changes.push((path, edited(&text, edits)));
     }
-    Ok(rewritten)
+    for (path, text) in &changes {
+        fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(changes.into_iter().map(|(path, _)| path).collect())
+}
+
+fn unreadable(path: &Path, error: &impl std::fmt::Display) -> String {
+    format!("{}: not valid TOML: {error}", path.display())
 }
 
 /// A range of a manifest and the text that replaces it.
