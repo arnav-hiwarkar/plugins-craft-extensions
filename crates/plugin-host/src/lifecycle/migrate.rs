@@ -52,7 +52,7 @@ fn migrate_bundle(source: &Registry, target: &mut Registry, bundle: &Bundle) -> 
     let migrated = match target.import_release(source, id) {
         Ok(imported) => imported,
         Err(BundleError::Refused(_, Refusal::Revoked(_))) => return Ok(()),
-        Err(BundleError::Rejected(why)) if target.current(id).is_some_and(|current| current.folder_digest() != Some(digest.clone())) => {
+        Err(BundleError::Rejected(why)) if matches!(target.current(id), Ok(Some(current)) if current.folder_digest() != Some(digest.clone())) => {
             log::warn!("{why}");
             return Ok(());
         }
@@ -100,7 +100,7 @@ pub(super) fn migrate(app: &AppId, legacy: &Path, suite: &Path, revocations: fn(
     let mut source = Registry::open(legacy, &app.store());
     recover(&mut source, app)?;
     let mut retry = false;
-    for bundle in source.try_bundles()? {
+    for bundle in source.bundles()? {
         let result = bundle.and_then(|bundle| migrate_bundle(&source, &mut target, &bundle));
         if let Err(error) = result {
             retry = true;
@@ -153,7 +153,7 @@ mod tests {
 
         migrate_bundle(&source, &mut target, &installed).unwrap();
 
-        let current = launcher.current(id).unwrap();
+        let current = launcher.current(id).unwrap().unwrap();
         assert_eq!(launcher.grants(&current), Err(Refusal::Disabled));
     }
 

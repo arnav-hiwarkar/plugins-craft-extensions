@@ -112,7 +112,7 @@ impl StoreBackend {
 
     /// Grows whenever any app or the launcher installs, removes or changes consent; poll it and reload on change.
     pub fn generation(&self) -> u64 {
-        self.registries.first().map_or(0, |(_, r)| r.generation())
+        self.registries.first().and_then(|(_, r)| r.generation().ok()).unwrap_or(0)
     }
 
     fn reload(&mut self) {
@@ -179,7 +179,7 @@ impl StoreBackend {
 
     /// The version the store offers: the one installed last, or the one a rollback chose.
     fn bundle(&self, id: &str) -> Result<Bundle, String> {
-        self.registries[0].1.current(id).ok_or_else(|| format!("{id} is not installed"))
+        self.registries[0].1.current(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("{id} is not installed"))
     }
 
     /// The bundle digest of `bundle`'s folder, only when its files still hash to it.
@@ -316,18 +316,19 @@ impl StoreBackend {
             permissions_known: true,
             full_access: needs_full_access(manifest),
             apps: manifest.apps.keys().cloned().collect(),
-            revocation: self.registries[0].1.revocation_of(bundle).map(revocation),
+            revocation: self.registries[0].1.revocation_of(bundle).ok().flatten().map(revocation),
             incompatible: none_runs(&self.apps, |app| app.runs(manifest)).map(|why| why.to_string()),
             held: None,
         }
     }
 
-    fn plugin(&mut self, bundle: &Bundle, digest: Option<String>, index: Option<&Index>) -> Plugin {
+    fn plugin(&mut self, bundle: &Bundle, digest: Option<String>, index: Option<&Index>) -> Result<Plugin, String> {
         let manifest = &bundle.manifest;
-        let origin = self.registries[0].1.origin(&manifest.id).unwrap_or_else(Origin::file);
+        let origin = self.registries[0].1.origin(&manifest.id).map_err(|e| e.to_string())?.unwrap_or_else(Origin::file);
         let mut card = self.card(bundle, index, &origin);
         let installed = Version::parse(&manifest.version).ok();
-        let present = self.registries[0].1.versions(&manifest.id).into_iter().filter_map(|b| Version::parse(&b.manifest.version).ok());
+        let versions = self.registries[0].1.versions(&manifest.id).map_err(|e| e.to_string())?;
+        let present = versions.into_iter().filter_map(|b| Version::parse(&b.manifest.version).ok());
         let previous_version = installed
             .and_then(|have| self.cached_versions(&manifest.id).into_iter().map(|(v, _)| v).chain(present).filter(|v| *v < have).max())
             .map(|v| v.to_string());
@@ -358,7 +359,7 @@ impl StoreBackend {
                 granted: consent.granted.iter().map(|p| p.name().to_string()).collect(),
                 full_access: consent.unsandboxed.is_some(),
             });
-            let Some(loaded) = registry.bundle(&manifest.id) else { continue };
+            let Some(loaded) = registry.bundle(&manifest.id).map_err(|e| e.to_string())? else { continue };
             let message = match registry.approved(&loaded) {
                 Err(Refusal::Changed(why)) => Some((format!("Its files changed since you approved them ({why})"), Fix::Reinstall)),
                 Err(Refusal::Quarantined(why)) => Some((format!("Turned off because {why}"), Fix::Disable)),
@@ -369,7 +370,7 @@ impl StoreBackend {
             }
         }
         let installation = bundle.installation().map(str::to_string);
-        Plugin { card, previous_version, update, settings_panel: manifest.settings.clone(), digest, installation, enabled, problems, cannot_run }
+        Ok(Plugin { card, previous_version, update, settings_panel: manifest.settings.clone(), digest, installation, enabled, problems, cannot_run })
     }
 }
 
@@ -378,20 +379,17 @@ impl Backend for StoreBackend {
         StoreBackend::generation(self)
     }
 
-    fn installed(&mut self) -> Vec<Plugin> {
+    fn installed(&mut self) -> Result<Vec<Plugin>, String> {
         self.reload();
         let index = self.index().ok().map(|(index, _)| index);
         let shared = &self.registries[0].1;
-        let bundles: Vec<(Bundle, Option<String>)> = shared
-            .bundles()
-            .into_iter()
-            .flatten()
-            .filter_map(|loaded| shared.current(&loaded.manifest.id))
-            .map(|current| {
+        let mut bundles = Vec::new();
+        for loaded in shared.bundles().map_err(|e| e.to_string())?.into_iter().flatten() {
+            if let Some(current) = shared.current(&loaded.manifest.id).map_err(|e| e.to_string())? {
                 let digest = Self::digest_of(&current);
-                (current, digest)
-            })
-            .collect();
+                bundles.push((current, digest));
+            }
+        }
         bundles.into_iter().map(|(bundle, digest)| self.plugin(&bundle, digest, index.as_ref())).collect()
     }
 
@@ -514,11 +512,13 @@ impl Backend for StoreBackend {
         let bundle = self.bundle(id)?;
         let have = Version::parse(&bundle.manifest.version).map_err(|e| e.to_string())?;
         self.load_revocations()?;
-        let present = self.shared().versions(id).into_iter().rfind(|b| Version::parse(&b.manifest.version).is_ok_and(|v| v < have));
+        let versions = self.shared().versions(id).map_err(|e| e.to_string())?;
+        let present = versions.into_iter().rfind(|b| Version::parse(&b.manifest.version).is_ok_and(|v| v < have));
         if let Some(older) = present
             && let Some(digest) = Self::digest_of(&older)
         {
-            if let Some(r) = self.registries[0].1.revocation_of(&older).filter(|r| r.severity >= Severity::BlockNew) {
+            let revoked = self.registries[0].1.revocation_of(&older).map_err(|e| e.to_string())?;
+            if let Some(r) = revoked.filter(|r| r.severity >= Severity::BlockNew) {
                 return Err(format!("{id} {}: {}", older.manifest.version, r.reason));
             }
             self.shared().roll_back(id, &digest).map_err(|e| e.to_string())?;

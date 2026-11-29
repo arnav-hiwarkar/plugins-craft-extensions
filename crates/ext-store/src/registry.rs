@@ -569,7 +569,7 @@ impl Registry {
         if registry.needs_tidy() {
             let _ = registry.lock(false);
         }
-        registry.consents = registry.snapshot().consents(&registry.paths.app);
+        registry.consents = registry.read_store().map(|store| store.consents(&registry.paths.app)).unwrap_or_default();
         registry
     }
 
@@ -628,10 +628,6 @@ impl Registry {
         }
     }
 
-    fn snapshot(&self) -> Store {
-        self.read_store().unwrap_or_else(|_| Store::fresh())
-    }
-
     /// Records durably that a store exists here, so a later missing `store.json` is never taken for a new one.
     fn mark_created(&self) -> Result<(), BundleError> {
         let marker = self.paths.meta.join(STORE_CREATED);
@@ -653,8 +649,8 @@ impl Registry {
     }
 
     /// Grows on every change by any app sharing the store.
-    pub fn generation(&self) -> u64 {
-        self.snapshot().generation
+    pub fn generation(&self) -> Result<u64, BundleError> {
+        Ok(self.read_store()?.generation)
     }
 
     /// The one store lock. Exclusive for every change, shared for a load; taking it exclusively first deletes
@@ -960,16 +956,16 @@ impl Registry {
     }
 
     /// The origin of the current version of `id`: its store origin when it has one.
-    pub fn origin(&self, id: &str) -> Option<Origin> {
-        let origins = self.origins(id);
-        origins.iter().find(|origin| origin.source == Source::Store).or(origins.first()).cloned()
+    pub fn origin(&self, id: &str) -> Result<Option<Origin>, BundleError> {
+        let origins = self.origins(id)?;
+        Ok(origins.iter().find(|origin| origin.source == Source::Store).or(origins.first()).cloned())
     }
 
     /// Every origin the current version of `id` was installed from: the same bytes can come from a file
     /// and from the store.
-    pub fn origins(&self, id: &str) -> Vec<Origin> {
-        let store = self.snapshot();
-        store.plugins.get(id).map(|plugin| store.origins(id, &plugin.current)).unwrap_or_default()
+    pub fn origins(&self, id: &str) -> Result<Vec<Origin>, BundleError> {
+        let store = self.read_store()?;
+        Ok(store.plugins.get(id).map(|plugin| store.origins(id, &plugin.current)).unwrap_or_default())
     }
 
     /// Uses these revocations (from the verified catalogue cache) at install, enable and load.
@@ -978,14 +974,17 @@ impl Registry {
     }
 
     /// The strongest revocation for this installed or incoming manifest, with the current version's origins.
-    pub fn revocation(&self, manifest: &Manifest) -> Option<&Revocation> {
-        self.revocation_with(manifest, &self.origins(&manifest.id))
+    pub fn revocation(&self, manifest: &Manifest) -> Result<Option<&Revocation>, BundleError> {
+        Ok(self.revocation_with(manifest, &self.origins(&manifest.id)?))
     }
 
     /// The strongest revocation for this installed bundle, with the origins recorded for its digest.
-    pub fn revocation_of(&self, bundle: &Bundle) -> Option<&Revocation> {
-        let origins = bundle.folder_digest().map(|digest| self.snapshot().origins(&bundle.manifest.id, &digest)).unwrap_or_default();
-        self.revocation_with(&bundle.manifest, &origins)
+    pub fn revocation_of(&self, bundle: &Bundle) -> Result<Option<&Revocation>, BundleError> {
+        let origins = match bundle.folder_digest() {
+            Some(digest) => self.read_store()?.origins(&bundle.manifest.id, &digest),
+            None => Vec::new(),
+        };
+        Ok(self.revocation_with(&bundle.manifest, &origins))
     }
 
     /// The strongest revocation matching any of `origins` (a file install when there are none).
@@ -1052,16 +1051,16 @@ impl Registry {
     }
 
     /// The version of `id` the store offers: the one installed last, or the one a rollback chose.
-    pub fn current(&self, id: &str) -> Option<Bundle> {
-        let store = self.snapshot();
-        let plugin = store.plugins.get(id)?;
-        Bundle::open(&self.folder(id, &plugin.current)).ok().map(|bundle| bundle.shown_in(&plugin.installation))
+    pub fn current(&self, id: &str) -> Result<Option<Bundle>, BundleError> {
+        let store = self.read_store()?;
+        let Some(plugin) = store.plugins.get(id) else { return Ok(None) };
+        Ok(Bundle::open(&self.folder(id, &plugin.current)).ok().map(|bundle| bundle.shown_in(&plugin.installation)))
     }
 
     /// Every recorded version of `id`, oldest first.
-    pub fn versions(&self, id: &str) -> Vec<Bundle> {
-        let store = self.snapshot();
-        let Some(plugin) = store.plugins.get(id) else { return Vec::new() };
+    pub fn versions(&self, id: &str) -> Result<Vec<Bundle>, BundleError> {
+        let store = self.read_store()?;
+        let Some(plugin) = store.plugins.get(id) else { return Ok(Vec::new()) };
         let mut found: Vec<(Option<Version>, SystemTime, Bundle)> = plugin
             .versions
             .keys()
@@ -1070,12 +1069,12 @@ impl Registry {
             .map(|bundle| (Version::parse(&bundle.manifest.version).ok(), modified(&bundle.dir), bundle))
             .collect();
         found.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        found.into_iter().map(|(_, _, bundle)| bundle).collect()
+        Ok(found.into_iter().map(|(_, _, bundle)| bundle).collect())
     }
 
     /// The recorded version of `id` with this bundle digest.
     pub fn version(&self, id: &str, digest: &str) -> Result<Bundle, BundleError> {
-        let store = self.snapshot();
+        let store = self.read_store()?;
         let plugin = store.plugins.get(id).filter(|plugin| is_digest(digest) && plugin.versions.contains_key(digest));
         let Some(plugin) = plugin else { return Err(BundleError::NotInstalled(id.to_string())) };
         Bundle::open(&self.folder(id, digest))
@@ -1092,32 +1091,29 @@ impl Registry {
 
     /// The version of `id` this app loads: the one it approved while that is installed, otherwise the
     /// current one.
-    pub fn bundle(&self, id: &str) -> Option<Bundle> {
-        self.loaded_in(&self.snapshot(), id)
+    pub fn bundle(&self, id: &str) -> Result<Option<Bundle>, BundleError> {
+        Ok(self.loaded_in(&self.read_store()?, id))
     }
 
     /// The current version of `id`, when this app approved another one, its consent does not cover the current
     /// one and it is not known to be unable to run it: an update waiting for this app's approval.
-    pub fn pending(&self, id: &str) -> Option<Bundle> {
-        let store = self.snapshot();
+    pub fn pending(&self, id: &str) -> Result<Option<Bundle>, BundleError> {
+        Ok(self.pending_in(&self.read_store()?, id))
+    }
+
+    fn pending_in(&self, store: &Store, id: &str) -> Option<Bundle> {
         let consents = store.consents(&self.paths.app);
         let consent = consents.get(id)?;
         let approved = consent.approved.as_ref()?;
         let plugin = store.plugins.get(id)?;
         let current = Bundle::open(&self.folder(id, &plugin.current)).ok()?.shown_in(&plugin.installation);
-        self.fits(&store, &self.paths.app, &current.manifest).ok()?;
+        self.fits(store, &self.paths.app, &current.manifest).ok()?;
         (current.folder_digest().as_deref() != Some(approved.digest.as_str()) && !consent.covers(&current.manifest)).then_some(current)
     }
 
     /// One bundle per installed plugin, the version this app loads (see [`Registry::bundle`]), sorted by id.
-    /// An unreadable store lists nothing; [`Registry::try_bundles`] tells it apart from an empty one.
-    pub fn bundles(&self) -> Vec<Result<Bundle, BundleError>> {
-        self.try_bundles().unwrap_or_default()
-    }
-
-    /// Like [`Registry::bundles`], but a missing, unreadable or invalid `store.json` is an error, never an
-    /// empty list.
-    pub fn try_bundles(&self) -> Result<Vec<Result<Bundle, BundleError>>, BundleError> {
+    /// A missing, unreadable or invalid `store.json` is an error, never an empty list.
+    pub fn bundles(&self) -> Result<Vec<Result<Bundle, BundleError>>, BundleError> {
         let store = self.read_store()?;
         Ok(store.plugins.keys().map(|id| self.loaded_in(&store, id).ok_or_else(|| BundleError::NotInstalled(id.clone()))).collect())
     }
@@ -1382,11 +1378,11 @@ impl Registry {
     }
 
     /// The app ids that keep consents in this store, sorted. Empty for a single-app folder.
-    pub fn app_ids(&self) -> Vec<String> {
+    pub fn app_ids(&self) -> Result<Vec<String>, BundleError> {
         if self.paths.apps.is_none() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.snapshot().apps.keys().cloned().collect()
+        Ok(self.read_store()?.apps.keys().cloned().collect())
     }
 
     /// Removes `id`: its record and every app's consent and quarantine for it, in one write. Its digest

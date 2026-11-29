@@ -159,8 +159,9 @@ pub trait Backend {
     fn generation(&self) -> u64 {
         0
     }
-    /// Every installed plugin, with revocations already applied to `card.revocation`.
-    fn installed(&mut self) -> Vec<Plugin>;
+    /// Every installed plugin, with revocations already applied to `card.revocation`, or why the store could not be
+    /// read.
+    fn installed(&mut self) -> Result<Vec<Plugin>, String>;
     /// The catalogue, or why it could not be read.
     fn catalogue(&mut self) -> Result<Listing, CatalogueError>;
     /// Installs without enabling anything; returns the plugin id.

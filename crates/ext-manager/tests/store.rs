@@ -112,7 +112,7 @@ fn pc(version: &str) -> App {
 }
 
 fn enabled_apps(store: &mut StoreBackend) -> Vec<String> {
-    store.installed()[0].enabled.iter().map(|e| e.app.clone()).collect()
+    store.installed().unwrap()[0].enabled.iter().map(|e| e.app.clone()).collect()
 }
 
 fn assert_send<T: Send>() {}
@@ -131,7 +131,7 @@ fn install_from_the_catalogue_then_enable_for_one_app_only() {
     store.enable(ID, "photocraft", &["document.read".to_string()], false).unwrap();
     assert_eq!(enabled_apps(&mut store), vec!["photocraft"]);
     assert!(store.enable(ID, "effectcraft", &[], false).is_err());
-    assert_eq!(store.installed()[0].card.permissions[0].reason, "Reads the layer");
+    assert_eq!(store.installed().unwrap()[0].card.permissions[0].reason, "Reads the layer");
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn a_revoked_plugin_cannot_be_enabled() {
     store.install(Source::Catalogue(ID.to_string())).unwrap();
     world.publish(2, &["1.0.0"], &format!(r#"{{"id":"{ID}","severity":"block-new","reason":"withdrawn","date":"2026-11-27"}}"#));
     let mut later = world.open();
-    let plugin = later.installed().remove(0);
+    let plugin = later.installed().unwrap().remove(0);
     assert_eq!(plugin.card.revocation.unwrap().kind, RevocationKind::Block);
     assert!(later.enable(ID, "effectcraft", &["document.read".to_string()], false).is_err());
     assert_eq!(enabled_apps(&mut later), Vec::<String>::new());
@@ -158,15 +158,15 @@ fn update_then_rollback_returns_to_the_cached_version() {
     store.enable(ID, "effectcraft", &["document.read".to_string()], false).unwrap();
     world.publish(2, &["1.0.0", "2.0.0"], "");
     let mut later = world.open();
-    assert_eq!(later.installed()[0].update.as_deref(), Some("2.0.0"));
+    assert_eq!(later.installed().unwrap()[0].update.as_deref(), Some("2.0.0"));
     later.update(ID).unwrap();
-    let updated = later.installed().remove(0);
+    let updated = later.installed().unwrap().remove(0);
     assert_eq!(updated.card.version, "2.0.0");
     assert_eq!(updated.previous_version.as_deref(), Some("1.0.0"));
     assert_eq!(updated.enabled[0].version, "2.0.0");
     assert!(Path::new(world.suite.path()).join("downloads").join(ID).join("1.0.0.craftplugin").is_file());
     later.rollback(ID).unwrap();
-    assert_eq!(later.installed()[0].card.version, "1.0.0");
+    assert_eq!(later.installed().unwrap()[0].card.version, "1.0.0");
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn a_kept_download_that_no_longer_matches_the_catalogue_is_deleted_not_rolled_ba
     std::fs::write(&kept, swapped).unwrap();
     assert!(later.rollback(ID).is_err());
     assert!(!kept.exists());
-    assert_eq!(later.installed()[0].card.version, "2.0.0");
+    assert_eq!(later.installed().unwrap()[0].card.version, "2.0.0");
 }
 
 #[test]
@@ -193,16 +193,16 @@ fn enabling_files_that_changed_after_the_sheet_was_shown_is_refused() {
     world.publish(1, &["1.0.0"], "");
     let mut store = world.open();
     store.install(Source::Catalogue(ID.to_string())).unwrap();
-    let shown = store.installed()[0].digest.clone().unwrap();
+    let shown = store.installed().unwrap()[0].digest.clone().unwrap();
     std::fs::write(world.suite.path().join("plugins").join(ID).join(&shown).join("p.wasm"), b"swapped").unwrap();
     let grants = ["document.read".to_string()];
     assert!(store.enable_seen(ID, "effectcraft", &grants, false, Some(&shown)).is_err());
     let unbound = store.enable_seen(ID, "effectcraft", &grants, false, None).unwrap_err();
     assert_eq!(unbound, "the plugin's files could not be read, so it cannot be turned on; reinstall it");
     assert_eq!(enabled_apps(&mut store), Vec::<String>::new());
-    assert_eq!(store.installed()[0].digest, None, "a damaged folder offers no digest to approve");
+    assert_eq!(store.installed().unwrap()[0].digest, None, "a damaged folder offers no digest to approve");
     store.install(Source::Catalogue(ID.to_string())).unwrap();
-    assert_eq!(store.installed()[0].digest.as_deref(), Some(shown.as_str()), "reinstalling replaces the damaged copy");
+    assert_eq!(store.installed().unwrap()[0].digest.as_deref(), Some(shown.as_str()), "reinstalling replaces the damaged copy");
     store.enable_seen(ID, "effectcraft", &grants, false, Some(&shown)).unwrap();
     assert_eq!(enabled_apps(&mut store), vec!["effectcraft"]);
 }
@@ -222,7 +222,7 @@ fn an_expired_cached_catalogue_does_not_authorise_an_install() {
     assert!(store.catalogue().is_ok(), "the expired copy still shows offline");
     let refused = store.install(Source::Catalogue(ID.to_string())).unwrap_err();
     assert!(refused.contains("out of date"), "{refused}");
-    assert!(store.installed().is_empty());
+    assert!(store.installed().unwrap().is_empty());
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn every_change_rereads_the_cached_revocations_and_a_damaged_cache_refuses_it() 
 
 fn running_version(world: &World, app: &App) -> Option<String> {
     let registry = craft_ext_store::Registry::for_app(world.suite.path(), app);
-    let bundle = registry.bundle(ID)?;
+    let bundle = registry.bundle(ID).unwrap()?;
     registry.approved(&bundle).ok().map(|approved| approved.bundle.manifest.version)
 }
 
@@ -268,7 +268,7 @@ fn a_wider_update_waits_for_each_apps_approval_and_only_the_app_that_consents_mo
     world.publish(2, &["1.0.0", "3.0.0"], "");
     let mut later = world.open();
     later.update(ID).unwrap();
-    let waiting = later.installed().remove(0);
+    let waiting = later.installed().unwrap().remove(0);
     assert_eq!(waiting.card.version, "3.0.0", "the manager shows the update waiting for approval");
     assert_eq!(waiting.enabled.iter().map(|e| e.version.as_str()).collect::<Vec<_>>(), ["1.0.0", "1.0.0"]);
     assert_eq!(running_version(&world, &ec("1.0.0")).as_deref(), Some("1.0.0"));
@@ -285,16 +285,16 @@ fn a_wider_update_waits_for_each_apps_approval_and_only_the_app_that_consents_mo
     assert_eq!(running_version(&world, &ec("1.0.0")).as_deref(), Some("3.0.0"));
     assert_eq!(running_version(&world, &pc("1.0.0")).as_deref(), Some("1.0.0"), "an app without consent stays on its version");
     let photocraft = craft_ext_store::Registry::for_app(world.suite.path(), &pc("1.0.0"));
-    assert_eq!(photocraft.pending(ID).and_then(|b| b.folder_digest()), waiting.digest);
-    assert_eq!(photocraft.versions(ID).iter().map(|b| b.manifest.version.as_str()).collect::<Vec<_>>(), ["1.0.0", "3.0.0"]);
+    assert_eq!(photocraft.pending(ID).unwrap().and_then(|b| b.folder_digest()), waiting.digest);
+    assert_eq!(photocraft.versions(ID).unwrap().iter().map(|b| b.manifest.version.as_str()).collect::<Vec<_>>(), ["1.0.0", "3.0.0"]);
 
     later.rollback(ID).unwrap();
-    assert_eq!(later.installed()[0].card.version, "1.0.0", "the version an app still runs is the rollback target");
+    assert_eq!(later.installed().unwrap()[0].card.version, "1.0.0", "the version an app still runs is the rollback target");
     assert_eq!(running_version(&world, &ec("1.0.0")).as_deref(), Some("1.0.0"));
-    assert_eq!(photocraft.versions(ID).len(), 1, "the newer version nobody uses is collected");
+    assert_eq!(photocraft.versions(ID).unwrap().len(), 1, "the newer version nobody uses is collected");
 
     later.uninstall(ID).unwrap();
-    assert!(later.installed().is_empty());
+    assert!(later.installed().unwrap().is_empty());
     for app in [ec("1.0.0"), pc("1.0.0")] {
         assert_eq!(craft_ext_store::Registry::for_app(world.suite.path(), &app).consent(ID), None, "{}", app.id);
     }
@@ -311,7 +311,7 @@ fn compat_an_update_for_a_newer_app_keeps_the_installed_release_and_names_the_ve
     store.enable(ID, "effectcraft", &["document.read".to_string()], false).unwrap();
     world.publish_releases(2, &[("1.0.0", ""), ("2.0.0", r#""apps":{"effectcraft":">=0.10"}"#)]);
     let mut later = world.open_as(vec![ec("0.9.0")]);
-    let plugin = later.installed().remove(0);
+    let plugin = later.installed().unwrap().remove(0);
     assert_eq!(plugin.update, None);
     assert_eq!(plugin.card.held, Some(Held { version: "2.0.0".to_string(), reason: NEEDS_NEWER_EC.to_string() }));
     assert_eq!(later.catalogue().unwrap().cards[0].version, "1.0.0", "Discover offers the newest release this app runs");
@@ -322,7 +322,7 @@ fn compat_an_update_for_a_newer_app_keeps_the_installed_release_and_names_the_ve
     model.apply_sync(&mut later, Action::UpdateAll);
     assert_eq!(later.update(ID).unwrap_err(), format!("{ID} 2.0.0: {NEEDS_NEWER_EC}"));
     assert_eq!(running_version(&world, &ec("0.9.0")).as_deref(), Some("1.0.0"));
-    assert_eq!(later.installed()[0].card.version, "1.0.0");
+    assert_eq!(later.installed().unwrap()[0].card.version, "1.0.0");
 
     let file = world.dist.path().join("assets/glow-2.0.0.craftplugin");
     let refused = craft_ext_store::Registry::for_app(world.suite.path(), &ec("0.9.0")).install(&file).unwrap_err().to_string();
@@ -352,10 +352,10 @@ fn compat_in_the_launcher_an_update_moves_and_turns_on_only_the_apps_that_can_ru
     assert_eq!(running_version(&world, &pc("1.2.0")).as_deref(), Some("2.0.0"));
     assert_eq!(running_version(&world, &ec("0.9.0")).as_deref(), Some("1.0.0"), "an app that cannot run the update keeps its release");
     let effectcraft = craft_ext_store::Registry::for_app(world.suite.path(), &ec("0.9.0"));
-    assert!(effectcraft.pending(ID).is_none(), "it is not an update waiting for approval");
+    assert!(effectcraft.pending(ID).unwrap().is_none(), "it is not an update waiting for approval");
 
     later.disable(ID, "effectcraft").unwrap();
-    let plugin = later.installed().remove(0);
+    let plugin = later.installed().unwrap().remove(0);
     assert_eq!(plugin.cannot_run.get("effectcraft").map(String::as_str), Some(NEEDS_NEWER_EC));
     assert!(!plugin.cannot_run.contains_key("photocraft"));
     let mut model = Model::new(Scope::Suite { apps });
@@ -377,5 +377,5 @@ fn compat_a_release_for_a_newer_plugin_api_is_listed_with_its_reason_and_never_i
     let reason = format!("Built for a newer plugin API ({}; this app has {})", app.api + 1, app.api);
     assert_eq!(store.catalogue().unwrap().cards[0].incompatible.as_deref(), Some(reason.as_str()));
     assert_eq!(store.install(Source::Catalogue(ID.to_string())).unwrap_err(), format!("{ID} 1.0.0: {reason}"));
-    assert!(store.installed().is_empty());
+    assert!(store.installed().unwrap().is_empty());
 }

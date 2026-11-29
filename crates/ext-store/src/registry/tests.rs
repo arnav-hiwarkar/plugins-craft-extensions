@@ -40,12 +40,12 @@ fn a_plugin_installs_once_and_each_app_enables_it_on_its_own() {
     let suite = TempDir::new().unwrap();
     let source = bundle("1.0.0", &["clipboard"]);
     let (mut ec, mut pc) = apps(suite.path());
-    let before = ec.generation();
+    let before = ec.generation().unwrap();
     let installed = ec.install(source.path()).unwrap();
     assert_eq!(installed.dir, suite.path().join("plugins").join(GLOW).join(installed.digest().unwrap()));
-    assert!(ec.generation() > before);
+    assert!(ec.generation().unwrap() > before);
 
-    let seen: Vec<_> = pc.bundles().into_iter().flatten().map(|b| b.dir).collect();
+    let seen: Vec<_> = pc.bundles().unwrap().into_iter().flatten().map(|b| b.dir).collect();
     assert_eq!(seen, std::slice::from_ref(&installed.dir), "the other app sees the same install");
     assert_eq!(ec.grants(&installed), Err(Refusal::NotApproved), "an install enables nothing");
     assert_eq!(pc.grants(&installed), Err(Refusal::NotApproved));
@@ -56,7 +56,7 @@ fn a_plugin_installs_once_and_each_app_enables_it_on_its_own() {
     assert!(suite.path().join(STORE_FILE).is_file());
 
     pc.approve(&installed).unwrap();
-    assert_eq!(pc.app_ids(), ["effectcraft", "photocraft"]);
+    assert_eq!(pc.app_ids().unwrap(), ["effectcraft", "photocraft"]);
     ec.disable(GLOW).unwrap();
     assert_eq!(Registry::for_app(suite.path(), &known("effectcraft")).grants(&installed), Err(Refusal::Disabled));
     assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).grants(&installed), Ok(BTreeSet::from([Permission::Clipboard])));
@@ -118,7 +118,7 @@ fn revocations_refuse_install_enable_and_load_by_severity() {
 
     ec.set_revocations(vec![revocation(Severity::Advisory)]);
     let installed = ec.install(source.path()).unwrap();
-    assert_eq!(ec.revocation(&installed.manifest).unwrap().severity, Severity::Advisory);
+    assert_eq!(ec.revocation(&installed.manifest).unwrap().unwrap().severity, Severity::Advisory);
 
     ec.set_revocations(vec![revocation(Severity::BlockNew)]);
     assert!(matches!(ec.approve(&installed), Err(BundleError::Refused(_, Refusal::Revoked(Severity::BlockNew)))));
@@ -145,7 +145,7 @@ fn a_store_install_records_its_archive_digest_and_cannot_be_replaced_by_a_file()
     let sha = "ab".repeat(32);
     let installed = ec.install_from_store(bundle("1.0.0", &[]).path(), Origin::store(&sha, "alice")).unwrap();
     ec.approve(&installed).unwrap();
-    assert_eq!(ec.origin(GLOW), Some(Origin::store(&sha, "alice")));
+    assert_eq!(ec.origin(GLOW).unwrap(), Some(Origin::store(&sha, "alice")));
     assert!(matches!(ec.install(bundle("1.1.0", &[]).path()), Err(BundleError::WouldReplaceStorePackage(_))));
     let newer = ec.install_from_store(bundle("1.1.0", &[]).path(), Origin::store(&"cd".repeat(32), "alice")).unwrap();
 
@@ -155,12 +155,12 @@ fn a_store_install_records_its_archive_digest_and_cannot_be_replaced_by_a_file()
     assert!(matches!(ec.approve(&newer), Err(BundleError::Refused(_, Refusal::Revoked(Severity::Disable)))));
     let by_vendor = Revocation { id: None, versions: None, vendor: Some("alice".into()), ..revocation(Severity::Disable) };
     ec.set_revocations(vec![by_vendor]);
-    assert_eq!(ec.revocation(&installed.manifest).map(|r| r.severity), Some(Severity::Disable));
+    assert_eq!(ec.revocation(&installed.manifest).unwrap().map(|r| r.severity), Some(Severity::Disable));
     assert_eq!(ec.grants(&installed), Err(Refusal::Revoked(Severity::Disable)));
 
     ec.set_revocations(Vec::new());
     ec.uninstall(GLOW).unwrap();
-    assert_eq!(ec.origin(GLOW), None);
+    assert_eq!(ec.origin(GLOW).unwrap(), None);
     assert!(ec.install(bundle("1.0.0", &[]).path()).is_ok(), "after removal a file may use the id");
 }
 
@@ -220,12 +220,12 @@ fn leftovers(registry: &Registry) -> Vec<String> {
 }
 
 fn digests(registry: &Registry) -> Vec<String> {
-    registry.versions(GLOW).iter().map(|b| b.folder_digest().unwrap()).collect()
+    registry.versions(GLOW).unwrap().iter().map(|b| b.folder_digest().unwrap()).collect()
 }
 
 fn loaded(suite: &Path, app: &str) -> (String, Result<BTreeSet<Permission>, Refusal>) {
     let registry = Registry::for_app(suite, &known(app));
-    let bundle = registry.bundle(GLOW).unwrap();
+    let bundle = registry.bundle(GLOW).unwrap().unwrap();
     let grants = registry.approved(&bundle).map(|approved| approved.grants);
     (bundle.manifest.version, grants)
 }
@@ -247,9 +247,9 @@ fn installs_from_two_apps_at_once_both_finish_and_leave_no_staging_behind() {
         }
     });
     let registry = Registry::for_app(suite.path(), &known("effectcraft"));
-    assert_eq!(registry.bundles().len(), 1);
-    assert_eq!(registry.versions(GLOW).len(), 1, "the same bytes installed twice are one folder");
-    assert_eq!(registry.origin(GLOW), Some(Origin::file()));
+    assert_eq!(registry.bundles().unwrap().len(), 1);
+    assert_eq!(registry.versions(GLOW).unwrap().len(), 1, "the same bytes installed twice are one folder");
+    assert_eq!(registry.origin(GLOW).unwrap(), Some(Origin::file()));
     assert_eq!(leftovers(&registry), Vec::<String>::new());
 }
 
@@ -263,20 +263,20 @@ fn a_wider_update_moves_only_the_app_that_consents_and_the_other_keeps_its_versi
     let wider = ec.install(bundle("1.1.0", &["files.read"]).path()).unwrap();
     assert_eq!(ec.rebind(GLOW).unwrap(), Vec::<String>::new(), "nobody's consent covers a wider update");
     for app in ["effectcraft", "photocraft"] {
-        assert_eq!(Registry::for_app(suite.path(), &known(app)).pending(GLOW).map(|b| b.dir), Some(wider.dir.clone()), "{app}");
+        assert_eq!(Registry::for_app(suite.path(), &known(app)).pending(GLOW).unwrap().map(|b| b.dir), Some(wider.dir.clone()), "{app}");
         assert_eq!(loaded(suite.path(), app), ("1.0.0".into(), Ok(BTreeSet::new())), "{app}");
     }
 
     Registry::for_app(suite.path(), &known("effectcraft")).approve(&wider).unwrap();
     assert_eq!(loaded(suite.path(), "effectcraft"), ("1.1.0".into(), Ok(BTreeSet::from([Permission::FilesRead]))));
     assert_eq!(loaded(suite.path(), "photocraft"), ("1.0.0".into(), Ok(BTreeSet::new())), "the app that did not consent stays");
-    assert!(Registry::for_app(suite.path(), &known("effectcraft")).pending(GLOW).is_none());
-    assert!(Registry::for_app(suite.path(), &known("photocraft")).pending(GLOW).is_some());
+    assert!(Registry::for_app(suite.path(), &known("effectcraft")).pending(GLOW).unwrap().is_none());
+    assert!(Registry::for_app(suite.path(), &known("photocraft")).pending(GLOW).unwrap().is_some());
 
     let covered = ec.install(bundle("1.2.0", &["files.read"]).path()).unwrap();
     assert_eq!(ec.rebind(GLOW).unwrap(), ["effectcraft"]);
     assert_eq!(loaded(suite.path(), "effectcraft").0, "1.2.0");
-    assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).pending(GLOW).map(|b| b.dir), Some(covered.dir.clone()));
+    assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).pending(GLOW).unwrap().map(|b| b.dir), Some(covered.dir.clone()));
     assert_eq!(loaded(suite.path(), "photocraft"), ("1.0.0".into(), Ok(BTreeSet::new())));
     assert!(!wider.dir.exists(), "a version no app names, leases or is offered is collected");
     assert_eq!(digests(&ec), [first.folder_digest().unwrap(), covered.folder_digest().unwrap()]);
@@ -300,7 +300,7 @@ fn concurrent_approvals_and_installs_never_load_bytes_that_were_not_approved() {
         let approvals = scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 let mut registry = Registry::for_app(suite.path(), &known("effectcraft"));
-                let Some(current) = registry.current(GLOW) else { continue };
+                let Some(current) = registry.current(GLOW).unwrap() else { continue };
                 let digest = current.folder_digest().unwrap();
                 shown.lock().unwrap().insert(digest.clone());
                 let _ = registry.approve_digest(&current, &digest);
@@ -309,7 +309,7 @@ fn concurrent_approvals_and_installs_never_load_bytes_that_were_not_approved() {
         let mut loads = 0;
         while !installs.is_finished() || loads == 0 {
             let registry = Registry::for_app(suite.path(), &known("effectcraft"));
-            let Some(bundle) = registry.bundle(GLOW) else { continue };
+            let Some(bundle) = registry.bundle(GLOW).unwrap() else { continue };
             if let Ok(approved) = registry.approved(&bundle) {
                 assert!(shown.lock().unwrap().contains(&approved.digest), "loaded {:.12}, which was never approved", approved.digest);
                 assert_eq!(approved.bundle.digest().unwrap(), approved.digest, "a leased folder keeps its bytes");
@@ -368,7 +368,7 @@ fn a_crash_before_the_publishing_rename_leaves_only_temporary_garbage() {
     let reopened = Registry::for_app(suite.path(), &known("photocraft"));
     assert_eq!(leftovers(&reopened), Vec::<String>::new(), "opening deletes what a crashed install left in .tmp");
     assert_eq!(digests(&reopened), [first.folder_digest().unwrap()]);
-    assert_eq!(reopened.current(GLOW).map(|b| b.dir), Some(first.dir.clone()));
+    assert_eq!(reopened.current(GLOW).unwrap().map(|b| b.dir), Some(first.dir.clone()));
     assert_eq!(loaded(suite.path(), "effectcraft"), ("1.0.0".into(), Ok(BTreeSet::new())));
 }
 
@@ -384,8 +384,8 @@ fn uninstall_clears_every_apps_consent_and_collects_once_the_last_lease_ends() {
     for app in ["effectcraft", "photocraft"] {
         let registry = Registry::for_app(suite.path(), &known(app));
         assert_eq!(registry.consent(GLOW), None, "{app}");
-        assert!(registry.bundles().is_empty(), "{app}");
-        assert!(registry.bundle(GLOW).is_none(), "{app}");
+        assert!(registry.bundles().unwrap().is_empty(), "{app}");
+        assert!(registry.bundle(GLOW).unwrap().is_none(), "{app}");
     }
     assert!(installed.dir.is_dir(), "the running app keeps its files");
     drop(running);
@@ -420,8 +420,8 @@ fn the_same_bytes_from_a_file_and_from_the_store_keep_both_origins_for_revocatio
     let sha = "ab".repeat(32);
     let again = ec.install_from_store(source.path(), Origin::store(&sha, "alice")).unwrap();
     assert_eq!(again.dir, installed.dir);
-    assert_eq!(ec.origins(GLOW), [Origin::file(), Origin::store(&sha, "alice")]);
-    assert_eq!(ec.origin(GLOW), Some(Origin::store(&sha, "alice")));
+    assert_eq!(ec.origins(GLOW).unwrap(), [Origin::file(), Origin::store(&sha, "alice")]);
+    assert_eq!(ec.origin(GLOW).unwrap(), Some(Origin::store(&sha, "alice")));
     assert_eq!(installed.digest().unwrap(), installed.folder_digest().unwrap(), "origins live outside the digest");
 
     let by_vendor = Revocation { id: None, versions: None, vendor: Some("alice".into()), ..revocation(Severity::Disable) };
@@ -465,7 +465,7 @@ fn a_folder_published_before_a_crash_stopped_its_metadata_write_is_never_offered
     copy_dir(source.path(), &orphan).unwrap();
 
     let reopened = Registry::for_app(suite.path(), &known("photocraft"));
-    assert_eq!(reopened.current(GLOW).map(|b| b.dir), Some(first.dir.clone()), "no metadata names the orphan");
+    assert_eq!(reopened.current(GLOW).unwrap().map(|b| b.dir), Some(first.dir.clone()), "no metadata names the orphan");
     assert_eq!(digests(&reopened), [first.folder_digest().unwrap()]);
     assert!(matches!(reopened.version(GLOW, &digest), Err(BundleError::NotInstalled(_))));
     let mut later = Registry::for_app(suite.path(), &known("photocraft"));
@@ -541,13 +541,13 @@ fn the_mutable_one_folder_layout_converts_once_into_the_store() {
     std::fs::write(suite.path().join(GENERATION_FILE), b"5").unwrap();
 
     let ec = Registry::for_app(suite.path(), &known("effectcraft"));
-    let converted = ec.bundle(GLOW).unwrap();
+    let converted = ec.bundle(GLOW).unwrap().unwrap();
     assert_eq!(converted.dir, plugins.join(GLOW).join(&digest));
     assert_eq!(ec.grants(&converted), Ok(BTreeSet::from([Permission::Clipboard])), "the consent still names the same bytes");
     assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).grants(&converted), Err(Refusal::Quarantined("it crashed".into())));
-    assert_eq!(ec.origins(GLOW), [Origin::store(&sha, "alice")]);
-    assert_eq!(ec.current(other).map(|b| b.manifest.version), Some("2.0.0".into()), "a conversion cut short finishes");
-    assert!(ec.generation() > 5);
+    assert_eq!(ec.origins(GLOW).unwrap(), [Origin::store(&sha, "alice")]);
+    assert_eq!(ec.current(other).unwrap().map(|b| b.manifest.version), Some("2.0.0".into()), "a conversion cut short finishes");
+    assert!(ec.generation().unwrap() > 5);
     assert_eq!(leftovers(&ec), Vec::<String>::new());
     for app in ["effectcraft", "photocraft"] {
         assert!(!suite.path().join(APPS_DIR).join(app).join(OLD_STATE_FILE).exists(), "{app}");
@@ -579,15 +579,15 @@ fn the_per_app_state_and_marker_file_layout_converts_once_into_the_store() {
     copy_dir(leftover.path(), &plugins.join(gone).join(digest(&leftover))).unwrap();
 
     let ec = Registry::for_app(suite.path(), &known("effectcraft"));
-    assert!(ec.current(gone).is_none(), "an uninstalled folder without .current is not brought back");
-    assert_eq!(ec.current(GLOW).and_then(|b| b.folder_digest()), Some(first.clone()), "the old .current is kept");
+    assert!(ec.current(gone).unwrap().is_none(), "an uninstalled folder without .current is not brought back");
+    assert_eq!(ec.current(GLOW).unwrap().and_then(|b| b.folder_digest()), Some(first.clone()), "the old .current is kept");
     assert_eq!(digests(&ec), [first, second.clone()]);
-    assert_eq!(ec.bundle(GLOW).and_then(|b| b.folder_digest()), Some(second), "the app keeps the version it approved");
-    assert_eq!(ec.origins(GLOW), [Origin::file(), Origin::store(&sha, "alice")]);
+    assert_eq!(ec.bundle(GLOW).unwrap().and_then(|b| b.folder_digest()), Some(second), "the app keeps the version it approved");
+    assert_eq!(ec.origins(GLOW).unwrap(), [Origin::file(), Origin::store(&sha, "alice")]);
     assert!(!plugins.join(GLOW).join(OLD_CURRENT_FILE).exists());
     assert!(!plugins.join(GLOW).join(OLD_INTENT_FILE).exists(), "an old intent is dropped, not replayed");
     assert!(!dir.join(OLD_STATE_FILE).exists());
-    assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).bundles().len(), 1);
+    assert_eq!(Registry::for_app(suite.path(), &known("photocraft")).bundles().unwrap().len(), 1);
 }
 
 #[test]
@@ -601,10 +601,13 @@ fn a_first_install_that_stopped_after_publishing_leaves_an_orphan_and_never_trig
     copy_dir(source.path(), &orphan).unwrap();
 
     let reopened = Registry::for_app(suite.path(), &known("effectcraft"));
-    assert!(reopened.bundles().is_empty(), "a published folder the store never recorded is not adopted");
+    assert!(reopened.bundles().unwrap().is_empty(), "a published folder the store never recorded is not adopted");
     let fresh = TempDir::new().unwrap();
     copy_dir(source.path(), &fresh.path().join("plugins").join(GLOW).join(orphan.file_name().unwrap())).unwrap();
-    assert!(Registry::for_app(fresh.path(), &known("effectcraft")).bundles().is_empty(), "bare digest folders are no evidence of an old layout");
+    assert!(
+        Registry::for_app(fresh.path(), &known("effectcraft")).bundles().unwrap().is_empty(),
+        "bare digest folders are no evidence of an old layout"
+    );
     assert!(!fresh.path().join(STORE_FILE).exists());
 
     let mut other = bundle("1.0.0", &[]);
@@ -614,7 +617,7 @@ fn a_first_install_that_stopped_after_publishing_leaves_an_orphan_and_never_trig
     assert!(!orphan.exists(), "the next change collects it");
     other = bundle("1.0.0", &[]);
     let installed = ec.install(other.path()).unwrap();
-    assert_eq!(ec.origins(GLOW), [Origin::file()]);
+    assert_eq!(ec.origins(GLOW).unwrap(), [Origin::file()]);
     assert!(installed.installation().is_some());
 }
 
@@ -639,7 +642,7 @@ fn a_conversion_that_fails_writes_no_store_and_keeps_the_old_files() {
 
     std::fs::write(&state, serde_json::json!({GLOW: old_consent(&digest, None)}).to_string()).unwrap();
     let ec = Registry::for_app(suite.path(), &known("effectcraft"));
-    let converted = ec.bundle(GLOW).unwrap();
+    let converted = ec.bundle(GLOW).unwrap().unwrap();
     assert_eq!(converted.dir, plugins.join(GLOW).join(&digest));
     assert_eq!(ec.grants(&converted), Ok(BTreeSet::from([Permission::Clipboard])), "the rerun reuses the copy");
     assert!(!state.exists());
@@ -714,7 +717,7 @@ fn a_folder_the_conversion_cannot_list_stops_it_before_anything_is_committed() {
     assert!(plugins.join(GLOW).join(MANIFEST_FILE).is_file());
 
     let ec = Registry::for_app(suite.path(), &known("effectcraft"));
-    assert_eq!(ec.grants(&ec.bundle(GLOW).unwrap()), Ok(BTreeSet::from([Permission::Clipboard])), "the consent was not lost");
+    assert_eq!(ec.grants(&ec.bundle(GLOW).unwrap().unwrap()), Ok(BTreeSet::from([Permission::Clipboard])), "the consent was not lost");
 }
 
 #[test]
@@ -731,7 +734,7 @@ fn two_recoveries_at_once_quarantine_a_crashed_run_once() {
         runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
     });
     assert_eq!(found, [GLOW], "the marker is counted once");
-    assert_eq!(Registry::for_app(suite.path(), &known("effectcraft")).snapshot().quarantined.len(), 1);
+    assert_eq!(Registry::for_app(suite.path(), &known("effectcraft")).read_store().unwrap().quarantined.len(), 1);
 
     let mut stopped = Registry::for_app(suite.path(), &known("effectcraft"));
     stopped.mark_running(&BTreeMap::from([(GLOW.to_string(), installed.folder_digest().unwrap())])).unwrap();
@@ -798,7 +801,7 @@ fn rollback_never_makes_current_a_release_no_app_in_scope_runs() {
     let current = newer.install(made_for("2.0.0", ">=0.10").path()).unwrap();
     let refused = newer.roll_back(GLOW, &old.digest().unwrap()).unwrap_err();
     assert!(matches!(&refused, BundleError::Refused(_, Refusal::Incompatible(_))), "{refused}");
-    assert_eq!(newer.current(GLOW).map(|b| b.dir), Some(current.dir));
+    assert_eq!(newer.current(GLOW).unwrap().map(|b| b.dir), Some(current.dir));
 }
 
 #[test]
@@ -812,13 +815,13 @@ fn a_stale_update_neither_replaces_a_newer_install_nor_reinstalls_after_removal(
 
     let stale = ec.update_from_store(bundle("2.0.0", &[]).path(), origin.clone(), &installation).unwrap_err();
     assert!(matches!(&stale, BundleError::Refused(_, Refusal::Changed(_))), "{stale}");
-    assert_eq!(ec.current(GLOW).map(|b| b.dir), Some(newest.dir));
+    assert_eq!(ec.current(GLOW).unwrap().map(|b| b.dir), Some(newest.dir));
     assert!(ec.update_from_store(bundle("4.0.0", &[]).path(), origin.clone(), &installation).is_ok());
 
     ec.uninstall(GLOW).unwrap();
     let removed = ec.update_from_store(bundle("5.0.0", &[]).path(), origin, &installation).unwrap_err();
     assert!(matches!(&removed, BundleError::NotInstalled(_)), "{removed}");
-    assert!(ec.current(GLOW).is_none());
+    assert!(ec.current(GLOW).unwrap().is_none());
 }
 
 #[test]
@@ -826,12 +829,12 @@ fn try_bundles_fails_on_a_malformed_store() {
     let legacy = TempDir::new().unwrap();
     let mut single = Registry::open(legacy.path(), &known("effectcraft"));
     single.install(bundle("1.0.0", &[]).path()).unwrap();
-    assert_eq!(single.try_bundles().unwrap().len(), 1);
+    assert_eq!(single.bundles().unwrap().len(), 1);
 
     std::fs::write(legacy.path().join(STORE_FILE), b"{ not json").unwrap();
-    assert!(Registry::open(legacy.path(), &known("effectcraft")).try_bundles().is_err());
+    assert!(Registry::open(legacy.path(), &known("effectcraft")).bundles().is_err());
     std::fs::remove_file(legacy.path().join(STORE_FILE)).unwrap();
-    assert!(Registry::open(legacy.path(), &known("effectcraft")).try_bundles().is_err(), "a store that existed and is gone is not empty");
+    assert!(Registry::open(legacy.path(), &known("effectcraft")).bundles().is_err(), "a store that existed and is gone is not empty");
 }
 
 #[test]
@@ -868,13 +871,32 @@ fn import_keeps_catalogue_origin_for_updates() {
     let (mut ec, _) = apps(suite.path());
 
     ec.import_release(&old, GLOW).unwrap();
-    assert_eq!(ec.origin(GLOW), Some(Origin::store(&sha, "alice")));
+    assert_eq!(ec.origin(GLOW).unwrap(), Some(Origin::store(&sha, "alice")));
     assert!(matches!(ec.install(bundle("1.1.0", &[]).path()), Err(BundleError::WouldReplaceStorePackage(_))));
     ec.import_release(&old, GLOW).unwrap();
-    assert_eq!(ec.origins(GLOW), [Origin::store(&sha, "alice")], "importing again adds nothing");
+    assert_eq!(ec.origins(GLOW).unwrap(), [Origin::store(&sha, "alice")], "importing again adds nothing");
 
     let other = TempDir::new().unwrap();
     let mut changed = Registry::for_app(other.path(), &known("effectcraft"));
     changed.install(bundle("2.0.0", &[]).path()).unwrap();
     assert!(matches!(changed.import_release(&old, GLOW), Err(BundleError::Rejected(_))));
+}
+
+#[test]
+fn a_corrupt_store_file_is_an_error_not_an_empty_store() {
+    let suite = TempDir::new().unwrap();
+    let source = bundle("1.0.0", &[]);
+    let (mut ec, _) = apps(suite.path());
+    let installed = ec.install(source.path()).unwrap();
+    ec.approve(&installed).unwrap();
+    let store = suite.path().join(STORE_FILE);
+    std::fs::write(&store, "{").unwrap();
+
+    let mut reopened = Registry::for_app(suite.path(), &known("effectcraft"));
+    assert!(reopened.bundles().is_err() && reopened.app_ids().is_err() && reopened.generation().is_err());
+    assert!(reopened.current(GLOW).is_err() && reopened.bundle(GLOW).is_err() && reopened.pending(GLOW).is_err());
+    assert!(reopened.versions(GLOW).is_err() && reopened.origins(GLOW).is_err() && reopened.revocation_of(&installed).is_err());
+    assert!(reopened.install(source.path()).is_err() && reopened.uninstall(GLOW).is_err());
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), "{", "nothing rewrites it");
+    assert!(installed.dir.is_dir(), "nothing is retired");
 }

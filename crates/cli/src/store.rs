@@ -316,16 +316,18 @@ fn installed(bundle: &craft_ext_store::Bundle, from: &str) -> String {
 fn list(a: &Args<'_>) -> Outcome {
     let registry = a.registry()?;
     let mut lines = Vec::new();
-    for bundle in registry.bundles() {
+    for bundle in registry.bundles().map_err(|e| e.to_string())? {
         let bundle = bundle.map_err(|e| e.to_string())?;
         let id = &bundle.manifest.id;
         let state = match registry.grants(&bundle) {
             Ok(_) => "enabled".to_string(),
             Err(refusal) => format!("off: {refusal}"),
         };
-        let source = if registry.origin(id).is_some_and(|o| o.source == Source::Store) { "store" } else { "file" };
-        let waiting = registry.pending(id).map(|newer| format!(", {} waiting for approval", newer.manifest.version)).unwrap_or_default();
-        let current = registry.current(id);
+        let origin = registry.origin(id).map_err(|e| e.to_string())?;
+        let source = if origin.is_some_and(|o| o.source == Source::Store) { "store" } else { "file" };
+        let pending = registry.pending(id).map_err(|e| e.to_string())?;
+        let waiting = pending.map(|newer| format!(", {} waiting for approval", newer.manifest.version)).unwrap_or_default();
+        let current = registry.current(id).map_err(|e| e.to_string())?;
         let digest = current.as_ref().and_then(craft_ext_store::Bundle::folder_digest).unwrap_or_default();
         let newer = current.filter(|current| current.manifest.version != bundle.manifest.version);
         let of = newer.map(|current| format!(" of {}", current.manifest.version)).unwrap_or_default();
@@ -335,7 +337,7 @@ fn list(a: &Args<'_>) -> Outcome {
 }
 
 fn find(registry: &Registry, id: &str) -> Result<craft_ext_store::Bundle, String> {
-    registry.current(id).ok_or_else(|| format!("{id} is not installed"))
+    registry.current(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("{id} is not installed"))
 }
 
 fn now() -> u64 {
