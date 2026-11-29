@@ -100,6 +100,7 @@ pub struct PluginGpu {
     dummy_texture: wgpu::TextureView,
     dummy_buffer: wgpu::Buffer,
     shaders: Mutex<shaders::Shaders>,
+    stopped: guard::Stopped,
 }
 
 impl PluginGpu {
@@ -173,6 +174,7 @@ impl PluginGpu {
             dummy_texture: dummy.create_view(&Default::default()),
             dummy_buffer,
             shaders: Mutex::default(),
+            stopped: guard::Stopped::default(),
         }
     }
 

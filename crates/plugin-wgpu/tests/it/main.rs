@@ -278,6 +278,26 @@ fn loop_cap_declines() {
 }
 
 #[test]
+fn two_plugin_gpus_keep_their_own_stopped_shaders() {
+    let Some(gpu) = device() else { return };
+    let stopping = PluginGpu::new(&gpu.device, &gpu.queue).expect("the executor builds");
+    let other = PluginGpu::new(&gpu.device, &gpu.queue).expect("the executor builds");
+    let (input, _) = source(&gpu);
+    let program = program(Plan::new().pass(PlanPass::new("spin", PlanImage::Source, PlanImage::Output)));
+    let effect = EffectKey { id: "test.spin", revision: 1, wgsl: SPIN };
+    let (rec, ran) = run(&gpu, &stopping, effect, &program, &input);
+    let Ran::Done { flag, .. } = ran else { panic!("the first frame records") };
+    gpu.queue.submit([rec.encoder.finish()]);
+    flag.submitted();
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("the device finishes");
+    assert!(!flag.clean(), "the endless loop raised its flag");
+    let (_, ran) = run(&gpu, &stopping, effect, &program, &input);
+    assert!(matches!(ran, Ran::Stopped(_)), "the executor that saw the loop turns the shader away");
+    let (_, ran) = run(&gpu, &other, effect, &program, &input);
+    assert!(matches!(ran, Ran::Done { .. }), "another executor still runs it");
+}
+
+#[test]
 fn compile_errors_quote_lines_of_the_plugin_source() {
     let Some(gpu) = device() else { return };
     let executor = PluginGpu::new(&gpu.device, &gpu.queue).expect("the executor builds");

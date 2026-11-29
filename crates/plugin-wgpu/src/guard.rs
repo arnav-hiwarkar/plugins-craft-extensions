@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use naga::{
     AddressSpace, AtomicFunction, BinaryOperator, Block, Expression, Function, GlobalVariable, Handle, Literal, MemoryDecorations, Module, Range,
@@ -16,7 +16,14 @@ const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
 const FAILED: u8 = 3;
 
-static STOPPED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+#[derive(Clone, Default)]
+pub(crate) struct Stopped(Arc<Mutex<BTreeSet<u64>>>);
+
+impl Stopped {
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 pub(crate) fn layouts(device: &wgpu::Device, kernels: &wgpu::BindGroupLayout) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     let flag = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -42,6 +49,7 @@ pub(crate) fn layouts(device: &wgpu::Device, kernels: &wgpu::BindGroupLayout) ->
 
 pub(crate) struct ShaderGuard {
     digest: u64,
+    stopped: Stopped,
     flag: wgpu::Buffer,
     pub bind: wgpu::BindGroup,
 }
@@ -50,6 +58,7 @@ pub(crate) struct ShaderGuard {
 /// submitting the encoder it was recorded on, then [`LoopFlag::clean`] once it is no longer pending.
 pub struct LoopFlag {
     digest: u64,
+    stopped: Stopped,
     staging: wgpu::Buffer,
     state: Arc<AtomicU8>,
 }
@@ -60,27 +69,23 @@ pub(crate) fn digest(wgsl: &str) -> u64 {
     hasher.finish()
 }
 
-fn stopped() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
-    STOPPED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn flag_buffer(device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some("plugin loop guard"), size: 4, usage, mapped_at_creation: false })
 }
 
 impl ShaderGuard {
-    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, digest: u64) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, digest: u64, stopped: Stopped) -> Self {
         let flag = flag_buffer(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("plugin loop guard"),
             layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: flag.as_entire_binding() }],
         });
-        ShaderGuard { digest, flag, bind }
+        ShaderGuard { digest, stopped, flag, bind }
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
-        match stopped().contains(&self.digest) {
+        match self.stopped.lock().contains(&self.digest) {
             true => Err(format!(
                 "a loop in this shader ran past {LOOP_LIMIT} iterations in one invocation, so its GPU kernels are turned off and the effect renders on the CPU until the WGSL changes; bound every loop"
             )),
@@ -91,7 +96,7 @@ impl ShaderGuard {
     pub(crate) fn copy(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> LoopFlag {
         let staging = flag_buffer(device, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         encoder.copy_buffer_to_buffer(&self.flag, 0, &staging, 0, 4);
-        LoopFlag { digest: self.digest, staging, state: Arc::new(AtomicU8::new(IDLE)) }
+        LoopFlag { digest: self.digest, stopped: self.stopped.clone(), staging, state: Arc::new(AtomicU8::new(IDLE)) }
     }
 }
 
@@ -111,14 +116,15 @@ impl LoopFlag {
     }
 
     /// `true` when the flag arrived clear and the shader was never stopped. A raised flag stops
-    /// the shader, so later frames are declined until its WGSL changes.
+    /// the shader on the executor that recorded it, so its later frames are declined until the
+    /// WGSL changes.
     pub fn clean(self) -> bool {
         if self.state.load(Ordering::Acquire) != MAPPED {
             return false;
         }
         let raised = self.staging.slice(..).get_mapped_range().is_ok_and(|view| view.first().is_some_and(|byte| *byte != 0));
         self.staging.unmap();
-        let mut stopped = stopped();
+        let mut stopped = self.stopped.lock();
         if raised {
             stopped.insert(self.digest);
         }
