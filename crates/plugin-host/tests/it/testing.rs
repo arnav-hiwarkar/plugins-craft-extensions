@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 
+use craft_plugin::doc::LayerKind;
+use craft_plugin::doc_core::{self, DocEdit, DocInfo, DocOp, DocRead, DocValue, NodeRef};
 use craft_plugin::{
-    Camera, Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Scene, Shape, ToolEventKind, UiEventKind, Value,
+    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, Invoke, LayerPlacement, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace,
+    Param, Place, Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
 };
-use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
-use craft_plugin_host::{AuxPlanes, Bundle, PluginError};
+use craft_plugin_host::testing::{FakeDoc, Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
+use craft_plugin_host::{AuxPlanes, Bundle, PluginError, Samples};
 
 use super::{Kind, bundle};
 
@@ -522,6 +525,210 @@ fn a_16_mib_value_is_stored_and_a_larger_one_is_refused_with_its_size() {
     let refused = write((16 << 20) + 1).unwrap_err();
     assert!(refused.contains("16777217 bytes") && refused.contains("at most 16384 KiB"), "{refused}");
     assert_eq!(plugin.data(Place::Project, "track").map(|value| value.len()), Some(MAX_DATA_VALUE));
+}
+
+struct Ahead;
+
+impl Effect for Ahead {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("ahead", "Ahead", "Probe").param(Param::slider("x", "X", 10.0, 0.0..=100.0)).reads_param_history()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        let x = |time: f64| cx.at(time).map_or(-1.0, |then| then.f("x") as f32);
+        let history = cx.param_history().map_or(-1.0, |history| history as f32);
+        frame.pixels[0] = [x(1.0), x(2.0), cx.f("x") as f32, history];
+        Ok(())
+    }
+}
+
+fn ahead() -> TestPlugin {
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.ahead", "name": "Ahead", "version": "1.0.0", "api": 3, "entry": {"wasm": "ahead.wasm"}}"#)
+            .unwrap();
+    TestPlugin::with_manifest(manifest, craft_plugin::Plugin::new().effect(Ahead)).unwrap()
+}
+
+#[test]
+fn an_effect_reading_params_at_another_time_sees_the_keyed_value() {
+    let plugin = ahead();
+    let still = plugin.render("ahead").size(1, 1).float().set("x", 5.0);
+    assert_eq!(still.run().unwrap().at(0, 0)[..3], [5.0, 5.0, 5.0], "without keys every time reads the same");
+    let keyed = still.clone().params_at(|time| json!({"x": time * 30.0}));
+    assert_eq!(keyed.run().unwrap().at(0, 0)[..3], [30.0, 60.0, 5.0]);
+    let unknown = still.params_at(|_| json!({"y": 1.0})).run().unwrap_err();
+    assert!(unknown.contains("no parameter `y`"), "{unknown}");
+}
+
+#[test]
+fn a_render_with_no_param_history_reaches_the_plugin_as_none() {
+    let plugin = ahead();
+    let render = plugin.render("ahead").size(1, 1).float();
+    let history = |render: craft_plugin_host::testing::Render| render.run().unwrap().at(0, 0)[3];
+    assert_eq!(history(render.clone().history(Some(7))), 7.0);
+    assert_eq!(history(render.clone()), 0.0);
+    assert_eq!(history(render.history(None)), -1.0);
+}
+
+fn heard() -> craft_plugin::Result<Vec<f32>> {
+    Ok(host::audio(AudioRequest { start: 0.0, duration: 1.0, rate: 48_000, ..Default::default() })?.samples)
+}
+
+struct Meter;
+
+impl Effect for Meter {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("meter", "Meter", "Probe")
+    }
+
+    fn render(&self, _cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        frame.pixels[0][0] = heard()?.len() as f32;
+        Ok(())
+    }
+}
+
+fn listener() -> TestPlugin {
+    let manifest = craft_plugin::Manifest::parse(
+        r#"{"id": "test.listener", "name": "Listener", "version": "1.0.0", "api": 3, "entry": {"wasm": "listener.wasm"}, "permissions": ["document.read"]}"#,
+    )
+    .unwrap();
+    let plugin = craft_plugin::Plugin::new().effect(Meter).command_on("listen", "Listen", |_| Ok(heard()?.len()));
+    TestPlugin::with_manifest(manifest, plugin).unwrap()
+}
+
+fn tone(request: &AudioRequest) -> Result<Samples, String> {
+    let samples = vec![0.25; (request.duration * f64::from(request.rate)) as usize * 2];
+    Ok(Samples { channels: 2, rate: request.rate, samples })
+}
+
+#[test]
+fn a_command_reads_the_audio_the_test_supplies() {
+    let plugin = listener();
+    let silent = plugin.command("listen").unwrap_err();
+    assert!(silent.contains("audio is not available here"), "{silent}");
+    let (asked, requests) = std::sync::mpsc::channel();
+    plugin.audio(move |request| {
+        asked.send(request.clone()).map_err(|error| error.to_string())?;
+        tone(request)
+    });
+    let counted = plugin.run("listen", Default::default()).unwrap();
+    assert_eq!(counted, json!(96_000));
+    let request = requests.try_recv().unwrap();
+    assert_eq!((request.start, request.duration, request.rate, request.layer), (0.0, 1.0, 48_000, None));
+}
+
+#[test]
+fn a_render_that_asks_for_audio_is_refused_as_the_app_refuses_it() {
+    let plugin = listener();
+    plugin.audio(tone);
+    let refused = plugin.render("meter").size(1, 1).run().unwrap_err();
+    assert!(refused.contains("cannot read audio while it renders"), "{refused}");
+}
+
+struct Pinned;
+
+impl Effect for Pinned {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("pinned", "Pinned", "Probe")
+            .param(Param::layer("target", "Target"))
+            .param(Param::layer("other", "Other"))
+            .reads([Read::Scene, Read::OtherFrames])
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        let left = |placed: craft_plugin::Result<LayerPlacement>| placed.map_or(-1.0, |placed| placed.apply([0.0; 3])[0] as f32);
+        frame.pixels[0] = [left(cx.placement("target")), left(cx.placement_at("target", 3.0)), left(cx.placement("other")), 1.0];
+        Ok(())
+    }
+}
+
+fn pinned() -> TestPlugin {
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.pinned", "name": "Pinned", "version": "1.0.0", "api": 3, "entry": {"wasm": "pinned.wasm"}}"#)
+            .unwrap();
+    TestPlugin::with_manifest(manifest, craft_plugin::Plugin::new().effect(Pinned)).unwrap()
+}
+
+fn placed_at(left: f64) -> LayerPlacement {
+    let matrix = [[1.0, 0.0, 0.0, left], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    LayerPlacement { matrix, opacity: 1.0, size: [4.0, 4.0] }
+}
+
+#[test]
+fn an_effect_reads_the_placement_the_test_gives_its_layer_param() {
+    let plugin = pinned();
+    let render = plugin.render("pinned").size(1, 1).float().placement("target", placed_at(12.0)).placement("other", placed_at(7.0));
+    assert_eq!(render.run().unwrap().at(0, 0)[..3], [12.0, 12.0, 7.0]);
+}
+
+#[test]
+fn a_layer_param_with_no_placement_still_reads_none() {
+    let plugin = pinned();
+    let render = plugin.render("pinned").size(1, 1).float().placement("other", placed_at(7.0));
+    assert_eq!(render.run().unwrap().at(0, 0)[..3], [-1.0, -1.0, 7.0]);
+}
+
+struct Tone;
+
+impl Effect for Tone {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("tone", "Tone", "Probe").param(Param::curve("curve", "Curve", &[[0.0, 0.0], [1.0, 1.0]])).param(Param::choice(
+            "blend",
+            "Blend",
+            &[("normal", "Normal"), ("screen", "Screen")],
+            "normal",
+        ))
+    }
+
+    fn render(&self, _cx: &Cx, _frame: &mut Frame) -> craft_plugin::Result<()> {
+        Ok(())
+    }
+}
+
+fn toned() -> (TestPlugin, NodeRef) {
+    let manifest = craft_plugin::Manifest::parse(
+        r#"{"id": "test.toner", "name": "Toner", "version": "1.0.0", "api": 3, "entry": {"wasm": "toner.wasm"}, "permissions": ["document.write"]}"#,
+    )
+    .unwrap();
+    let plugin = craft_plugin::Plugin::new().effect(Tone).command_on("edit", "Edit", |invoke: &Invoke| {
+        doc_core::edit(serde_json::from_value(invoke.args.clone())?)?;
+        Ok(())
+    });
+    let plugin = TestPlugin::with_manifest(manifest, plugin).unwrap();
+    let mut doc = FakeDoc::new();
+    let layer = doc.add_layer("Plate", LayerKind::Null);
+    let (effect, _) = doc.add_effect(layer, "test.toner.tone").unwrap();
+    plugin.set_doc(doc);
+    (plugin, NodeRef(effect))
+}
+
+fn set(plugin: &TestPlugin, node: NodeRef, prop: &str, value: DocValue) -> Result<(), String> {
+    let mut edit = DocEdit::new("Tone");
+    edit.step(DocOp::Set { node: node.into(), prop: prop.into(), value });
+    plugin.run("edit", Invoke { args: json!(edit), ..Invoke::default() }).map(drop)
+}
+
+#[test]
+fn a_plugin_sets_its_own_effect_param_through_the_document_with_no_schema_setup() {
+    let (plugin, effect) = toned();
+    let wanted = [("curve", DocValue::Text("0,0 1,0.5".into())), ("blend", DocValue::Enum("screen".into()))];
+    for (prop, value) in &wanted {
+        set(&plugin, effect, prop, value.clone()).unwrap();
+    }
+    let read = DocRead::Get { node: effect, props: wanted.iter().map(|(prop, _)| (*prop).into()).collect(), at: None };
+    let landed = wanted.iter().map(|(_, value)| Some(value.clone())).collect();
+    assert_eq!(plugin.doc().read(&[read]).unwrap(), [DocInfo::Values(landed)]);
+}
+
+#[test]
+fn a_param_of_an_effect_the_plugin_does_not_own_is_still_refused() {
+    let (plugin, effect) = toned();
+    let before = plugin.doc();
+    let foreign = set(&plugin, effect, "radius", DocValue::Number(4.0)).unwrap_err();
+    assert!(foreign.contains("radius"), "{foreign}");
+    let unlisted = set(&plugin, effect, "blend", DocValue::Enum("multiply".into())).unwrap_err();
+    assert!(unlisted.contains("multiply") || unlisted.contains("blend"), "{unlisted}");
+    assert_eq!(plugin.doc(), before);
 }
 
 #[test]

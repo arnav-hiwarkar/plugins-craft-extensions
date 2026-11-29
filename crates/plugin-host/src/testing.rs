@@ -5,10 +5,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use craft_plugin::doc_core::{Schema, motion};
 use craft_plugin::{
-    AppEvent, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel,
-    PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx, ToolEvent, ToolEventKind, Topic,
-    UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
+    AppEvent, AudioRequest, Call, Channel, Dropped, EffectSpec, FrameRequest, LayerPlacement, Layout, ListEvent, MaskPath, Overlay, PanelReply,
+    ParamKind, ParamsAt, Pixel, PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx,
+    ToolEvent, ToolEventKind, Topic, UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
 };
 pub use serde_json::json;
 
@@ -16,7 +17,7 @@ mod doc;
 pub use doc::{FakeDoc, FakeProp};
 
 use crate::panel::walk;
-use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, PluginError, Retained};
+use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, PluginError, Retained, Samples};
 
 pub const MAX_PADDING: u32 = 4096;
 const TASK_WAIT: Duration = Duration::from_secs(60);
@@ -283,6 +284,15 @@ impl<const N: usize> IntoValue for [f32; N] {
     }
 }
 
+fn fields(params: &serde_json::Value) -> Result<Vec<(String, Value)>, String> {
+    let object = params.as_object().ok_or_else(|| format!("parameters must be a JSON object such as {{\"radius\": 20}}, not {params}"))?;
+    let field = |(id, value): (&String, &serde_json::Value)| {
+        let read = value_of_json(value).ok_or_else(|| format!("parameter `{id}`: {value} is not a number, bool, text or list of numbers"));
+        read.map(|read| (id.clone(), read))
+    };
+    object.iter().map(field).collect()
+}
+
 pub fn value_of_json(value: &serde_json::Value) -> Option<Value> {
     Some(match value {
         serde_json::Value::Bool(b) => Value::Bool(*b),
@@ -297,6 +307,8 @@ pub fn value_of_json(value: &serde_json::Value) -> Option<Value> {
 type Reply = Arc<dyn Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>;
 type Frames = Arc<dyn Fn(&FrameRequest) -> Result<Picture, String> + Send + Sync>;
 type SourceFrames = Arc<dyn Fn(f64) -> Picture + Send + Sync>;
+type ParamFrames = Arc<dyn Fn(f64) -> serde_json::Value + Send + Sync>;
+type Sound = Arc<dyn Fn(&AudioRequest) -> Result<Samples, String> + Send + Sync>;
 
 #[derive(Default)]
 struct Recorder {
@@ -305,6 +317,7 @@ struct Recorder {
     notes: Vec<String>,
     clipboard: String,
     frames: Option<Frames>,
+    sound: Option<Sound>,
     data: Vec<(Place, crate::data::Data)>,
     panels: Vec<PanelRequest>,
     command_states: Vec<CommandState>,
@@ -338,20 +351,25 @@ struct TestHost<'a> {
     scene: Option<&'a Scene>,
     other_frames: Option<(&'a SourceFrames, [u32; 4])>,
     params: Option<&'a BTreeMap<String, Value>>,
+    render: Option<(&'a Render<'a>, &'a RasterCx)>,
     layer_size: [f64; 2],
     spec: Option<&'a EffectSpec>,
     cancel: Option<&'a Arc<AtomicBool>>,
-    schema: craft_plugin::doc_core::Schema,
+    schema: Schema,
 }
 
-fn doc_schema(recorder: &Mutex<Recorder>) -> craft_plugin::doc_core::Schema {
-    recorder.lock().map(|recorder| recorder.doc.schema.clone()).unwrap_or_else(|_| craft_plugin::doc_core::motion::schema("testcraft"))
+fn doc_schema(plugin: &TestPlugin) -> Schema {
+    let document = plugin.recorder.lock().map(|recorder| recorder.doc.schema.clone());
+    let mut schema = document.unwrap_or_else(|_| motion::schema("testcraft"));
+    let own = plugin.plugin.contributions().effects.iter().flat_map(motion::effect_props);
+    schema.add_props(motion::EFFECT, own).ok();
+    schema
 }
 
 impl<'a> TestHost<'a> {
-    fn bare(recorder: &'a Mutex<Recorder>) -> TestHost<'a> {
+    fn bare(plugin: &'a TestPlugin) -> TestHost<'a> {
         TestHost {
-            recorder,
+            recorder: &plugin.recorder,
             source: None,
             layers: None,
             masks: &[],
@@ -359,10 +377,11 @@ impl<'a> TestHost<'a> {
             scene: None,
             other_frames: None,
             params: None,
+            render: None,
             layer_size: [0.0; 2],
             spec: None,
             cancel: None,
-            schema: doc_schema(recorder),
+            schema: doc_schema(plugin),
         }
     }
 }
@@ -453,6 +472,11 @@ impl TestHost<'_> {
         Ok(Pattern::Photo.picture(width, height).pixels())
     }
 
+    fn host_audio(&mut self, request: &AudioRequest) -> Result<Samples, String> {
+        let sound = self.recorder.lock().map_err(|_| "the test host panicked earlier")?.sound.clone();
+        sound.ok_or("audio is not available here")?(request)
+    }
+
     fn host_scene(&mut self) -> Option<Scene> {
         Some(self.scene.cloned().unwrap_or_else(|| Scene::centred(self.layer_size)))
     }
@@ -461,8 +485,14 @@ impl TestHost<'_> {
         self.host_scene()
     }
 
-    fn host_params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
-        Some(ParamsAt { params: self.params?.clone(), history: Some(0), comp_time: None })
+    fn host_placement(&mut self, param: &str) -> Option<LayerPlacement> {
+        let (render, _) = self.render?;
+        render.placements.get(param).copied()
+    }
+
+    fn host_params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
+        let (render, cx) = self.render?;
+        render.read_at(layer_time, cx)
     }
 
     fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
@@ -655,7 +685,7 @@ impl crate::TimeReadsHost for TestHost<'_> {
     }
 
     fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<crate::Samples, String> {
-        Err("audio is not available here".into())
+        self.host_audio(_a_request)
     }
 }
 
@@ -669,7 +699,7 @@ impl crate::SceneHost for TestHost<'_> {
     }
 
     fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
-        None
+        self.host_placement(_a_param)
     }
 }
 
@@ -763,7 +793,11 @@ impl TestPlugin {
             masks: Vec::new(),
             aux: None,
             scene: None,
+            placements: BTreeMap::new(),
             other_frames: None,
+            keyed: None,
+            history: Some(0),
+            refused: Arc::default(),
             time: 0.0,
             scale: 1.0,
             float: false,
@@ -790,15 +824,23 @@ impl TestPlugin {
         }
     }
 
+    /// What the plugin hears when it asks for audio; without it the app has none to give.
+    pub fn audio(&self, audio: impl Fn(&AudioRequest) -> Result<Samples, String> + Send + Sync + 'static) {
+        if let Ok(mut recorder) = self.recorder.lock() {
+            recorder.sound = Some(Arc::new(audio));
+        }
+    }
+
     pub fn data(&self, place: Place, key: &str) -> Option<Vec<u8>> {
-        TestHost::bare(&self.recorder).data("", place, key).ok().flatten()
+        TestHost::bare(self).data("", place, key).ok().flatten()
     }
 
     pub fn set_data(&self, place: Place, key: &str, value: &[u8]) -> Result<(), String> {
-        TestHost::bare(&self.recorder).set_data("", place, key, Some(value.to_vec()))
+        TestHost::bare(self).set_data("", place, key, Some(value.to_vec()))
     }
 
-    /// The document the plugin reads and edits through `craft_plugin::doc`.
+    /// The document the plugin reads and edits through `craft_plugin::doc`. Its reads and edits are checked against
+    /// its schema with the params of the plugin's own effects added.
     pub fn doc(&self) -> FakeDoc {
         self.recorder.lock().map(|recorder| recorder.doc.clone()).unwrap_or_default()
     }
@@ -836,25 +878,22 @@ impl TestPlugin {
     /// Runs a command as the app would from `invoke.from`, with its clicked nodes, keys and automation args, and
     /// returns what the command returns.
     pub fn run(&self, id: &str, invoke: craft_plugin::Invoke) -> Result<serde_json::Value, String> {
-        self.plugin.run_command(&mut TestHost::bare(&self.recorder), id, invoke).map_err(|e| e.to_string())
+        self.plugin.run_command(&mut TestHost::bare(self), id, invoke).map_err(|e| e.to_string())
     }
 
     /// Sends an app event to the plugin's listeners, as the app does with no panel open.
     pub fn event(&self, event: AppEvent) -> Result<(), String> {
-        self.plugin.event(&mut TestHost::bare(&self.recorder), event, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
+        self.plugin.event(&mut TestHost::bare(self), event, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
     }
 
     /// Runs timer `name` once; `Ok(false)` when it is still running elsewhere.
     pub fn timer(&self, name: &str) -> Result<bool, String> {
-        self.plugin.timer(&mut TestHost::bare(&self.recorder), name, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
+        self.plugin.timer(&mut TestHost::bare(self), name, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
     }
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {
         let call = Call::Raster(RasterCall::Button { effect: effect.into(), param: param.into(), instance: 1, layer: 1 });
-        self.plugin
-            .call::<serde_json::Value>(&call, None, crate::CallHost::Raster(&mut TestHost::bare(&self.recorder)))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.plugin.call::<serde_json::Value>(&call, None, crate::CallHost::Raster(&mut TestHost::bare(self))).map(|_| ()).map_err(|e| e.to_string())
     }
 
     pub fn task(&self, id: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -862,7 +901,7 @@ impl TestPlugin {
     }
 
     pub fn start(&self, id: &str, args: serde_json::Value) -> Result<u64, String> {
-        self.plugin.start(id, args, &TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
+        self.plugin.start(id, args, &TestHost::bare(self)).map_err(|e| e.to_string())
     }
 
     pub fn cancel(&self, task: u64) -> bool {
@@ -870,7 +909,7 @@ impl TestPlugin {
     }
 
     pub fn wait(&self, started: u64) -> Result<serde_json::Value, String> {
-        let mut host = TestHost::bare(&self.recorder);
+        let mut host = TestHost::bare(self);
         let deadline = Instant::now() + TASK_WAIT;
         loop {
             self.plugin.pump(&mut host);
@@ -887,12 +926,12 @@ impl TestPlugin {
 
     pub fn migrate(&self, effect: &str, from: u32, values: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, String> {
         let call = Call::Core(CoreCall::Migrate { effect: effect.into(), from, values });
-        self.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder))).map_err(|e| e.to_string())
+        self.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(self))).map_err(|e| e.to_string())
     }
 
     pub fn tool(&self, id: &str, event: ToolEvent) -> Result<Overlay, String> {
         self.plugin
-            .call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder)))
+            .call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, crate::CallHost::Core(&mut TestHost::bare(self)))
             .map_err(|e| e.to_string())
     }
 
@@ -946,7 +985,11 @@ pub struct Render<'a> {
     masks: Vec<MaskPath>,
     aux: Option<AuxPlanes>,
     scene: Option<Scene>,
+    placements: BTreeMap<String, LayerPlacement>,
     other_frames: Option<SourceFrames>,
+    keyed: Option<ParamFrames>,
+    history: Option<u64>,
+    refused: Arc<Mutex<Option<String>>>,
     time: f64,
     scale: f64,
     float: bool,
@@ -963,15 +1006,9 @@ impl Render<'_> {
     }
 
     pub fn with(mut self, params: serde_json::Value) -> Self {
-        let Some(fields) = params.as_object() else {
-            self.error = Some(format!("parameters must be a JSON object such as {{\"radius\": 20}}, not {params}"));
-            return self;
-        };
-        for (id, value) in fields {
-            match value_of_json(value) {
-                Some(value) => self.set.push((id.clone(), value)),
-                None => self.error = Some(format!("parameter `{id}`: {value} is not a number, bool, text or list of numbers")),
-            }
+        match fields(&params) {
+            Ok(fields) => self.set.extend(fields),
+            Err(why) => self.error = Some(why),
         }
         self
     }
@@ -1021,8 +1058,28 @@ impl Render<'_> {
         self
     }
 
+    /// Where the layer that layer parameter `param` chooses sits, at every comp time; a parameter without one has no
+    /// placement.
+    pub fn placement(mut self, param: &str, placement: LayerPlacement) -> Self {
+        self.placements.insert(param.to_string(), placement);
+        self
+    }
+
     pub fn source_at(mut self, frames: impl Fn(f64) -> Picture + Send + Sync + 'static) -> Self {
         self.other_frames = Some(Arc::new(frames));
+        self
+    }
+
+    /// What the effect reads at another layer time: `params` gives, as the object [`Render::with`] takes, the
+    /// parameters that differ then from this render's. Without it every time reads this render's parameters.
+    pub fn params_at(mut self, params: impl Fn(f64) -> serde_json::Value + Send + Sync + 'static) -> Self {
+        self.keyed = Some(Arc::new(params));
+        self
+    }
+
+    /// The parameter history the effect reads, `Some(0)` unless set; `None` is an app that gives none.
+    pub fn history(mut self, history: Option<u64>) -> Self {
+        self.history = history;
         self
     }
 
@@ -1089,13 +1146,33 @@ impl Render<'_> {
 
     fn cx(&self, spec: &EffectSpec, source: &Picture, size: [u32; 2], offset: [f64; 2]) -> Result<RasterCx, String> {
         let layer_size = [f64::from(source.width), f64::from(source.height)].map(|side| side / self.scale);
+        Ok(RasterCx {
+            params: self.params(spec, layer_size, offset, &[])?,
+            scale: self.scale,
+            layer_size,
+            offset,
+            size,
+            instance: 1,
+            float: self.float,
+            time: Some(TimeCx { time: self.time, comp_time: self.time, frame_rate: 30.0, ..self.context.time.unwrap_or_default() }),
+            ..self.context.clone()
+        })
+    }
+
+    fn params(
+        &self,
+        spec: &EffectSpec,
+        layer_size: [f64; 2],
+        offset: [f64; 2],
+        keyed: &[(String, Value)],
+    ) -> Result<BTreeMap<String, Value>, String> {
         let mut params: BTreeMap<String, Value> = spec
             .params
             .iter()
             .filter(|param| param.kind != craft_plugin::ParamKind::Button)
             .map(|param| (param.id.clone(), param.default_value(layer_size)))
             .collect();
-        for (id, value) in &self.set {
+        for (id, value) in self.set.iter().chain(keyed) {
             let Some(param) = spec.params.iter().find(|param| param.id == *id) else {
                 let known: Vec<&str> = spec.params.iter().map(|param| param.id.as_str()).collect();
                 return Err(format!("effect `{}` has no parameter `{id}`; its parameters are {known:?}", spec.id));
@@ -1114,17 +1191,31 @@ impl Render<'_> {
                 _ => {}
             }
         }
-        Ok(RasterCx {
-            params,
-            scale: self.scale,
-            layer_size,
-            offset,
-            size,
-            instance: 1,
-            float: self.float,
-            time: Some(TimeCx { time: self.time, comp_time: self.time, frame_rate: 30.0, ..self.context.time.unwrap_or_default() }),
-            ..self.context.clone()
-        })
+        Ok(params)
+    }
+
+    fn read_at(&self, layer_time: f64, cx: &RasterCx) -> Option<ParamsAt> {
+        let params = match &self.keyed {
+            Some(keyed) => {
+                let read =
+                    fields(&keyed(layer_time)).and_then(|keyed| self.params(self.plugin.spec(&self.effect)?, cx.layer_size, cx.offset, &keyed));
+                match read {
+                    Ok(params) => params,
+                    Err(why) => {
+                        if let Ok(mut refused) = self.refused.lock() {
+                            *refused = Some(format!("at {layer_time} s: {why}"));
+                        }
+                        return None;
+                    }
+                }
+            }
+            None => cx.params.clone(),
+        };
+        Some(ParamsAt { params, history: self.history, comp_time: None })
+    }
+
+    fn refusal(&self) -> Result<(), String> {
+        self.refused.lock().ok().and_then(|mut refused| refused.take()).map_or(Ok(()), Err)
     }
 
     pub fn layout(&self) -> Result<Layout, String> {
@@ -1135,11 +1226,13 @@ impl Render<'_> {
         let spec = self.plugin.spec(&self.effect)?;
         let cx = self.cx(spec, source, [source.width, source.height], [0.0; 2])?;
         let mut host = self.host(source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        let layout: Layout = self
-            .plugin
-            .plugin
-            .call(&Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
-            .map_err(|e| e.to_string())?;
+        let layout = self.plugin.plugin.call(
+            &Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }),
+            None,
+            crate::CallHost::Raster(&mut host),
+        );
+        self.refusal()?;
+        let layout: Layout = layout.map_err(|e| e.to_string())?;
         Ok(Layout { padding: layout.padding.map(|side| side.min(MAX_PADDING)), ..layout })
     }
 
@@ -1148,10 +1241,13 @@ impl Render<'_> {
         let spec = self.plugin.spec(&self.effect)?;
         let cx = RasterCx { scale: 1.0, ..self.cx(spec, &source, [source.width, source.height], [0.0; 2])? };
         let mut host = self.host(&source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        self.plugin
-            .plugin
-            .call(&Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
-            .map_err(|e| e.to_string())
+        let overlay = self.plugin.plugin.call(
+            &Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }),
+            None,
+            crate::CallHost::Raster(&mut host),
+        );
+        self.refusal()?;
+        overlay.map_err(|e| e.to_string())
     }
 
     fn host<'h>(
@@ -1172,10 +1268,11 @@ impl Render<'_> {
             scene: self.scene.as_ref(),
             other_frames: self.other_frames.as_ref().map(|frames| (frames, pad)),
             params: Some(&cx.params),
+            render: Some((self, cx)),
             layer_size: cx.layer_size,
             spec: self.plugin.spec(&self.effect).ok(),
             cancel: self.cancel.as_ref(),
-            schema: doc_schema(&self.plugin.recorder),
+            schema: doc_schema(self.plugin),
         }
     }
 
@@ -1236,8 +1333,9 @@ impl Render<'_> {
             let drawn = match plan {
                 Some(plan) => self.plugin.plugin.run_passes(&self.effect, &cx, plan, &mut pixels, host).map(|()| Rect::of_size(cx.size)),
                 None => self.plugin.plugin.render(&self.effect, &cx, &layout, None, &mut pixels, host),
-            }
-            .map_err(|e| e.to_string())?;
+            };
+            self.refusal()?;
+            let drawn = drawn.map_err(|e| e.to_string())?;
             if drawn != Rect::of_size(cx.size) {
                 pixels = placed(&pixels, drawn, cx.size);
             }
@@ -1313,7 +1411,7 @@ impl<'a> PanelTest<'a> {
         self.calls += 1;
         let call = Call::Core(CoreCall::Panel { panel: self.id.clone(), input });
         let reply: Result<PanelReply, String> =
-            self.plugin.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.plugin.recorder))).map_err(|e| e.to_string());
+            self.plugin.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(self.plugin))).map_err(|e| e.to_string());
         let failed = reply.as_ref().err().cloned();
         self.retained.finish(reply, self.now);
         for event in self.state.iter().filter(|event| event.topic() != Topic::Edit && !subscribed.contains(&event.topic())) {

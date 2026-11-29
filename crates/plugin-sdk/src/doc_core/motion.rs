@@ -14,6 +14,7 @@ use super::{
 };
 use crate::doc::{self, CompId, CompInfo, Ease, Interp, LayerId, LayerInfo, LayerKind, Marker};
 use crate::mask::{MaskMode, MaskPath};
+use crate::{EffectSpec, ParamKind};
 
 mod lower;
 
@@ -138,6 +139,29 @@ pub fn family() -> Vec<KindSpec> {
             &shape_ops,
         ),
     ]
+}
+
+/// The properties an effect's parameters are on its `effect` node, for [`Schema::add_props`]. Buttons, gradients and
+/// files have no type in a document and are left out.
+pub fn effect_props(effect: &EffectSpec) -> Vec<PropSpec> {
+    effect.params.iter().filter_map(|param| Some(PropSpec::new(&param.id, param_type(&param.kind)?).animatable())).collect()
+}
+
+fn param_type(kind: &ParamKind) -> Option<PropType> {
+    let number = |unit| Some(PropType::Number { unit });
+    match kind {
+        ParamKind::Slider { percent: true, .. } | ParamKind::Percent { .. } => number(Unit::Percent),
+        ParamKind::Slider { .. } | ParamKind::Int { .. } | ParamKind::Mask => number(Unit::Plain),
+        ParamKind::Angle { .. } => number(Unit::Degrees),
+        ParamKind::Checkbox { .. } => Some(PropType::Bool),
+        ParamKind::Point { .. } => Some(PropType::Point(2)),
+        ParamKind::Point3 { .. } => Some(PropType::Point(3)),
+        ParamKind::Color { .. } => Some(PropType::Color),
+        ParamKind::Text { .. } | ParamKind::Custom { .. } | ParamKind::Curve { .. } => Some(PropType::Text),
+        ParamKind::Choice { options, .. } => Some(PropType::Enum(options.iter().map(|option| option.id.clone()).collect())),
+        ParamKind::Layer => Some(PropType::Ref(LAYER.into())),
+        ParamKind::Button | ParamKind::Gradient { .. } | ParamKind::File { .. } => None,
+    }
 }
 
 /// The smallest schema that answers this family, for an app to start from and for tests.
