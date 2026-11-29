@@ -1,6 +1,10 @@
-/// The WGSL every plugin shader is compiled after: the shared bindings and helpers, then the plugin
-/// kernel API (`out`, `pass_f`, `texel`, `store`, ...). A plugin's WGSL must not redeclare them.
-pub const PRELUDE: [&str; 2] = [include_str!("shaders/common.wgsl"), include_str!("shaders/plugin.wgsl")];
+/// The shared bindings and helpers that kernels are compiled after: the uniform parameter block, the
+/// `src`, `aux` and `data` bindings, and the math and texel helpers. Apps compile their own kernels after it too.
+pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
+
+/// The WGSL every plugin shader is compiled after: [`COMMON_WGSL`], then the plugin kernel API
+/// (`out`, `pass_f`, `texel`, `store`, ...). A plugin's WGSL must not redeclare them.
+pub const PRELUDE: [&str; 2] = [COMMON_WGSL, include_str!("shaders/plugin.wgsl")];
 
 pub(crate) const HOST_KERNELS: &str = include_str!("shaders/plugin_kernels.wgsl");
 
