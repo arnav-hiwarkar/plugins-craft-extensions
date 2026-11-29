@@ -129,6 +129,7 @@ fn catalogue_lists_built_in_and_plugin_effects_once() {
         category: "Blur".into(),
         kind,
         owner: owner.map(str::to_string),
+        apply_prop: None,
     };
     let mut fake = FakeDoc::new();
     fake.catalogue = vec![

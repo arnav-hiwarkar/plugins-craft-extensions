@@ -30,6 +30,7 @@ const CACHE_KEY_IGNORES_READS: u8 = 7;
 const PANELS_NEVER_OPEN: u8 = 8;
 const DROPS_THE_ARGS: u8 = 9;
 const NO_SCENE_AT_A_TIME: u8 = 10;
+const NO_FILE_READ: u8 = 11;
 
 const SIDE: u32 = 4;
 
@@ -37,7 +38,10 @@ struct Profiles;
 
 impl Offer for Profiles {
     fn offers(&self, read: &Read) -> bool {
-        matches!(read, Read::OtherFrames | Read::ParamHistory | Read::Scene | Read::Masks | Read::Aux(Channel::Depth | Channel::Normal))
+        matches!(
+            read,
+            Read::OtherFrames | Read::ParamHistory | Read::Scene | Read::Masks | Read::Aux(Channel::Depth | Channel::Normal) | Read::File(_)
+        )
     }
 }
 
@@ -113,7 +117,12 @@ impl<const FAULT: u8> App<FAULT> {
     }
 
     fn render_host(&self, effect: &EffectSpec) -> Raster {
-        Raster { spec: effect.clone(), changes: self.document.changes.clone(), scene_at_a_time: FAULT != NO_SCENE_AT_A_TIME }
+        Raster {
+            spec: effect.clone(),
+            changes: self.document.changes.clone(),
+            scene_at_a_time: FAULT != NO_SCENE_AT_A_TIME,
+            file_read: FAULT != NO_FILE_READ,
+        }
     }
 }
 
@@ -298,6 +307,7 @@ struct Raster {
     spec: EffectSpec,
     changes: BTreeMap<String, u64>,
     scene_at_a_time: bool,
+    file_read: bool,
 }
 
 impl CoreHost for Raster {
@@ -366,7 +376,10 @@ impl RasterHost for Raster {
     }
 
     fn file(&mut self, param: &str) -> Result<Vec<u8>, String> {
-        Err(format!("no file is chosen for `{param}`"))
+        match param {
+            "table" if self.file_read => Ok(vec![1, 2, 3]),
+            _ => Err(format!("no file is chosen for `{param}`")),
+        }
     }
 
     fn masks(&mut self) -> Vec<MaskPath> {
@@ -565,7 +578,7 @@ impl<const FAULT: u8> Subject for App<FAULT> {
                 Ok(())
             }
             "render" => {
-                write(at, &bytes)?;
+                Guarded::new(|kind, at: &str| ask(kind, at, &[]), write).export(at, &bytes).map_err(|error| error.to_string())?;
                 ask(HookKind::AfterRender, at, &[at.to_string()]);
                 Ok(())
             }
@@ -623,6 +636,7 @@ fn each_conformance_case_fails_on_a_broken_adapter() {
         (Case::PanelsAndInvoke, failed::<PANELS_NEVER_OPEN>()),
         (Case::PanelsAndInvoke, failed::<DROPS_THE_ARGS>()),
         (Case::ClaimedProfiles, failed::<NO_SCENE_AT_A_TIME>()),
+        (Case::ClaimedProfiles, failed::<NO_FILE_READ>()),
     ];
     for (case, failures) in &broken {
         assert!(matches!(failures.as_slice(), [(only, _)] if only == case), "{case:?}: {failures:?}");
