@@ -324,6 +324,11 @@ pub struct CatalogueItem {
     pub kind: CatalogueKind,
     #[serde(default)]
     pub owner: Option<String>,
+    /// For a preset of one effect, the property of that effect that takes the preset's name: writing the name to
+    /// it applies the preset. The app names it here, so a plugin does not keep its own copy of the name. `None`
+    /// for everything that is not applied this way.
+    #[serde(default)]
+    pub apply_prop: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -432,5 +437,16 @@ mod tests {
         assert!(serde_json::to_value(&find).unwrap()["find"].get("where").is_some());
         let schema: Schema = serde_json::from_str(r#"{"app": "testcraft", "version": 1, "kinds": [{"name": "artboard"}]}"#).unwrap();
         assert_eq!((schema.time, schema.kinds[0].children.allows("path")), (None, false));
+    }
+
+    #[test]
+    fn a_catalogue_preset_names_the_property_that_applies_it() {
+        let old = r#"{"id": "blur/Soft", "name": "Soft", "category": "blur", "kind": "preset"}"#;
+        let item: CatalogueItem = serde_json::from_str(old).unwrap();
+        assert_eq!((item.owner, item.apply_prop), (None, None), "an app that names no property is read as before");
+        let named = CatalogueItem { apply_prop: Some("apply_preset".into()), ..serde_json::from_str(old).unwrap() };
+        let wire = serde_json::to_value(&named).unwrap();
+        assert_eq!(wire["apply_prop"], serde_json::json!("apply_preset"));
+        assert_eq!(serde_json::from_value::<CatalogueItem>(wire).unwrap(), named);
     }
 }
