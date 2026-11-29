@@ -1,0 +1,8 @@
+{
+  "id": "com.example.{{name}}",
+  "name": "{{title}}",
+  "version": "0.1.0",
+  "description": "{{title}}: a colour lookup table, with no code.",
+  "license": "MIT OR Apache-2.0",
+  "contributes": { "luts": ["warm.cube"] }
+}

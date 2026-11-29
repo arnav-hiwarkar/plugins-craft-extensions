@@ -4,10 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use craft_plugin::{MANIFEST_FILE, Manifest, RunMode};
-use craft_plugin_host::Bundle;
 use craft_plugin_host::testing::{Picture, Render, TestPlugin};
+use craft_plugin_host::{Bundle, PACKAGE_MAX_BYTES, PACKAGE_MAX_ENTRIES};
 
 use crate::{Result, bundle, file_in, fixture, new, render};
+
+const PACKAGE_BUDGET: u64 = 32 << 20;
 
 pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
     let unknown = Context { plugin: &directory.display().to_string(), contribution: "bundle" };
@@ -32,6 +34,8 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
     require_simd(&dir, &manifest).map_err(|error| context.error("load", error))?;
     let contributions = plugin.plugin().contributions();
     craft_plugin_host::validate(&bundle.manifest, contributions).map_err(|error| context.describe(&error, &error))?;
+    shared_id(&dir, &manifest.id).map_err(|error| context.error("manifest", error))?;
+    let size = package_size(staged.path()).map_err(|error| context.error("package", error))?;
 
     let fixtures = fixture_dirs(&dir).map_err(|error| context.error("fixture compare", error))?;
     if bless && fixtures.is_empty() {
@@ -67,6 +71,13 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         let source = render.source();
         render_effect(Context { contribution: &contribution, ..context }, render::layers_from_source(effect, render, &source))?;
     }
+    for effect in &contributions.effects {
+        let contribution = format!("effect `{}`", effect.id);
+        let render = plugin.render(&effect.id);
+        let source = render.source();
+        let render = render::layers_from_source(effect, render, &source);
+        render.time_check().map_err(|error| Context { contribution: &contribution, ..context }.error("time", error))?;
+    }
     match (fixtures.len(), bless) {
         (0, _) => println!("no fixtures: smoke render only"),
         (1, false) => println!("1 fixture passed"),
@@ -75,10 +86,70 @@ pub(crate) fn run(directory: &Path, bless: bool) -> Result<()> {
         (count, true) => println!("{count} fixtures blessed"),
     }
     println!("Checked {} and rendered {} effect(s).", manifest.id, contributions.effects.len());
-    if manifest.id.starts_with(new::PLACEHOLDER_ID) {
-        eprintln!("warning: plugin id `{}` is the placeholder `craft-ext new` writes; give it your own before publishing", manifest.id);
+    for warning in warnings(&dir, &manifest, size) {
+        eprintln!("warning: {warning}");
     }
     Ok(())
+}
+
+/// What does not stop the plugin working but should be fixed before it is published.
+fn warnings(dir: &Path, manifest: &Manifest, size: u64) -> Vec<String> {
+    let mut found = Vec::new();
+    if manifest.id.starts_with(new::PLACEHOLDER_ID) {
+        found.push(format!("plugin id `{}` is the placeholder `craft-ext new` writes; give it your own before publishing", manifest.id));
+    }
+    if manifest.description.trim().is_empty() {
+        found.push("plugin.json has no description; add \"description\": one sentence on what the plugin does, which the manager shows".into());
+    }
+    let cargo = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+    if manifest.license.trim().is_empty() && !cargo.lines().any(|line| line.trim_start().starts_with("license")) {
+        found.push("the plugin has no licence; add \"license\": \"MIT OR Apache-2.0\" (or your own) to plugin.json".into());
+    }
+    if size > PACKAGE_BUDGET {
+        found.push(format!("the package is {} MiB; keep it under {} MiB so it installs quickly", size >> 20, PACKAGE_BUDGET >> 20));
+    }
+    found
+}
+
+/// Refuses a Cargo plugin whose id another Cargo plugin in the folder beside it also has.
+fn shared_id(dir: &Path, id: &str) -> Result<()> {
+    let Some(parent) = dir.parent().filter(|_| dir.join("Cargo.toml").is_file()) else { return Ok(()) };
+    for entry in parent.read_dir()? {
+        let other = entry?.path();
+        if other == dir || !other.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(other.join(MANIFEST_FILE)) else { continue };
+        if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|manifest| manifest["id"] == id) {
+            let other = other.display();
+            return Err(format!("the id `{id}` is also used by {other}; two plugins with one id replace each other").into());
+        }
+    }
+    Ok(())
+}
+
+/// The size of the files a package of the staged bundle would hold, refused beyond the package limits.
+fn package_size(staged: &Path) -> Result<u64> {
+    let (mut files, mut size) = (0, 0);
+    let mut folders = vec![staged.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in folder.read_dir()? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            } else {
+                (files, size) = (files + 1, size + entry.metadata()?.len());
+            }
+        }
+    }
+    if files > PACKAGE_MAX_ENTRIES {
+        return Err(format!("the package holds {files} files; the app refuses more than {PACKAGE_MAX_ENTRIES}").into());
+    }
+    if size > PACKAGE_MAX_BYTES {
+        let (held, limit) = (size >> 20, PACKAGE_MAX_BYTES >> 20);
+        return Err(format!("the package unpacks to {held} MiB; the app refuses more than {limit} MiB").into());
+    }
+    Ok(size)
 }
 
 #[derive(Clone, Copy)]
