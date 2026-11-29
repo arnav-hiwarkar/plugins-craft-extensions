@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use craft_plugin::MaskPath;
-use craft_plugin::doc::{CompId, CompInfo, DocEdit, DocMade, Key, LayerId, LayerInfo, LayerKind, Marker, PropPath, PropSeg, Selected};
+use craft_plugin::doc::{CompId, CompInfo, DocEdit, DocMade, Ease, Key, LayerId, LayerInfo, LayerKind, Marker, PropPath, PropSeg, Selected};
 use craft_plugin::doc_core::{self as core, NodeInfo, NodeRef, PropSpec, PropType, Schema, Unit, motion};
 use serde_json::Value;
 
@@ -13,6 +13,9 @@ pub struct FakeProp {
     pub expression: Option<String>,
     pub group: Option<String>,
     pub uid: u64,
+    /// The property's keys move along a motion path. The fake takes `transform/position` and `transform/anchor_point`
+    /// for one without being told.
+    pub spatial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +105,72 @@ fn key_of(seg: &PropSeg) -> String {
         PropSeg::Uid(uid) => format!("@{uid}"),
         PropSeg::Nth(nth) => format!("#{nth}"),
     }
+}
+
+fn motion_path(path: &PropPath) -> bool {
+    matches!(path.0.as_slice(), [PropSeg::Id(group), PropSeg::Id(name)] if group == "transform" && (name == "position" || name == "anchor_point"))
+}
+
+/// A point in two or three dimensions, which is what moves along a path.
+fn coordinates(value: &craft_plugin::doc::DocValue) -> Option<[f64; 3]> {
+    match value {
+        craft_plugin::doc::DocValue::List(list) if (2..=3).contains(&list.len()) => {
+            Some(std::array::from_fn(|axis| list.get(axis).copied().unwrap_or_default()))
+        }
+        _ => None,
+    }
+}
+
+fn numbers(value: &craft_plugin::doc::DocValue) -> Option<Vec<f64>> {
+    match value {
+        craft_plugin::doc::DocValue::Number(number) => Some(vec![*number]),
+        craft_plugin::doc::DocValue::List(list) => Some(list.clone()),
+        _ => None,
+    }
+}
+
+fn distance(from: [f64; 3], to: [f64; 3]) -> f64 {
+    from.iter().zip(to).map(|(from, to)| (to - from).powi(2)).sum::<f64>().sqrt()
+}
+
+/// The length of the cubic path between two keys, from their stored tangents; a key without tangents leaves straight.
+fn path_length(from: &Key, to: &Key) -> Option<f64> {
+    const STEPS: u32 = 256;
+    let (start, end) = (coordinates(&from.value)?, coordinates(&to.value)?);
+    let leaving = from.spatial.map_or([0.0; 3], |[_, out]| out);
+    let arriving = to.spatial.map_or([0.0; 3], |[into, _]| into);
+    let at = |step: u32| -> [f64; 3] {
+        let t = f64::from(step) / f64::from(STEPS);
+        let s = 1.0 - t;
+        let weights = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        std::array::from_fn(|axis| {
+            let controls = [start[axis], start[axis] + leaving[axis], end[axis] + arriving[axis], end[axis]];
+            weights.iter().zip(controls).map(|(weight, control)| weight * control).sum()
+        })
+    };
+    Some((0..STEPS).map(|step| distance(at(step), at(step + 1))).sum())
+}
+
+/// An automatic ease takes the slope from the key before to the key after, at a sixth's influence, on both sides.
+fn auto_eases(keys: &[Key], at: usize, spatial: bool) -> Option<Vec<[Ease; 2]>> {
+    keys.get(at).filter(|key| key.auto_bezier)?;
+    let (before, after) = (keys.get(at.checked_sub(1)?)?, keys.get(at + 1)?);
+    let seconds = after.time - before.time;
+    if seconds <= 0.0 {
+        return None;
+    }
+    let changes = if spatial {
+        vec![distance(coordinates(&before.value)?, coordinates(&after.value)?)]
+    } else {
+        numbers(&before.value)?.into_iter().zip(numbers(&after.value)?).map(|(before, after)| after - before).collect()
+    };
+    let eased = |change: f64| [Ease { speed: change / seconds, influence: 100.0 / 6.0 }; 2];
+    Some(changes.into_iter().map(eased).collect())
+}
+
+fn key_info(keys: &[Key], at: usize, spatial: bool) -> motion::KeyInfo {
+    let segment = keys.get(at).zip(keys.get(at + 1)).filter(|_| spatial);
+    motion::KeyInfo { spatial, path_length: segment.and_then(|(from, to)| path_length(from, to)), auto_ease: auto_eases(keys, at, spatial) }
 }
 
 fn transform() -> PropSpec {
@@ -466,14 +535,7 @@ impl FakeDoc {
             core::DocRead::Children { node } => core::DocInfo::Nodes(self.infos(self.children(&self.target(*node)?)?)),
             core::DocRead::Parent { node } => core::DocInfo::Node(self.parent(&self.target(*node)?)?.and_then(|parent| self.info(NodeRef(parent)))),
             core::DocRead::Get { node, props, .. } => core::DocInfo::Values(self.get(*node, props)?),
-            core::DocRead::Keys { node, prop } => {
-                let keys = match self.target(*node)? {
-                    Target::Layer(id) => self.layer(id)?.props.get(&old_path(prop)).map(|found| found.keys.clone()),
-                    Target::Effect(id, effect) => self.layer(id)?.props.get(&effect.join(&old_path(prop))).map(|found| found.keys.clone()),
-                    _ => None,
-                };
-                core::DocInfo::Keys(keys.unwrap_or_default().iter().map(motion::key).collect())
-            }
+            core::DocRead::Keys { node, prop } => core::DocInfo::Keys(self.keys(*node, prop)?),
             core::DocRead::Find { kind, under, where_ } => {
                 let candidates = match under {
                     Some(under) => self.children(&self.target(*under)?)?,
@@ -499,6 +561,18 @@ impl FakeDoc {
                 core::DocInfo::Catalogue(self.catalogue.iter().filter(|item| kinds.contains(&item.kind)).cloned().collect())
             }
         })
+    }
+
+    fn keys(&self, node: NodeRef, prop: &core::PropPath) -> Result<Vec<core::Key>, String> {
+        let (layer, path) = match self.target(node)? {
+            Target::Layer(layer) => (layer, old_path(prop)),
+            Target::Effect(layer, effect) => (layer, effect.join(&old_path(prop))),
+            _ => return Ok(Vec::new()),
+        };
+        let Some(found) = self.layer(layer)?.props.get(&path) else { return Ok(Vec::new()) };
+        let spatial = (found.spatial || motion_path(&path)) && found.keys.iter().all(|key| coordinates(&key.value).is_some());
+        let told = |(at, key)| motion::with_info(motion::key(key), &key_info(&found.keys, at, spatial));
+        Ok(found.keys.iter().enumerate().map(told).collect())
     }
 
     fn node(made: &[core::DocMade], node: &core::Ref) -> Result<NodeRef, String> {
