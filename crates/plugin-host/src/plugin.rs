@@ -294,8 +294,11 @@ impl Plugin {
             None => {
                 let seen = plugin.engine.journal().latest();
                 let reply = plugin.answer(&Call::Core(CoreCall::Describe), Io::None, CallHost::Core(&mut Headless), None, None, Dispatch::Blocking);
-                let contributions: Contributions =
-                    plugin.logged(&Call::Core(CoreCall::Describe), seen, reply.as_deref().map_err(Clone::clone).and_then(parse))?;
+                let answered = reply.as_deref().map_err(Clone::clone).and_then(parse).map_err(|error| match error {
+                    PluginError::Failed(why) => PluginError::Load(why),
+                    other => other,
+                });
+                let contributions: Contributions = plugin.logged(&Call::Core(CoreCall::Describe), seen, answered)?;
                 contributions.check().map_err(PluginError::Load)?;
                 if let Ok(reply) = reply {
                     plugin.engine.keep_described(&reply);
