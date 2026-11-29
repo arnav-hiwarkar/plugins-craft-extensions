@@ -1529,7 +1529,11 @@ static HEARD: AtomicU32 = AtomicU32::new(0);
 fn heard(kind: HookKind) -> impl Fn(&str, &[String]) -> Result<HookReply> {
     move |path, files| {
         let count = HEARD.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(HookReply::Veto { reason: format!("{kind:?} {path} {files:?} heard {count}") })
+        let comp = match kind {
+            HookKind::BeforeExport => host::command("comp.info", json!({})).ok().and_then(|info| info["name"].as_str().map(|name| format!(" in {name}"))),
+            _ => None,
+        };
+        Ok(HookReply::Veto { reason: format!("{kind:?} {path} {files:?} heard {count}{}", comp.unwrap_or_default()) })
     }
 }
 
