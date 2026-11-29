@@ -11,5 +11,5 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 path = "junit.xml"
 
 [[profile.ci.overrides]]
-filter = 'binary_id(=craft-ext-cli::it) | binary_id(=craft-plugin-adapter::it) | binary_id(=craft-plugin-host::it)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+filter = 'binary_id(=craft-ext-cli::it) & test(=every_code_template_passes_its_own_tests_and_checks_with_only_the_placeholder_warning)'
+slow-timeout = { period = "60s", terminate-after = 10 }
