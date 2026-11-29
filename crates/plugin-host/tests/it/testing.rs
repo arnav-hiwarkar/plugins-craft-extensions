@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
+use craft_plugin::doc::LayerKind;
+use craft_plugin::doc_core::{self, DocEdit, DocInfo, DocOp, DocRead, DocValue, NodeRef};
 use craft_plugin::{
-    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, LayerPlacement, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param,
-    ParamRef, Place, Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
+    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, Invoke, LayerPlacement, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace,
+    Param, ParamRef, Place, Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
 };
-use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
+use craft_plugin_host::testing::{FakeDoc, Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
 use craft_plugin_host::{AuxPlanes, Samples};
 
 use super::{Kind, bundle};
@@ -669,4 +671,67 @@ fn a_layer_param_with_no_placement_still_reads_none() {
     let plugin = pinned();
     let render = plugin.render("pinned").size(1, 1).float().placement("other", placed_at(7.0));
     assert_eq!(render.run().unwrap().at(0, 0)[..3], [-1.0, -1.0, 7.0]);
+}
+
+struct Tone;
+
+impl Effect for Tone {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("tone", "Tone", "Probe").param(Param::curve("curve", "Curve", &[[0.0, 0.0], [1.0, 1.0]])).param(Param::choice(
+            "blend",
+            "Blend",
+            &[("normal", "Normal"), ("screen", "Screen")],
+            "normal",
+        ))
+    }
+
+    fn render(&self, _cx: &Cx, _frame: &mut Frame) -> craft_plugin::Result<()> {
+        Ok(())
+    }
+}
+
+fn toned() -> (TestPlugin, NodeRef) {
+    let manifest = craft_plugin::Manifest::parse(
+        r#"{"id": "test.toner", "name": "Toner", "version": "1.0.0", "api": 3, "entry": {"wasm": "toner.wasm"}, "permissions": ["document.write"]}"#,
+    )
+    .unwrap();
+    let plugin = craft_plugin::Plugin::new().effect(Tone).command_on("edit", "Edit", |invoke: &Invoke| {
+        doc_core::edit(serde_json::from_value(invoke.args.clone())?)?;
+        Ok(())
+    });
+    let plugin = TestPlugin::with_manifest(manifest, plugin).unwrap();
+    let mut doc = FakeDoc::new();
+    let layer = doc.add_layer("Plate", LayerKind::Null);
+    let (effect, _) = doc.add_effect(layer, "test.toner.tone").unwrap();
+    plugin.set_doc(doc);
+    (plugin, NodeRef(effect))
+}
+
+fn set(plugin: &TestPlugin, node: NodeRef, prop: &str, value: DocValue) -> Result<(), String> {
+    let mut edit = DocEdit::new("Tone");
+    edit.step(DocOp::Set { node: node.into(), prop: prop.into(), value });
+    plugin.run("edit", Invoke { args: json!(edit), ..Invoke::default() }).map(drop)
+}
+
+#[test]
+fn a_plugin_sets_its_own_effect_param_through_the_document_with_no_schema_setup() {
+    let (plugin, effect) = toned();
+    let wanted = [("curve", DocValue::Text("0,0 1,0.5".into())), ("blend", DocValue::Enum("screen".into()))];
+    for (prop, value) in &wanted {
+        set(&plugin, effect, prop, value.clone()).unwrap();
+    }
+    let read = DocRead::Get { node: effect, props: wanted.iter().map(|(prop, _)| (*prop).into()).collect(), at: None };
+    let landed = wanted.iter().map(|(_, value)| Some(value.clone())).collect();
+    assert_eq!(plugin.doc().read(&[read]).unwrap(), [DocInfo::Values(landed)]);
+}
+
+#[test]
+fn a_param_of_an_effect_the_plugin_does_not_own_is_still_refused() {
+    let (plugin, effect) = toned();
+    let before = plugin.doc();
+    let foreign = set(&plugin, effect, "radius", DocValue::Number(4.0)).unwrap_err();
+    assert!(foreign.contains("radius"), "{foreign}");
+    let unlisted = set(&plugin, effect, "blend", DocValue::Enum("multiply".into())).unwrap_err();
+    assert!(unlisted.contains("multiply") || unlisted.contains("blend"), "{unlisted}");
+    assert_eq!(plugin.doc(), before);
 }

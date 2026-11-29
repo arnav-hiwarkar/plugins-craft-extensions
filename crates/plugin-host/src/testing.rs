@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use craft_plugin::doc_core::{Schema, motion};
 use craft_plugin::{
     AppEvent, AudioRequest, Call, Channel, Dropped, EffectSpec, FrameRequest, LayerPlacement, Layout, ListEvent, MaskPath, Overlay, PanelReply,
     ParamKind, ParamsAt, Pixel, PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx,
@@ -354,17 +355,21 @@ struct TestHost<'a> {
     layer_size: [f64; 2],
     spec: Option<&'a EffectSpec>,
     cancel: Option<&'a Arc<AtomicBool>>,
-    schema: craft_plugin::doc_core::Schema,
+    schema: Schema,
 }
 
-fn doc_schema(recorder: &Mutex<Recorder>) -> craft_plugin::doc_core::Schema {
-    recorder.lock().map(|recorder| recorder.doc.schema.clone()).unwrap_or_else(|_| craft_plugin::doc_core::motion::schema("testcraft"))
+fn doc_schema(plugin: &TestPlugin) -> Schema {
+    let document = plugin.recorder.lock().map(|recorder| recorder.doc.schema.clone());
+    let mut schema = document.unwrap_or_else(|_| motion::schema("testcraft"));
+    let own = plugin.plugin.contributions().effects.iter().flat_map(motion::effect_props);
+    schema.add_props(motion::EFFECT, own).ok();
+    schema
 }
 
 impl<'a> TestHost<'a> {
-    fn bare(recorder: &'a Mutex<Recorder>) -> TestHost<'a> {
+    fn bare(plugin: &'a TestPlugin) -> TestHost<'a> {
         TestHost {
-            recorder,
+            recorder: &plugin.recorder,
             source: None,
             layers: None,
             masks: &[],
@@ -376,7 +381,7 @@ impl<'a> TestHost<'a> {
             layer_size: [0.0; 2],
             spec: None,
             cancel: None,
-            schema: doc_schema(recorder),
+            schema: doc_schema(plugin),
         }
     }
 }
@@ -823,14 +828,15 @@ impl TestPlugin {
     }
 
     pub fn data(&self, place: Place, key: &str) -> Option<Vec<u8>> {
-        TestHost::bare(&self.recorder).data("", place, key).ok().flatten()
+        TestHost::bare(self).data("", place, key).ok().flatten()
     }
 
     pub fn set_data(&self, place: Place, key: &str, value: &[u8]) -> Result<(), String> {
-        TestHost::bare(&self.recorder).set_data("", place, key, Some(value.to_vec()))
+        TestHost::bare(self).set_data("", place, key, Some(value.to_vec()))
     }
 
-    /// The document the plugin reads and edits through `craft_plugin::doc`.
+    /// The document the plugin reads and edits through `craft_plugin::doc`. Its reads and edits are checked against
+    /// its schema with the params of the plugin's own effects added.
     pub fn doc(&self) -> FakeDoc {
         self.recorder.lock().map(|recorder| recorder.doc.clone()).unwrap_or_default()
     }
@@ -868,25 +874,22 @@ impl TestPlugin {
     /// Runs a command as the app would from `invoke.from`, with its clicked nodes, keys and automation args, and
     /// returns what the command returns.
     pub fn run(&self, id: &str, invoke: craft_plugin::Invoke) -> Result<serde_json::Value, String> {
-        self.plugin.run_command(&mut TestHost::bare(&self.recorder), id, invoke).map_err(|e| e.to_string())
+        self.plugin.run_command(&mut TestHost::bare(self), id, invoke).map_err(|e| e.to_string())
     }
 
     /// Sends an app event to the plugin's listeners, as the app does with no panel open.
     pub fn event(&self, event: AppEvent) -> Result<(), String> {
-        self.plugin.event(&mut TestHost::bare(&self.recorder), event, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
+        self.plugin.event(&mut TestHost::bare(self), event, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
     }
 
     /// Runs timer `name` once; `Ok(false)` when it is still running elsewhere.
     pub fn timer(&self, name: &str) -> Result<bool, String> {
-        self.plugin.timer(&mut TestHost::bare(&self.recorder), name, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
+        self.plugin.timer(&mut TestHost::bare(self), name, craft_plugin::Invoke::default()).map_err(|e| e.to_string())
     }
 
     pub fn press(&self, effect: &str, param: &str) -> Result<(), String> {
         let call = Call::Raster(RasterCall::Button { effect: effect.into(), param: param.into(), instance: 1, layer: 1 });
-        self.plugin
-            .call::<serde_json::Value>(&call, None, crate::CallHost::Raster(&mut TestHost::bare(&self.recorder)))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.plugin.call::<serde_json::Value>(&call, None, crate::CallHost::Raster(&mut TestHost::bare(self))).map(|_| ()).map_err(|e| e.to_string())
     }
 
     pub fn task(&self, id: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -894,7 +897,7 @@ impl TestPlugin {
     }
 
     pub fn start(&self, id: &str, args: serde_json::Value) -> Result<u64, String> {
-        self.plugin.start(id, args, &TestHost::bare(&self.recorder)).map_err(|e| e.to_string())
+        self.plugin.start(id, args, &TestHost::bare(self)).map_err(|e| e.to_string())
     }
 
     pub fn cancel(&self, task: u64) -> bool {
@@ -902,7 +905,7 @@ impl TestPlugin {
     }
 
     pub fn wait(&self, started: u64) -> Result<serde_json::Value, String> {
-        let mut host = TestHost::bare(&self.recorder);
+        let mut host = TestHost::bare(self);
         let deadline = Instant::now() + TASK_WAIT;
         loop {
             self.plugin.pump(&mut host);
@@ -919,12 +922,12 @@ impl TestPlugin {
 
     pub fn migrate(&self, effect: &str, from: u32, values: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, String> {
         let call = Call::Core(CoreCall::Migrate { effect: effect.into(), from, values });
-        self.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder))).map_err(|e| e.to_string())
+        self.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(self))).map_err(|e| e.to_string())
     }
 
     pub fn tool(&self, id: &str, event: ToolEvent) -> Result<Overlay, String> {
         self.plugin
-            .call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, crate::CallHost::Core(&mut TestHost::bare(&self.recorder)))
+            .call(&Call::Core(CoreCall::Tool { tool: id.into(), event }), None, crate::CallHost::Core(&mut TestHost::bare(self)))
             .map_err(|e| e.to_string())
     }
 
@@ -1265,7 +1268,7 @@ impl Render<'_> {
             layer_size: cx.layer_size,
             spec: self.plugin.spec(&self.effect).ok(),
             cancel: self.cancel.as_ref(),
-            schema: doc_schema(&self.plugin.recorder),
+            schema: doc_schema(self.plugin),
         }
     }
 
@@ -1404,7 +1407,7 @@ impl<'a> PanelTest<'a> {
         self.calls += 1;
         let call = Call::Core(CoreCall::Panel { panel: self.id.clone(), input });
         let reply: Result<PanelReply, String> =
-            self.plugin.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(&self.plugin.recorder))).map_err(|e| e.to_string());
+            self.plugin.plugin.call(&call, None, crate::CallHost::Core(&mut TestHost::bare(self.plugin))).map_err(|e| e.to_string());
         let failed = reply.as_ref().err().cloned();
         self.retained.finish(reply, self.now);
         for event in self.state.iter().filter(|event| event.topic() != Topic::Edit && !subscribed.contains(&event.topic())) {
