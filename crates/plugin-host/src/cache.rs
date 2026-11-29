@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_larger_than_the_budget_is_refused() {
+    fn an_entry_over_the_budget_is_refused() {
         let cache = Cache::new(68);
         assert_eq!(cache.put("a".into(), &[0; 4]), Err("4 bytes is more than the plugin cache holds".into()));
     }
