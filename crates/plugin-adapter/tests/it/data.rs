@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_plugin::{MAX_DATA_KEY, MAX_DATA_PER_PLUGIN, MAX_DATA_VALUE};
@@ -40,4 +41,31 @@ fn plugin_data_is_held_to_the_kits_limits() {
     assert!(bag.set("acme.glow", "small", bytes("v"), MAX_DATA_PER_PLUGIN).is_err(), "what it holds elsewhere in the document counts");
     assert!(bag.is_empty(), "a refused write leaves nothing behind");
     assert!(bag.set("acme.glow", "small", bytes("v"), MAX_DATA_PER_PLUGIN - 16).is_ok());
+}
+
+fn hashed(bag: &DataBag) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bag.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[test]
+fn equal_plugin_data_hashes_the_same_in_any_order_and_a_changed_value_does_not() {
+    let entries = [("other.fx", "size", "4"), ("acme.glow", "look", "soft"), ("acme.glow", "amount", "2")];
+    let filled = |order: [usize; 3]| {
+        let mut bag = DataBag::default();
+        for at in order {
+            let (plugin, key, value) = entries[at];
+            bag.set(plugin, key, bytes(value), 0).unwrap();
+        }
+        bag
+    };
+    let (one, other) = (filled([0, 1, 2]), filled([2, 1, 0]));
+    assert_eq!(hashed(&one), hashed(&other));
+    let listed: Vec<_> = one.iter().map(|(plugin, held)| (plugin, held.keys().map(String::as_str).collect::<Vec<_>>())).collect();
+    assert_eq!(listed, [("acme.glow", vec!["amount", "look"]), ("other.fx", vec!["size"])]);
+
+    let mut changed = other.clone();
+    changed.set("acme.glow", "look", bytes("hard"), 0).unwrap();
+    assert_ne!(hashed(&changed), hashed(&one));
 }
