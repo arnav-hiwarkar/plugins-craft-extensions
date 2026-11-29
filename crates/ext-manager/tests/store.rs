@@ -188,6 +188,24 @@ fn a_kept_download_that_no_longer_matches_the_catalogue_is_deleted_not_rolled_ba
 }
 
 #[test]
+fn a_keep_never_writes_over_another_keeps_staging_file() {
+    let world = World::new();
+    world.publish(1, &["1.0.0"], "");
+    let downloads = world.suite.path().join("downloads").join(ID);
+    std::fs::create_dir_all(&downloads).unwrap();
+    let theirs = downloads.join("1.0.0.part");
+    std::fs::write(&theirs, b"another keep, half written").unwrap();
+    let mut store = world.open();
+    store.install(Source::Catalogue(ID.to_string())).unwrap();
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"another keep, half written");
+    let kept = downloads.join("1.0.0.craftplugin");
+    assert_eq!(std::fs::read(&kept).unwrap(), archive("1.0.0"));
+    store.uninstall(ID).unwrap();
+    assert!(!kept.exists());
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"another keep, half written");
+}
+
+#[test]
 fn enabling_files_that_changed_after_the_sheet_was_shown_is_refused() {
     let world = World::new();
     world.publish(1, &["1.0.0"], "");
