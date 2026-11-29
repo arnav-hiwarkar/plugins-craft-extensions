@@ -1,5 +1,11 @@
 //! The `motion` family: comps, layers, effects, masks, keys and markers, as typed reads and edits over the
 //! document protocol. An app whose schema covers [`family`] answers everything here.
+//!
+//! A motion key's time is in composition seconds, in reads and in edits, wherever its layer starts. An app that keeps
+//! layer time converts both ways.
+//!
+//! In this family every time and every speed is per composition second; on a stretched layer the app converts speeds as
+//! well as times.
 
 use std::collections::BTreeMap;
 
@@ -282,14 +288,13 @@ fn both<T: Copy>(value: Option<&DocValue>, of: impl Fn(&DocValue) -> Option<T>) 
     }
 }
 
-/// A motion key as the document protocol carries it: its time in seconds, and its interpolation, eases, spatial
-/// tangents and flags under [`Key::more`].
+/// A motion key as the document protocol carries it: its time in composition seconds, and its interpolation, eases,
+/// spatial tangents and flags under [`Key::more`].
 pub fn key(key: &doc::Key) -> Key {
     let interp = |interp: &Interp| DocValue::Enum(INTERPS.iter().find(|(known, _)| known == interp).map_or("linear", |(_, name)| name).into());
-    let ease = |ease: &Ease| DocValue::Point(vec![ease.speed, ease.influence]);
     let mut more = BTreeMap::from([("interp".to_string(), pair(interp, &key.interp))]);
     if !key.ease.is_empty() {
-        more.insert("ease".into(), DocValue::List(key.ease.iter().map(|sides| pair(ease, sides)).collect()));
+        more.insert("ease".into(), eases_value(&key.ease));
     }
     if let Some(spatial) = &key.spatial {
         more.insert("spatial".into(), pair(|tangent: &[f64; 3]| DocValue::Point(tangent.to_vec()), spatial));
@@ -309,17 +314,12 @@ pub fn motion_key(key: &Key) -> Option<doc::Key> {
         DocValue::Enum(name) => INTERPS.iter().find(|(_, known)| known == name).map(|(interp, _)| *interp),
         _ => None,
     };
-    let ease = |value: &DocValue| match value {
-        DocValue::Point(point) => <[f64; 2]>::try_from(point.as_slice()).ok().map(|[speed, influence]| Ease { speed, influence }),
-        _ => None,
-    };
     let tangent = |value: &DocValue| match value {
         DocValue::Point(point) => <[f64; 3]>::try_from(point.as_slice()).ok(),
         _ => None,
     };
     let eases = match key.more.get("ease") {
-        Some(DocValue::List(eases)) => eases.iter().map(|sides| both(Some(sides), ease)).collect::<Option<Vec<_>>>()?,
-        Some(_) => return None,
+        Some(eases) => eases_of(eases)?,
         None => Vec::new(),
     };
     let on = |name: &str| matches!(key.more.get(name), Some(DocValue::Bool(true)));
@@ -336,6 +336,71 @@ pub fn motion_key(key: &Key) -> Option<doc::Key> {
         auto_bezier: on("auto_bezier"),
         roving: on("roving"),
     })
+}
+
+fn eases_value(eases: &[[Ease; 2]]) -> DocValue {
+    let side = |ease: &Ease| DocValue::Point(vec![ease.speed, ease.influence]);
+    DocValue::List(eases.iter().map(|sides| pair(side, sides)).collect())
+}
+
+fn eases_of(value: &DocValue) -> Option<Vec<[Ease; 2]>> {
+    let side = |value: &DocValue| match value {
+        DocValue::Point(point) => <[f64; 2]>::try_from(point.as_slice()).ok().map(|[speed, influence]| Ease { speed, influence }),
+        _ => None,
+    };
+    match value {
+        DocValue::List(eases) => eases.iter().map(|sides| both(Some(sides), side)).collect(),
+        _ => None,
+    }
+}
+
+const SPATIAL_PROPERTY: &str = "spatial_property";
+const PATH_LENGTH: &str = "path_length";
+const AUTO_EASE: &str = "auto_ease";
+
+/// What the app knows about a key beyond what a plugin sets. The app puts it on the keys it answers
+/// [`DocRead::Keys`] with; an edit that writes keys ignores it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyInfo {
+    /// The key is on a spatial property: its value moves along a motion path, so one ease covers every dimension and
+    /// speeds are path units per second.
+    pub spatial: bool,
+    /// The length of the motion path from this key to the next, in the property's units. `None` off a spatial property
+    /// and on the last key.
+    pub path_length: Option<f64>,
+    /// While the key's ease is automatic ([`doc::Key::auto_bezier`]), the eases the app computes and plays in place of
+    /// the stored [`doc::Key::ease`]: `[in, out]` per eased dimension, one on a spatial property, in the same units. A
+    /// linear or hold side still plays as its interpolation says. `None` when the stored ease is what plays.
+    pub auto_ease: Option<Vec<[Ease; 2]>>,
+}
+
+/// The [`KeyInfo`] the app put on `key`.
+pub fn key_info(key: &Key) -> KeyInfo {
+    let path_length = match key.more.get(PATH_LENGTH) {
+        Some(DocValue::Number(length)) => Some(*length),
+        _ => None,
+    };
+    KeyInfo {
+        spatial: matches!(key.more.get(SPATIAL_PROPERTY), Some(DocValue::Bool(true))),
+        path_length,
+        auto_ease: key.more.get(AUTO_EASE).and_then(eases_of),
+    }
+}
+
+/// `key` carrying `info` and no other, for an app answering [`DocRead::Keys`].
+pub fn with_info(mut key: Key, info: &KeyInfo) -> Key {
+    let entries = [
+        (SPATIAL_PROPERTY, info.spatial.then_some(DocValue::Bool(true))),
+        (PATH_LENGTH, info.path_length.map(DocValue::Number)),
+        (AUTO_EASE, info.auto_ease.as_deref().map(eases_value)),
+    ];
+    for (name, entry) in entries {
+        match entry {
+            Some(entry) => key.more.insert(name.into(), entry),
+            None => key.more.remove(name),
+        };
+    }
+    key
 }
 
 fn create(kind: &str, parent: Ref, props: Vec<(&str, DocValue)>) -> DocOp {
@@ -499,6 +564,18 @@ mod tests {
         }
         let frames = Key { time: Time::Count(3), value: DocValue::Number(1.0), more: BTreeMap::new() };
         assert_eq!(motion_key(&frames), None, "a motion key is in seconds");
+    }
+
+    #[test]
+    fn a_motion_keys_info_reads_back_and_the_typed_key_leaves_it_behind() {
+        let sent = doc::Key { time: 1.0, value: doc::DocValue::List(vec![10.0, 20.0]), auto_bezier: true, ..Default::default() };
+        let auto = vec![[Ease { speed: 40.0, influence: 16.0 }, Ease { speed: 45.0, influence: 17.0 }]];
+        let info = KeyInfo { spatial: true, path_length: Some(250.0), auto_ease: Some(auto) };
+        let told = with_info(key(&sent), &info);
+        assert_eq!(key_info(&told), info);
+        assert_eq!(motion_key(&told), Some(sent.clone()), "a write takes the key and none of its info");
+        assert_eq!(key_info(&key(&sent)), KeyInfo::default());
+        assert_eq!(with_info(told, &KeyInfo::default()), key(&sent), "info is replaced, not added to");
     }
 
     #[test]

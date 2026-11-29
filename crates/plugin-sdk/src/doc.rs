@@ -132,7 +132,8 @@ pub struct Ease {
     pub influence: f64,
 }
 
-/// One keyframe. `interp`, `ease` (one pair per dimension) and `spatial` (in and out tangents) are `[in, out]`.
+/// One keyframe at `time` composition seconds. `interp`, `ease` (one pair per dimension) and `spatial` (in and out
+/// tangents) are `[in, out]`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Key {
     pub time: f64,

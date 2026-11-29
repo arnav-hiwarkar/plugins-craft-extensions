@@ -209,3 +209,44 @@ fn a_file_param_is_read_at_render_and_keyed_by_its_digest() {
     assert_ne!(key(&saved), key(&resaved), "a changed file is a new cache key");
     assert_eq!(key(&resaved), key(&resaved));
 }
+
+#[test]
+fn the_fake_document_says_which_keys_are_on_a_path_how_long_it_is_and_what_an_automatic_ease_comes_to() {
+    use craft_plugin::doc_core::{self as core, NodeRef};
+
+    let mut fake = FakeDoc::new();
+    let layer = NodeRef(fake.add_layer("Solid", LayerKind::Null).0);
+    let key = |time: f64, value: DocValue| Key { time, value, auto_bezier: true, ..Key::default() };
+    let point = |x: f64, y: f64| DocValue::List(vec![x, y]);
+    let mut leaving_sideways = key(0.0, point(0.0, 0.0));
+    leaving_sideways.spatial = Some([[0.0; 3], [0.0, 60.0, 0.0]]);
+    let positions = [leaving_sideways, key(1.0, point(30.0, 40.0)), key(3.0, point(90.0, 120.0))];
+    let opacities = [key(0.0, DocValue::Number(0.0)), key(1.0, DocValue::Number(10.0)), key(4.0, DocValue::Number(40.0))];
+    let write = |fake: &mut FakeDoc, prop: &str, keys: Vec<core::Key>| {
+        let op = core::DocOp::SetKeys { node: layer.into(), prop: prop.into(), keys, replace: true };
+        fake.apply_edit(&core::DocEdit { label: "Key".into(), ops: vec![op] }, |_, _| Ok(Value::Null)).unwrap();
+    };
+    let read = |fake: &FakeDoc, prop: &str| {
+        let mut answers = fake.read(&[core::DocRead::Keys { node: layer, prop: prop.into() }]).unwrap();
+        let core::DocInfo::Keys(keys) = answers.remove(0) else { panic!("keys") };
+        keys
+    };
+    write(&mut fake, "transform/position", positions.iter().map(motion::key).collect());
+    write(&mut fake, "transform/opacity", opacities.iter().map(motion::key).collect());
+
+    let position = read(&fake, "transform/position");
+    let path: Vec<motion::KeyInfo> = position.iter().map(motion::key_info).collect();
+    assert!(path.iter().all(|info| info.spatial), "{path:?}");
+    assert!(path[0].path_length > Some(51.0), "a curved segment is longer than its chord of 50: {path:?}");
+    assert!((path[1].path_length.unwrap() - 100.0).abs() < 1e-6 && path[2].path_length.is_none(), "{path:?}");
+    let auto = path[1].auto_ease.as_deref().unwrap();
+    assert!(auto.len() == 1 && (auto[0][1].speed - 50.0).abs() < 1e-9, "one ease along the path, from key 0 to key 2: {auto:?}");
+    assert!(path[0].auto_ease.is_none() && path[2].auto_ease.is_none(), "an end key plays its stored ease");
+
+    let opacity: Vec<motion::KeyInfo> = read(&fake, "transform/opacity").iter().map(motion::key_info).collect();
+    assert!(opacity.iter().all(|info| !info.spatial && info.path_length.is_none()), "{opacity:?}");
+    assert!((opacity[1].auto_ease.as_deref().unwrap()[0][0].speed - 10.0).abs() < 1e-9, "{opacity:?}");
+
+    write(&mut fake, "transform/position", position.clone());
+    assert_eq!(read(&fake, "transform/position"), position, "keys written back with their info read the same");
+}
