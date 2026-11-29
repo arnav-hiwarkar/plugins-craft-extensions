@@ -4,6 +4,7 @@ mod bundle;
 mod check;
 mod dev;
 mod fixture;
+mod kit;
 mod new;
 mod pack;
 mod pin;
@@ -17,6 +18,8 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "Usage: craft-ext new <name> [--template effect|gpu-effect|panel|tool|task|data] | build [directory] | check [--bless] [directory] | store | pin --check [directory]... | pin <rev> [directory]
+  new and pin <rev> record a kit commit only when it is on a remote branch and the kit checkout is clean:
+    [--kit DIR] names the checkout (default: the one craft-ext was built from), [--allow-unpublished] skips the check
   pack [directory] [--native] [--out DIR]
   render [directory] [--effect ID] [--set ID=VALUE]... [--in IN.png | --pattern NAME] [--size WxH] [--time S] [--scale F] [--rounds N] [--compare STORED.png] [--native] [--out OUT.png]
   bench [directory] [--rounds N] [--size WxH]...
@@ -35,7 +38,7 @@ enum Command {
     Dev(Vec<OsString>),
     Store(Vec<OsString>),
     PinCheck(Vec<PathBuf>),
-    PinBump { rev: String, directory: PathBuf },
+    PinBump { rev: String, flags: args::Flags },
 }
 
 impl Command {
@@ -75,8 +78,9 @@ impl Command {
                 }
                 _ => Err(USAGE.into()),
             },
-            (Some("pin"), [rev, dir @ ..]) if !rev.to_string_lossy().starts_with('-') => {
-                Ok(Self::PinBump { rev: rev.to_str().ok_or("revisions must be valid UTF-8")?.into(), directory: directory(dir)? })
+            (Some("pin"), [rev, rest @ ..]) if !rev.to_string_lossy().starts_with('-') => {
+                let flags = args::Flags::parse(rest, &[kit::CHECKOUT], &[kit::WAIVE])?;
+                Ok(Self::PinBump { rev: rev.to_str().ok_or("revisions must be valid UTF-8")?.into(), flags })
             }
             _ => Err(USAGE.into()),
         }
@@ -97,7 +101,7 @@ impl Command {
             Self::Bench(args) => render::bench(&args),
             Self::Dev(args) => dev::run(&args),
             Self::PinCheck(roots) => pin::run_check(&roots),
-            Self::PinBump { rev, directory } => pin::run_bump(&directory, &rev),
+            Self::PinBump { rev, flags } => pin::run_bump(&flags, &rev),
         }
     }
 }

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const WASM: &[u8] = include_bytes!("fixtures/shared.wasm");
+const UNPUBLISHED: &str = "--allow-unpublished";
 
 fn invoke(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_craft-ext")).current_dir(dir).args(args).output().unwrap()
@@ -18,7 +19,7 @@ fn succeeds(dir: &Path, args: &[&str]) -> String {
 #[test]
 fn a_new_standalone_plugin_packs_only_manifest_files_in_sorted_order() {
     let temp = tempfile::tempdir().unwrap();
-    succeeds(temp.path(), &["new", "soft-glow"]);
+    succeeds(temp.path(), &["new", "soft-glow", UNPUBLISHED]);
     let project = temp.path().join("soft-glow");
     let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap();
     assert!(cargo.contains("[workspace]"));
@@ -82,13 +83,76 @@ fn a_packed_plugin_carries_its_assets_folder() {
 #[test]
 fn new_pins_the_sdk_rev() {
     let temp = tempfile::tempdir().unwrap();
-    succeeds(temp.path(), &["new", "soft-glow"]);
+    succeeds(temp.path(), &["new", "soft-glow", UNPUBLISHED]);
     let output = Command::new("git").current_dir(env!("CARGO_MANIFEST_DIR")).args(["rev-parse", "HEAD"]).output().unwrap();
     let head = String::from_utf8(output.stdout).unwrap();
     let head = head.trim();
     let cargo = fs::read_to_string(temp.path().join("soft-glow/Cargo.toml")).unwrap();
     assert!(cargo.contains(&format!("craft-plugin = {{ git = \"{KIT}\", rev = \"{head}\" }}")), "{cargo}");
     assert_eq!(succeeds(temp.path(), &["pin", "--check", "soft-glow"]), format!("pinned to {KIT} at {head}\n"));
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let own = ["user.name=kit", "user.email=kit@example.com", "commit.gpgsign=false", "core.hooksPath=/dev/null"];
+    let output = Command::new("git").current_dir(dir).args(own.iter().flat_map(|set| ["-c", set])).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn refused(output: Output, needle: &str) {
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && error.contains(needle) && error.contains(UNPUBLISHED), "{error}");
+}
+
+#[test]
+fn new_records_its_commit_only_when_the_kit_checkout_is_clean_and_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    git(dir.path(), &["clone", "--quiet", "--shared", source.to_str().unwrap(), "kit"]);
+    let kit = dir.path().join("kit");
+    git(&kit, &["remote", "remove", "origin"]);
+    let new = |name: &str| invoke(dir.path(), &["new", name, "--kit", "kit"]);
+
+    refused(new("unpushed"), "is not on any remote branch");
+    assert!(!dir.path().join("unpushed").exists());
+    git(&kit, &["update-ref", "refs/remotes/origin/plugins", "HEAD"]);
+    succeeds(dir.path(), &["new", "pushed", "--kit", "kit"]);
+    fs::write(kit.join("untracked.rs"), "").unwrap();
+    refused(new("dirty"), "has uncommitted changes");
+    assert!(!dir.path().join("dirty").exists());
+    succeeds(dir.path(), &["new", "waived", "--kit", "kit", UNPUBLISHED]);
+
+    git(dir.path(), &["init", "--quiet", "other"]);
+    refused(invoke(dir.path(), &["new", "elsewhere", "--kit", "other"]), "is not in the kit checkout");
+}
+
+#[test]
+fn pin_writes_a_commit_only_when_the_kit_checkout_is_clean_and_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "kit"]);
+    let kit = dir.path().join("kit");
+    let commit = |message: &str| {
+        git(&kit, &["commit", "--quiet", "--allow-empty", "-m", message]);
+        git(&kit, &["rev-parse", "HEAD"])
+    };
+    let (first, second) = (commit("first"), commit("second"));
+    let app = dir.path().join("app");
+    pinned_tree(&app, REV);
+    let manifest = || fs::read_to_string(app.join("Cargo.toml")).unwrap();
+    let before = manifest();
+    let pin = |rev: &str| invoke(dir.path(), &["pin", rev, "app", "--kit", "kit"]);
+
+    refused(pin(&second), "is not on any remote branch");
+    git(&kit, &["update-ref", "refs/remotes/origin/plugins", &first]);
+    refused(pin(&second), "is not on any remote branch");
+    write(&kit.join("scratch.txt"), "");
+    refused(pin(&first), "has uncommitted changes");
+    assert_eq!(manifest(), before, "a refused pin rewrites nothing");
+
+    write(&kit.join(".cargo-ok"), "");
+    refused(pin(&first), "cannot show that");
+    assert!(pin(&second).status.success(), "Cargo's checkout of a commit it fetched needs no remote branch");
+    assert!(manifest().contains(&second));
 }
 
 fn with_simd(module: &[u8]) -> Vec<u8> {
@@ -163,7 +227,7 @@ fn build_packages_the_wasm_artifact_reported_by_cargo() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    succeeds(dir.path(), &["new", "tint"]);
+    succeeds(dir.path(), &["new", "tint", UNPUBLISHED]);
     let project = dir.path().join("tint");
     let artifact = dir.path().join("non-default-target").join("tint.wasm");
     fs::create_dir(artifact.parent().unwrap()).unwrap();
@@ -328,7 +392,7 @@ fn a_tree_pinned_by_one_rev_passes() {
     let dir = tempfile::tempdir().unwrap();
     pinned_tree(dir.path(), REV);
     assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {REV}\n"));
-    assert_eq!(succeeds(dir.path(), &["pin", REV]), "");
+    assert_eq!(succeeds(dir.path(), &["pin", REV, UNPUBLISHED]), "");
 }
 
 #[test]
@@ -338,7 +402,7 @@ fn pin_check_names_an_unreadable_manifest() {
     write(&dir.path().join("xtask/templates/Cargo.toml"), "[dependencies]\ncraft-plugin = { {{kit}} }\n");
     let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
     check_fails(dir.path(), &["pin", "--check"], "xtask/templates/Cargo.toml: not valid TOML");
-    check_fails(dir.path(), &["pin", NEXT], "xtask/templates/Cargo.toml: not valid TOML");
+    check_fails(dir.path(), &["pin", NEXT, UNPUBLISHED], "xtask/templates/Cargo.toml: not valid TOML");
     assert_eq!(fs::read_to_string(dir.path().join("Cargo.toml")).unwrap(), manifest, "nothing is rewritten");
 }
 
@@ -402,7 +466,7 @@ fn pin_leaves_a_manifest_without_kit_crates_untouched() {
     pinned_tree(dir.path(), REV);
     let other = "[package]\r\nname = \"svg\"\r\n\r\n[dependencies]\r\nserde   = { version = \"1\" }  # kept\r\ncraft-svg = { workspace = true }\r\n";
     write(&dir.path().join("crates/svg/Cargo.toml"), other);
-    let printed = succeeds(dir.path(), &["pin", NEXT]);
+    let printed = succeeds(dir.path(), &["pin", NEXT, UNPUBLISHED]);
     assert!(!printed.contains("svg"), "{printed}");
     assert_eq!(fs::read(dir.path().join("crates/svg/Cargo.toml")).unwrap(), other.as_bytes());
 }
@@ -437,10 +501,10 @@ fn pin_keeps_crlf_line_endings() {
     let filled = |lines: &[&str]| lines.join("\r\n").replace("{KIT}", KIT).replace("{REV}", REV).replace("{NEXT}", NEXT);
     let manifest = dir.path().join("Cargo.toml");
     write(&manifest, &filled(&before));
-    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "rewrote ./Cargo.toml\n");
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT, UNPUBLISHED]), "rewrote ./Cargo.toml\n");
     assert_eq!(fs::read_to_string(&manifest).unwrap(), filled(&after));
     assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {NEXT}\n"));
-    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT, UNPUBLISHED]), "");
 }
 
 #[test]
@@ -450,7 +514,7 @@ fn bump_rewrites_every_manifest() {
     kit_tree(dir.path(), libs, "branch = \"kit\"", &format!("branch=kit#{REV}"));
     let app = fs::read_to_string(dir.path().join("crates/app/Cargo.toml")).unwrap();
     let ignored = fs::read_to_string(dir.path().join("plugins/glow/target/debug/Cargo.toml")).unwrap();
-    let printed = succeeds(dir.path(), &["pin", NEXT]);
+    let printed = succeeds(dir.path(), &["pin", NEXT, UNPUBLISHED]);
     assert!(printed.contains("rewrote ./Cargo.toml\n") && printed.contains("rewrote ./plugins/glow/Cargo.toml\n"), "{printed}");
     assert!(printed.contains(&format!("./Cargo.lock: run `cargo update -p craft-plugin --precise {NEXT}` in .")), "{printed}");
     let root = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
@@ -466,7 +530,7 @@ fn bump_rewrites_every_manifest() {
         &format!("version = 4\n\n[[package]]\nname = \"craft-plugin\"\nsource = \"git+{KIT}?rev={NEXT}#{NEXT}\"\n"),
     );
     assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {NEXT}\n"));
-    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT, UNPUBLISHED]), "");
     check_fails(dir.path(), &["pin", "abc"], "a full 40-character lowercase hex commit");
 }
 
@@ -681,7 +745,7 @@ const CRAFT_EXT: &str = env!("CARGO_BIN_EXE_craft-ext");
 fn every_code_template_passes_its_own_tests_and_checks_with_only_the_placeholder_warning() {
     let dir = tempfile::tempdir().unwrap();
     for (template, name) in [("effect", "settings"), ("gpu-effect", "gpu-effect"), ("panel", "panel"), ("tool", "tool"), ("task", "task")] {
-        succeeds(dir.path(), &["new", name, "--template", template]);
+        succeeds(dir.path(), &["new", name, "--template", template, UNPUBLISHED]);
         let project = dir.path().join(name);
         use_this_kit(&project);
         if template != "effect" {
@@ -722,7 +786,7 @@ fn the_quickstart_block_is_what_new_writes_and_it_builds_and_passes_its_fixture(
     let quickstart = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/authors/quickstart.md")).unwrap();
     let block = quickstart.split("```rust\n").nth(1).and_then(|rest| rest.split("```").next()).expect("a rust block");
     let dir = tempfile::tempdir().unwrap();
-    succeeds(dir.path(), &["new", "my-tint"]);
+    succeeds(dir.path(), &["new", "my-tint", UNPUBLISHED]);
     let project = dir.path().join("my-tint");
     assert_eq!(fs::read_to_string(project.join("src/lib.rs")).unwrap(), block);
     use_this_kit(&project);
