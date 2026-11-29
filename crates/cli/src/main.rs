@@ -21,6 +21,7 @@ const USAGE: &str = "Usage: craft-ext new <name> [--template effect|gpu-effect|p
   render [directory] [--effect ID] [--set ID=VALUE]... [--in IN.png | --pattern NAME] [--size WxH] [--time S] [--scale F] [--rounds N] [--compare STORED.png] [--native] [--out OUT.png]
   bench [directory] [--rounds N] [--size WxH]...
   dev [directory] [--bridge PORT]
+  store enable <id> --digest <hex> [--full-access] ...: approves the build `store list` showed; see craft-ext store --help
 A native build runs in craft-plugin-helper, found beside craft-ext or named by CRAFT_PLUGIN_HELPER.";
 
 enum Command {
