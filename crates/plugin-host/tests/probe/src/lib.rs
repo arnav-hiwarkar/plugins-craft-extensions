@@ -1135,6 +1135,29 @@ impl Effect for MaskCover {
     }
 }
 
+struct SelfMask;
+
+impl Effect for SelfMask {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("self-mask", "Self Mask", "Probe").reads_masks()
+    }
+
+    fn layout(&self, _cx: &Cx) -> Layout {
+        Layout::pointwise()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        let cover = cx.mask_coverage(None)?;
+        let x0 = frame.origin[0];
+        for (y, row) in frame.rows_mut() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                pixel[3] *= cover.as_ref().and_then(|plane| plane.at(x0 + x, y)).unwrap_or(1.0);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct AuxDepth;
 
 impl Effect for AuxDepth {
@@ -1568,6 +1591,7 @@ fn make() -> Plugin {
         })
         .effect(Invert)
         .effect(ReadsFile)
+        .effect(SelfMask)
         .effect(Tinted)
         .effect(Renamed)
         .effect(Drift { declared: true })
