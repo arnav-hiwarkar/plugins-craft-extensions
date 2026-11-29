@@ -1751,6 +1751,10 @@ fn make() -> Plugin {
         })
         .command("put-table", "Put A Lookup Table", || host::cache_put("table", &[4, 5, 6]))
         .command("panic", "Panic", || panic!("oops"))
+        .command("mimic", "Mimic A Panic", || {
+            host::log(craft_plugin::LogLevel::Error, "the plugin panicked at src/lib.rs:1:1: not really");
+            std::process::abort()
+        })
         .command("approve-itself", "Approve Itself", || host::command("plugin.approve", json!({"id": "test.gate-self"})).map(|_| ()))
         .command("read-inside-edit", "Read Inside An Edit", || {
             let steps = json!([{"command": "comp.info", "params": {}}, {"command": "layer.newNull", "params": {}}]);

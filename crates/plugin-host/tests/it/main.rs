@@ -2823,6 +2823,22 @@ fn a_panic_in_a_sandboxed_plugin_logs_its_file_and_line_before_the_trap() {
 }
 
 #[test]
+fn a_guest_panic_becomes_the_traps_message() {
+    let loaded = load(Kind::Wasm, &[]);
+    let error = command(&loaded, "panic", &mut Recorder::default()).unwrap_err();
+    let said = loaded.plugin.logs(0).into_iter().find(|line| line.level == LogLevel::Panic).unwrap().message;
+    assert!(said.ends_with(": oops"), "{said}");
+    assert_eq!(error, PluginError::Trap(said));
+}
+
+#[test]
+fn a_log_line_that_starts_with_the_panic_words_is_not_taken_for_a_panic() {
+    let loaded = load(Kind::Wasm, &[]);
+    let error = command(&loaded, "mimic", &mut Recorder::default()).unwrap_err();
+    assert!(matches!(&error, PluginError::Trap(why) if !why.contains("not really")), "{error:?}");
+}
+
+#[test]
 fn a_trapped_sandboxed_render_is_reported_in_one_short_line_with_the_effect_and_the_panic_location() {
     let loaded = load(Kind::Wasm, &[]);
     let mut pixels = vec![[0.0; 4]; 2];

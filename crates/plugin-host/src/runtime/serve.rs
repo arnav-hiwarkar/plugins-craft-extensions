@@ -309,7 +309,7 @@ fn answer(cx: &mut HostCx, call: HostCall, bulk: &[u8]) -> Result<(Value, Bulk),
             let level = match asked {
                 LogLevel::Info => log::Level::Info,
                 LogLevel::Warn => log::Level::Warn,
-                LogLevel::Error => log::Level::Error,
+                LogLevel::Panic | LogLevel::Error => log::Level::Error,
             };
             log::log!(target: "plugin", level, "[{}] {message}", cx.plugin.id);
             cx.plugin.journal.push(asked, message);
