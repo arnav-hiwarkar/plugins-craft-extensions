@@ -79,3 +79,15 @@ fn a_timer_below_the_minimum_is_refused_and_due_timers_fire_once() {
     assert_eq!(due(1000), ["tick"], "once, however many ticks passed");
     assert_eq!(due(1050), Vec::<String>::new());
 }
+
+#[test]
+fn a_misplaced_modifier_is_a_load_error_naming_it() {
+    let manifest = craft_plugin::Manifest::parse(
+        r#"{"id": "test.misplaced", "name": "Misplaced", "version": "1.0.0", "api": 3, "entry": {"wasm": "misplaced.wasm"}}"#,
+    )
+    .unwrap();
+    let plugin = craft_plugin::Plugin::new().icon("list").command("tag", "Tag Layer", || Ok(()));
+    let Err(error) = TestPlugin::with_manifest(manifest, plugin) else { panic!("a plugin with a misplaced modifier loaded") };
+    assert!(error.starts_with("the plugin could not be loaded: `.icon(..)`"), "{error}");
+    assert!(error.contains("panel, command or tool"), "{error}");
+}

@@ -88,7 +88,7 @@ enum Last {
     Tool,
 }
 
-fn misplaced(last: Last, modifier: &str, kinds: &[&str]) -> ! {
+fn misplaced(last: Last, modifier: &str, kinds: &[&str]) -> String {
     let either = |words: Vec<String>| match words.split_last() {
         Some((final_word, [])) => final_word.clone(),
         Some((final_word, rest)) => format!("{} or {final_word}", rest.join(", ")),
@@ -96,7 +96,7 @@ fn misplaced(last: Last, modifier: &str, kinds: &[&str]) -> ! {
     };
     let follows = either(kinds.iter().map(|kind| kind.to_string()).collect());
     let calls = either(kinds.iter().map(|kind| format!("`.{kind}(..)`")).collect());
-    panic!("`.{modifier}(..)` sets a {follows}, but it follows {last:?}; call it right after the {calls} it belongs to")
+    format!("`.{modifier}(..)` sets a {follows}, but it follows {last:?}; call it right after the {calls} it belongs to")
 }
 
 #[derive(Default)]
@@ -110,6 +110,7 @@ pub struct Plugin {
     listeners: Vec<(Vec<Topic>, ListenFn)>,
     timers: Vec<(Timer, ListenFn)>,
     last: Last,
+    misuse: Option<String>,
 }
 
 impl Plugin {
@@ -167,9 +168,8 @@ impl Plugin {
         self
     }
 
-    pub fn shortcut(mut self, keys: &str) -> Self {
-        self.last_command("shortcut").shortcut = Some(keys.into());
-        self
+    pub fn shortcut(self, keys: &str) -> Self {
+        self.on_command("shortcut", |spec| spec.shortcut = Some(keys.into()))
     }
 
     pub fn task(mut self, id: &str, title: &str, run: impl Fn(&Task) -> Result<serde_json::Value> + Send + Sync + 'static) -> Self {
@@ -198,76 +198,73 @@ impl Plugin {
         self
     }
 
-    fn last_panel(&mut self, modifier: &str) -> &mut PanelSpec {
-        let last = self.last;
-        match (last, self.panels.last_mut()) {
-            (Last::Panel, Some((spec, _))) => spec,
-            _ => misplaced(last, modifier, &["panel"]),
+    fn on_panel(mut self, modifier: &str, set: impl FnOnce(&mut PanelSpec)) -> Self {
+        match (self.last, self.panels.last_mut()) {
+            (Last::Panel, Some((spec, _))) => set(spec),
+            _ => self.misuse(modifier, &["panel"]),
         }
+        self
     }
 
-    fn last_command(&mut self, modifier: &str) -> &mut CommandSpec {
-        let last = self.last;
-        match (last, self.commands.last_mut()) {
-            (Last::Command, Some((spec, _))) => spec,
-            _ => misplaced(last, modifier, &["command"]),
+    fn on_command(mut self, modifier: &str, set: impl FnOnce(&mut CommandSpec)) -> Self {
+        match (self.last, self.commands.last_mut()) {
+            (Last::Command, Some((spec, _))) => set(spec),
+            _ => self.misuse(modifier, &["command"]),
         }
+        self
+    }
+
+    fn misuse(&mut self, modifier: &str, kinds: &[&str]) {
+        let last = self.last;
+        self.misuse.get_or_insert_with(|| misplaced(last, modifier, kinds));
     }
 
     pub fn icon(mut self, icon: &str) -> Self {
-        let last = self.last;
-        match (last, self.panels.last_mut(), self.commands.last_mut(), self.tools.last_mut()) {
+        match (self.last, self.panels.last_mut(), self.commands.last_mut(), self.tools.last_mut()) {
             (Last::Panel, Some((spec, _)), _, _) => spec.icon = Some(icon.into()),
             (Last::Command, _, Some((spec, _)), _) => spec.icon = Some(icon.into()),
             (Last::Tool, _, _, Some((spec, _))) => spec.named_icon = Some(icon.into()),
-            _ => misplaced(last, "icon", &["panel", "command", "tool"]),
+            _ => self.misuse("icon", &["panel", "command", "tool"]),
         }
         self
     }
 
-    pub fn place(mut self, place: PanelPlace) -> Self {
-        self.last_panel("place").place = place;
-        self
+    pub fn place(self, place: PanelPlace) -> Self {
+        self.on_panel("place", |spec| spec.place = place)
     }
 
-    pub fn size(mut self, size: PanelSize) -> Self {
-        self.last_panel("size").size = size;
-        self
+    pub fn size(self, size: PanelSize) -> Self {
+        self.on_panel("size", |spec| spec.size = size)
     }
 
-    pub fn keys(mut self, chords: &[&str]) -> Self {
-        self.last_panel("keys").keys = chords.iter().map(|chord| chord.to_string()).collect();
-        self
+    pub fn keys(self, chords: &[&str]) -> Self {
+        self.on_panel("keys", |spec| spec.keys = chords.iter().map(|chord| chord.to_string()).collect())
     }
 
-    pub fn help(mut self, url: &str) -> Self {
-        self.last_panel("help").help = Some(url.into());
-        self
+    pub fn help(self, url: &str) -> Self {
+        self.on_panel("help", |spec| spec.help = Some(url.into()))
     }
 
-    pub fn menu(mut self, path: &str) -> Self {
-        self.last_command("menu").menu = Some(path.into());
-        self
+    pub fn menu(self, path: &str) -> Self {
+        self.on_command("menu", |spec| spec.menu = Some(path.into()))
     }
 
-    pub fn context(mut self, context: Context) -> Self {
-        let spec = self.last_command("context");
-        if !spec.context.contains(&context) {
-            spec.context.push(context);
-        }
-        self
+    pub fn context(self, context: Context) -> Self {
+        self.on_command("context", |spec| {
+            if !spec.context.contains(&context) {
+                spec.context.push(context);
+            }
+        })
     }
 
-    pub fn toolbar(mut self) -> Self {
-        self.last_command("toolbar").toolbar = true;
-        self
+    pub fn toolbar(self) -> Self {
+        self.on_command("toolbar", |spec| spec.toolbar = true)
     }
 
     pub fn options(mut self, panel: &str) -> Self {
-        let last = self.last;
-        match (last, self.tools.last_mut()) {
+        match (self.last, self.tools.last_mut()) {
             (Last::Tool, Some((spec, _))) => spec.options = Some(panel.into()),
-            _ => misplaced(last, "options", &["tool"]),
+            _ => self.misuse("options", &["tool"]),
         }
         self
     }
@@ -301,7 +298,10 @@ impl Plugin {
 
     fn run(&self, call: Call, pixels: Pixels) -> Result<serde_json::Value> {
         match call {
-            Call::Core(CoreCall::Describe) => json(&self.contributions()),
+            Call::Core(CoreCall::Describe) => match &self.misuse {
+                Some(misuse) => Err(Error(misuse.clone())),
+                None => json(&self.contributions()),
+            },
             Call::Raster(RasterCall::Layout { effect, cx }) => json(&self.find_effect(&effect)?.layout(&Cx::new(cx))),
             Call::Raster(RasterCall::Render { effect, cx, frame }) => {
                 let (width, height) = (frame.width as usize, frame.height as usize);
@@ -666,8 +666,12 @@ mod tests {
         assert_eq!((found.tools[0].named_icon.as_deref(), found.tools[0].options.as_deref()), (Some("pen"), Some("pencil-options")));
     }
 
-    fn misplaced_message(build: impl FnOnce() -> Plugin + std::panic::UnwindSafe) -> String {
-        std::panic::catch_unwind(build).err().and_then(|e| e.downcast_ref::<String>().cloned()).unwrap_or_default()
+    fn misplaced_message(build: impl FnOnce() -> Plugin) -> String {
+        let reply = build().dispatch(&serde_json::to_vec(&Call::Core(CoreCall::Describe)).unwrap_or_default(), &mut []);
+        match serde_json::from_slice::<Outcome<serde_json::Value>>(&reply) {
+            Ok(Outcome::Err(message)) => message,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -683,6 +687,10 @@ mod tests {
         assert_eq!(
             misplaced_message(|| Plugin::new().icon("list")),
             "`.icon(..)` sets a panel, command or tool, but it follows Nothing; call it right after the `.panel(..)`, `.command(..)` or `.tool(..)` it belongs to"
+        );
+        assert_eq!(
+            misplaced_message(|| Plugin::new().command("a", "A", || Ok(())).options("bar").place(PanelPlace::Float)),
+            "`.options(..)` sets a tool, but it follows Command; call it right after the `.tool(..)` it belongs to"
         );
     }
 
