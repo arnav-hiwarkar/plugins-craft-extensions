@@ -1,8 +1,5 @@
 name: Run gate
 
-# Tier 1 (run/**): fmt, clippy and nextest on the unit's crates. Tier 2 (integ/**, plugins): the
-# whole workspace and the wasm checks. Only plugins saves the build cache; every other branch
-# restores it.
 on:
   push:
     branches: [plugins, "run/**", "integ/**"]
@@ -51,9 +48,12 @@ jobs:
       - &toolchain
         name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+          rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.97.1
           rustup target add wasm32-unknown-unknown
+          for p in cranelift-codegen cranelift-frontend cranelift-bforest cranelift-entity regalloc2 wasmparser wasmtime wasmtime-environ wasmtime-internal-cranelift; do
+            printf '[profile.dev.package.%s]\nopt-level = 3\n' "$p"
+          done >> ~/.cargo/config.toml
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
         with:
