@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use craft_plugin::{
-    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, ParamRef, Place,
-    Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
+    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, Place, Scene,
+    Shape, ToolEventKind, UiEventKind, Value, host,
 };
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
 use craft_plugin_host::{AuxPlanes, Samples};
@@ -568,31 +568,29 @@ fn a_render_with_no_param_history_reaches_the_plugin_as_none() {
     assert_eq!(history(render.history(None)), -1.0);
 }
 
-fn heard(layer: Option<&str>) -> craft_plugin::Result<Vec<f32>> {
-    let layer = layer.map(str::to_string);
-    Ok(host::audio(AudioRequest { layer, start: 0.0, duration: 1.0, rate: 48_000, ..Default::default() })?.samples)
+fn heard() -> craft_plugin::Result<Vec<f32>> {
+    Ok(host::audio(AudioRequest { start: 0.0, duration: 1.0, rate: 48_000, ..Default::default() })?.samples)
 }
 
 struct Meter;
 
 impl Effect for Meter {
     fn spec(&self) -> EffectSpec {
-        EffectSpec::new("meter", "Meter", "Probe").param(Param::layer("music", "Music")).reads([Read::Audio(ParamRef("music".into()))])
+        EffectSpec::new("meter", "Meter", "Probe")
     }
 
     fn render(&self, _cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
-        let samples = heard(Some("music"))?;
-        frame.pixels[0] = [samples.first().copied().unwrap_or_default(), samples.len() as f32, 0.0, 1.0];
+        frame.pixels[0][0] = heard()?.len() as f32;
         Ok(())
     }
 }
 
 fn listener() -> TestPlugin {
     let manifest = craft_plugin::Manifest::parse(
-        r#"{"id": "test.listener", "name": "Listener", "version": "1.0.0", "api": 3, "entry": {"wasm": "listener.wasm"}}"#,
+        r#"{"id": "test.listener", "name": "Listener", "version": "1.0.0", "api": 3, "entry": {"wasm": "listener.wasm"}, "permissions": ["document.read"]}"#,
     )
     .unwrap();
-    let plugin = craft_plugin::Plugin::new().effect(Meter).command_on("listen", "Listen", |_| Ok(heard(None)?.len()));
+    let plugin = craft_plugin::Plugin::new().effect(Meter).command_on("listen", "Listen", |_| Ok(heard()?.len()));
     TestPlugin::with_manifest(manifest, plugin).unwrap()
 }
 
@@ -618,12 +616,9 @@ fn a_command_reads_the_audio_the_test_supplies() {
 }
 
 #[test]
-fn a_render_reads_audio_through_a_declared_audio_param() {
+fn a_render_that_asks_for_audio_is_refused_as_the_app_refuses_it() {
     let plugin = listener();
-    plugin.audio(|request| match request.layer.as_deref() {
-        Some("music") => tone(request),
-        other => Err(format!("asked for {other:?}")),
-    });
-    let picture = plugin.render("meter").size(1, 1).float().run().unwrap();
-    assert_eq!(picture.at(0, 0)[..2], [0.25, 96_000.0]);
+    plugin.audio(tone);
+    let refused = plugin.render("meter").size(1, 1).run().unwrap_err();
+    assert!(refused.contains("cannot read audio while it renders"), "{refused}");
 }
