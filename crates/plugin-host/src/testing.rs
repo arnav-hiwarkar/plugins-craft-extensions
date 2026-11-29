@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    AppEvent, AudioRequest, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt,
-    Pixel, PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx, ToolEvent, ToolEventKind,
-    Topic, UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
+    AppEvent, AudioRequest, Call, Channel, Dropped, EffectSpec, FrameRequest, LayerPlacement, Layout, ListEvent, MaskPath, Overlay, PanelReply,
+    ParamKind, ParamsAt, Pixel, PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx,
+    ToolEvent, ToolEventKind, Topic, UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
 };
 pub use serde_json::json;
 
@@ -480,6 +480,11 @@ impl TestHost<'_> {
         self.host_scene()
     }
 
+    fn host_placement(&mut self, param: &str) -> Option<LayerPlacement> {
+        let (render, _) = self.render?;
+        render.placements.get(param).copied()
+    }
+
     fn host_params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
         let (render, cx) = self.render?;
         render.read_at(layer_time, cx)
@@ -689,7 +694,7 @@ impl crate::SceneHost for TestHost<'_> {
     }
 
     fn placement(&mut self, _a_param: &str, _a_comp_time: Option<f64>) -> Option<craft_plugin::LayerPlacement> {
-        None
+        self.host_placement(_a_param)
     }
 }
 
@@ -779,6 +784,7 @@ impl TestPlugin {
             masks: Vec::new(),
             aux: None,
             scene: None,
+            placements: BTreeMap::new(),
             other_frames: None,
             keyed: None,
             history: Some(0),
@@ -972,6 +978,7 @@ pub struct Render<'a> {
     masks: Vec<MaskPath>,
     aux: Option<AuxPlanes>,
     scene: Option<Scene>,
+    placements: BTreeMap<String, LayerPlacement>,
     other_frames: Option<SourceFrames>,
     keyed: Option<ParamFrames>,
     history: Option<u64>,
@@ -1041,6 +1048,13 @@ impl Render<'_> {
     /// The scene the effect reads at every time; without one it is a camera centred on the layer.
     pub fn scene(mut self, scene: Scene) -> Self {
         self.scene = Some(scene);
+        self
+    }
+
+    /// Where the layer that layer parameter `param` chooses sits, at every comp time; a parameter without one has no
+    /// placement.
+    pub fn placement(mut self, param: &str, placement: LayerPlacement) -> Self {
+        self.placements.insert(param.to_string(), placement);
         self
     }
 

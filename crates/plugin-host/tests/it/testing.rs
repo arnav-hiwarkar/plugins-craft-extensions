@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use craft_plugin::{
-    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, ParamRef, Place,
-    Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
+    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, LayerPlacement, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param,
+    ParamRef, Place, Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
 };
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
 use craft_plugin_host::{AuxPlanes, Samples};
@@ -626,4 +626,47 @@ fn a_render_reads_audio_through_a_declared_audio_param() {
     });
     let picture = plugin.render("meter").size(1, 1).float().run().unwrap();
     assert_eq!(picture.at(0, 0)[..2], [0.25, 96_000.0]);
+}
+
+struct Pinned;
+
+impl Effect for Pinned {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("pinned", "Pinned", "Probe")
+            .param(Param::layer("target", "Target"))
+            .param(Param::layer("other", "Other"))
+            .reads([Read::Scene])
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        let left = |placed: craft_plugin::Result<LayerPlacement>| placed.map_or(-1.0, |placed| placed.apply([0.0; 3])[0] as f32);
+        frame.pixels[0] = [left(cx.placement("target")), left(cx.placement_at("target", 3.0)), left(cx.placement("other")), 1.0];
+        Ok(())
+    }
+}
+
+fn pinned() -> TestPlugin {
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.pinned", "name": "Pinned", "version": "1.0.0", "api": 3, "entry": {"wasm": "pinned.wasm"}}"#)
+            .unwrap();
+    TestPlugin::with_manifest(manifest, craft_plugin::Plugin::new().effect(Pinned)).unwrap()
+}
+
+fn placed_at(left: f64) -> LayerPlacement {
+    let matrix = [[1.0, 0.0, 0.0, left], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    LayerPlacement { matrix, opacity: 1.0, size: [4.0, 4.0] }
+}
+
+#[test]
+fn an_effect_reads_the_placement_the_test_gives_its_layer_param() {
+    let plugin = pinned();
+    let render = plugin.render("pinned").size(1, 1).float().placement("target", placed_at(12.0)).placement("other", placed_at(7.0));
+    assert_eq!(render.run().unwrap().at(0, 0)[..3], [12.0, 12.0, 7.0]);
+}
+
+#[test]
+fn a_layer_param_with_no_placement_still_reads_none() {
+    let plugin = pinned();
+    let render = plugin.render("pinned").size(1, 1).float().placement("other", placed_at(7.0));
+    assert_eq!(render.run().unwrap().at(0, 0)[..3], [-1.0, -1.0, 7.0]);
 }
