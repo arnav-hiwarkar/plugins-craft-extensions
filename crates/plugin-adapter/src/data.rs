@@ -5,13 +5,18 @@ use craft_plugin_host::data::{self, Data};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The data plugins keep in one place of a document (the document itself, or one of its nodes), by plugin and
-/// key. It is saved as `{plugin: {key: base64}}`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// key. It is saved as `{plugin: {key: base64}}`, and equal bags hash the same, however they were filled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DataBag(BTreeMap<String, Data>);
 
 impl DataBag {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Each plugin that holds data here with its keys and values, plugins and keys in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Data)> {
+        self.0.iter().map(|(plugin, held)| (plugin.as_str(), held))
     }
 
     pub fn get(&self, plugin: &str, key: &str) -> Option<&Arc<[u8]>> {
