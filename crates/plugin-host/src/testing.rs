@@ -16,7 +16,7 @@ mod doc;
 pub use doc::{FakeDoc, FakeProp};
 
 use crate::panel::walk;
-use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, Retained};
+use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, PluginError, Retained};
 
 pub const MAX_PADDING: u32 = 4096;
 const TASK_WAIT: Duration = Duration::from_secs(60);
@@ -733,9 +733,13 @@ impl TestPlugin {
     }
 
     pub fn load(bundle: &Bundle) -> Result<TestPlugin, String> {
-        let data = data_dir(&bundle.manifest.id)?;
-        let plugin =
-            Plugin::load(bundle, bundle.manifest.permissions.clone(), data.path().join("data"), Limits::default()).map_err(|e| e.to_string())?;
+        TestPlugin::try_load(bundle).map_err(|error| error.to_string())
+    }
+
+    /// [`TestPlugin::load`] with the error the app gets, so a caller can tell its kinds apart.
+    pub fn try_load(bundle: &Bundle) -> Result<TestPlugin, PluginError> {
+        let data = data_dir(&bundle.manifest.id).map_err(PluginError::Failed)?;
+        let plugin = Plugin::load(bundle, bundle.manifest.permissions.clone(), data.path().join("data"), Limits::default())?;
         Ok(TestPlugin { plugin, recorder: Mutex::default(), data })
     }
 

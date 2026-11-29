@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use craft_plugin::{
     Camera, Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Scene, Shape, ToolEventKind, UiEventKind, Value,
 };
-use craft_plugin_host::AuxPlanes;
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
+use craft_plugin_host::{AuxPlanes, Bundle, PluginError};
 
 use super::{Kind, bundle};
 
@@ -522,4 +522,14 @@ fn a_16_mib_value_is_stored_and_a_larger_one_is_refused_with_its_size() {
     let refused = write((16 << 20) + 1).unwrap_err();
     assert!(refused.contains("16777217 bytes") && refused.contains("at most 16384 KiB"), "{refused}");
     assert_eq!(plugin.data(Place::Project, "track").map(|value| value.len()), Some(MAX_DATA_VALUE));
+}
+
+#[test]
+fn try_load_gives_check_a_load_error_for_a_module_that_is_not_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"{"id": "test.broken", "name": "Broken", "version": "1.0.0", "api": 3, "entry": {"wasm": "plugin.wasm"}}"#;
+    std::fs::write(dir.path().join("plugin.json"), manifest).unwrap();
+    std::fs::write(dir.path().join("plugin.wasm"), b"not a module").unwrap();
+    let refused = TestPlugin::try_load(&Bundle::open(dir.path()).unwrap());
+    assert!(matches!(refused, Err(PluginError::Load(_))), "{:?}", refused.err());
 }
