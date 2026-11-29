@@ -40,7 +40,7 @@ path = "src/bin/craft-plugin-helper.rs"
 required-features = ["native"]
 
 [dev-dependencies]
-craft-plugin-host = { workspace = true }
+craft-plugin-host = { workspace = true, features = ["helper-override"] }
 tempfile = "3.27"
 
 [[test]]
