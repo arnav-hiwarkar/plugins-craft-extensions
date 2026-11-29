@@ -3,6 +3,9 @@
 //!
 //! A motion key's time is in composition seconds, in reads and in edits, wherever its layer starts. An app that keeps
 //! layer time converts both ways.
+//!
+//! In this family every time and every speed is per composition second; on a stretched layer the app converts speeds as
+//! well as times.
 
 use std::collections::BTreeMap;
 
