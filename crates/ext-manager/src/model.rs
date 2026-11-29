@@ -77,7 +77,7 @@ pub enum Job {
 /// What a finished job produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobResult {
-    Loaded { installed: Vec<Plugin>, catalogue: Result<Listing, CatalogueError> },
+    Loaded { installed: Result<Vec<Plugin>, String>, catalogue: Result<Listing, CatalogueError> },
     Text(Option<String>),
     Done(Result<Option<String>, String>),
 }
@@ -573,7 +573,10 @@ impl Model {
         self.busy = self.busy.saturating_sub(1);
         match (outcome.job, outcome.result) {
             (_, JobResult::Loaded { installed, catalogue }) => {
-                self.installed = installed;
+                match installed {
+                    Ok(installed) => self.installed = installed,
+                    Err(why) => self.notice = Some(why),
+                }
                 self.saved_age = catalogue.as_ref().ok().and_then(|listing| listing.saved_age);
                 self.catalogue = match catalogue {
                     Ok(listing) => CatalogueState::Ready(listing.cards),

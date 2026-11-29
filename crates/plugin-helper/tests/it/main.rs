@@ -318,7 +318,7 @@ fn native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a
     with_helper("native_helper_restarts_from_its_leased_digest_folder_after_the_app_moves_to_a_new_version", || {
         let probe = Probe::start(Duration::from_secs(2));
         let (source, suite) = (probe.root.path().join("bundle"), probe.root.path().join("suite"));
-        let running = Registry::for_app(&suite, &app("effectcraft")).bundle("test.native-helper").unwrap().dir;
+        let running = Registry::for_app(&suite, &app("effectcraft")).bundle("test.native-helper").unwrap().unwrap().dir;
         std::fs::write(source.join("amount"), [1]).unwrap();
         let manifest = std::fs::read_to_string(source.join("plugin.json")).unwrap().replace("1.0.0", "1.0.1");
         std::fs::write(source.join("plugin.json"), manifest).unwrap();
@@ -350,7 +350,7 @@ fn native_helper_quarantines_after_four_crashes() {
         let suite = probe.root.path().join("suite");
         drop(probe.plugin);
         let restarted = Registry::for_app(&suite, &app("effectcraft"));
-        let bundle = restarted.bundles().pop().unwrap().unwrap();
+        let bundle = restarted.bundles().unwrap().pop().unwrap().unwrap();
         assert!(matches!(
             restarted.approved(&bundle),
             Err(Refusal::Quarantined(reason)) if reason == "its native helper stopped four times"

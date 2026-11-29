@@ -378,10 +378,12 @@ impl State {
             StartSource::Development(bundle) => match Bundle::read(&bundle.dir) {
                 Ok((read, digest)) if read.manifest.id == id => {
                     self.session_only.iter_mut().filter(|kept| kept.manifest.id == id).for_each(|kept| *kept = read.clone());
-                    if let Some(revocation) = self.registry.revocation_of(&read)
-                        && revocation.severity == Severity::Disable
-                    {
-                        return PluginStatus::Refused(Refusal::Revoked(Severity::Disable));
+                    match self.registry.revocation_of(&read) {
+                        Ok(Some(revocation)) if revocation.severity == Severity::Disable => {
+                            return PluginStatus::Refused(Refusal::Revoked(Severity::Disable));
+                        }
+                        Ok(_) => {}
+                        Err(error) => return PluginStatus::Failed(error.to_string()),
                     }
                     (read.clone().with_mode(RunMode::Sandboxed), read.manifest.permissions.clone(), digest)
                 }
@@ -452,9 +454,10 @@ impl State {
         }
     }
 
+    /// A store that cannot be read has not changed: the running plug-ins stay as they are until it can.
     fn store_changed(&self) -> bool {
-        self.registry.generation() != self.generation
-            || self.suite.as_deref().is_some_and(|suite| catalogue_modified(suite) != self.catalogue_modified)
+        let Ok(generation) = self.registry.generation() else { return false };
+        generation != self.generation || self.suite.as_deref().is_some_and(|suite| catalogue_modified(suite) != self.catalogue_modified)
     }
 
     fn installed_state(&self, bundles: &[Bundle]) -> BTreeMap<String, Installed> {
@@ -471,11 +474,11 @@ impl State {
     }
 
     fn catalogue_disables(&self, bundle: &Bundle) -> bool {
-        self.registry.revocation_of(bundle).is_some_and(|revocation| revocation.severity >= Severity::Disable)
+        matches!(self.registry.revocation_of(bundle), Ok(Some(revocation)) if revocation.severity >= Severity::Disable)
     }
 
-    fn catalogue_changed(&self) -> BTreeSet<String> {
-        let installed = self.installed().into_iter().filter(|bundle| !self.is_session_only(&bundle.manifest.id));
+    fn catalogue_changed(&self, installed: &[Bundle]) -> BTreeSet<String> {
+        let installed = installed.iter().filter(|bundle| !self.is_session_only(&bundle.manifest.id)).cloned();
         let effective = installed.chain(self.session_only.iter().cloned());
         let moved =
             |bundle: &Bundle| self.plugins.get(&bundle.manifest.id).is_some_and(|entry| entry.catalogue_disabled != self.catalogue_disables(bundle));
@@ -484,9 +487,9 @@ impl State {
 
     fn reconcile_store(&mut self, app: &impl AppAdapter, name: &AppId, restart: Option<&str>) -> bool {
         self.refresh_store(name);
-        let mut forced = self.catalogue_changed();
+        let Some(bundles) = self.readable_installed() else { return false };
+        let mut forced = self.catalogue_changed(&bundles);
         forced.extend(restart.map(String::from));
-        let bundles = self.installed();
         let now = self.installed_state(&bundles);
         let mut changed: BTreeSet<String> =
             self.seen.keys().chain(now.keys()).filter(|id| self.seen.get(*id) != now.get(*id) && !self.is_session_only(id)).cloned().collect();
@@ -502,7 +505,9 @@ impl State {
     }
 
     fn refresh_store(&mut self, name: &AppId) {
-        self.generation = self.registry.generation();
+        if let Ok(generation) = self.registry.generation() {
+            self.generation = generation;
+        }
         let Some(suite) = &self.suite else {
             self.registry = Registry::open(self.registry.root(), &name.store());
             return;
@@ -534,13 +539,18 @@ impl State {
         self.session_only.len() != before
     }
 
-    fn installed(&self) -> Vec<Bundle> {
-        self.registry.bundles().into_iter().flatten().collect()
+    fn installed(&self) -> Result<Vec<Bundle>, BundleError> {
+        Ok(self.registry.bundles()?.into_iter().flatten().collect())
+    }
+
+    fn readable_installed(&self) -> Option<Vec<Bundle>> {
+        let unreadable = |error: &BundleError| log::warn!("the plug-in store cannot be read, so the running plug-ins are left as they are: {error}");
+        self.installed().inspect_err(unreadable).ok()
     }
 
     fn reload(&mut self, app: &impl AppAdapter, name: &AppId) {
         self.refresh_store(name);
-        let mut bundles = self.installed();
+        let Some(mut bundles) = self.readable_installed() else { return };
         self.seen = self.installed_state(&bundles);
         let known: Vec<String> = self.plugins.keys().cloned().collect();
         known.iter().for_each(|id| self.stop(app, id));
@@ -576,12 +586,10 @@ impl State {
     }
 
     fn find(&self, id: &str) -> Result<Bundle, String> {
-        self.session_only
-            .iter()
-            .find(|bundle| bundle.manifest.id == id)
-            .cloned()
-            .or_else(|| self.registry.bundle(id))
-            .ok_or_else(|| format!("plugin `{id}` is not installed"))
+        if let Some(session) = self.session_only.iter().find(|bundle| bundle.manifest.id == id) {
+            return Ok(session.clone());
+        }
+        self.registry.bundle(id).map_err(|error| error.to_string())?.ok_or_else(|| format!("plugin `{id}` is not installed"))
     }
 
     fn info(&self, name: &AppId, bundle: &Bundle, session_only: bool) -> PluginInfo {
@@ -726,13 +734,14 @@ impl<A: AppAdapter> Lifecycle<A> {
         }
     }
 
-    pub fn list(&self) -> Vec<PluginInfo> {
+    pub fn list(&self) -> Result<Vec<PluginInfo>, String> {
         let state = self.lock();
         let name = self.app.app();
-        let installed = state.installed().into_iter().filter(|bundle| !state.is_session_only(&bundle.manifest.id));
+        let installed = state.installed().map_err(|error| error.to_string())?;
+        let installed = installed.into_iter().filter(|bundle| !state.is_session_only(&bundle.manifest.id));
         let installed = installed.map(|bundle| state.info(&name, &bundle, false));
         let session_only = state.session_only.iter().map(|bundle| state.info(&name, bundle, true));
-        installed.chain(session_only).collect()
+        Ok(installed.chain(session_only).collect())
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Loaded>> {
@@ -801,7 +810,8 @@ impl<A: AppAdapter> Lifecycle<A> {
         let name = self.app.app();
         let mut state = self.lock();
         state.sync_store_if_changed(&self.app, &name);
-        let bundle = state.registry.bundle(id).ok_or_else(|| format!("plugin `{id}` is not installed"))?;
+        let installed = state.registry.bundle(id).map_err(|error| error.to_string())?;
+        let bundle = installed.ok_or_else(|| format!("plugin `{id}` is not installed"))?;
         if !state.registry.consent(id).is_some_and(|consent| consent.enabled) {
             return Err(format!("allow plugin `{id}` before choosing how it runs"));
         }
@@ -886,7 +896,7 @@ impl<A: AppAdapter> Lifecycle<A> {
         let info = |(info, changed): (PluginInfo, Changed)| serde_json::to_value(info).map(|value| (value, changed)).map_err(|e| e.to_string());
         let null = |changed: Changed| (Value::Null, changed);
         let result = match id {
-            "plugin.list" => Ok((json!(self.list()), Changed::default())),
+            "plugin.list" => self.list().map(|plugins| (json!(plugins), Changed::default())),
             "plugin.install" => text("path").and_then(|path| self.install(Path::new(path))).and_then(info),
             "plugin.load" => text("path").and_then(|path| self.load_for_session(Path::new(path))).and_then(info),
             "plugin.approve" => (|| self.approve(text("id")?, text("digest")?, text("installation")?))().and_then(info),

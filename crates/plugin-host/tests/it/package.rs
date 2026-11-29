@@ -140,7 +140,7 @@ fn a_failed_install_from_a_package_leaves_the_old_version_working() {
     writer.finish().unwrap();
 
     assert!(registry.install(&file).is_err());
-    let kept = registry.bundles().into_iter().flatten().collect::<Vec<_>>();
+    let kept = registry.bundles().unwrap().into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].manifest.version, "1.0.0");
     assert!(old.dir.join("probe.wasm").is_file());
@@ -273,7 +273,7 @@ fn a_data_only_bundle_whose_lut_file_is_missing_is_refused_by_name() {
         panic!("installed with a missing LUT")
     };
     assert!(path.ends_with("cool.cube"));
-    assert!(Registry::open(root.path(), &super::app("effectcraft")).bundles().is_empty());
+    assert!(Registry::open(root.path(), &super::app("effectcraft")).bundles().unwrap().is_empty());
 }
 
 #[test]
@@ -287,5 +287,5 @@ fn a_check_that_rejects_a_bundle_leaves_the_installed_version_alone() {
     let refused = registry.install_checked(&dir, |_| Err("warm.cube is not a .cube file".into()));
     assert_eq!(refused.unwrap_err().to_string(), "warm.cube is not a .cube file");
     assert_eq!(std::fs::read_to_string(installed.dir.join("warm.cube")).unwrap(), "LUT_3D_SIZE 2\n");
-    assert_eq!(registry.current("test.looks").map(|b| b.dir), Some(installed.dir));
+    assert_eq!(registry.current("test.looks").unwrap().map(|b| b.dir), Some(installed.dir));
 }

@@ -1906,7 +1906,7 @@ fn an_installed_plugin_runs_only_after_the_user_approves_exactly_what_it_asks_fo
     registry.disable("test.probe").unwrap();
     assert_eq!(registry.grants(&installed), Err(Refusal::Disabled));
     registry.uninstall("test.probe").unwrap();
-    assert!(registry.bundles().is_empty());
+    assert!(registry.bundles().unwrap().is_empty());
 }
 
 #[test]
@@ -2104,7 +2104,7 @@ fn a_half_finished_install_is_not_treated_as_an_installed_plugin() {
     for file in ["plugin.json", "probe.wasm"] {
         std::fs::copy(source.path().join(file), staged.join(file)).unwrap();
     }
-    let listed: Vec<_> = Registry::open(root.path(), &app("effectcraft")).bundles().into_iter().flatten().map(|b| b.dir).collect();
+    let listed: Vec<_> = Registry::open(root.path(), &app("effectcraft")).bundles().unwrap().into_iter().flatten().map(|b| b.dir).collect();
     assert_eq!(listed, std::slice::from_ref(&installed.dir));
 
     let again = registry.install(source.path()).unwrap();

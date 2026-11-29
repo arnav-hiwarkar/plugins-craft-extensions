@@ -64,12 +64,12 @@ impl Backend for FakeBackend {
         self.generation.load(Ordering::SeqCst)
     }
 
-    fn installed(&mut self) -> Vec<Plugin> {
+    fn installed(&mut self) -> Result<Vec<Plugin>, String> {
         let mut out = self.plugins.clone();
         for p in &mut out {
             p.update = self.releases.get(&p.card.id).filter(|r| r.version != p.card.version).map(|r| r.version.clone());
         }
-        out
+        Ok(out)
     }
 
     fn catalogue(&mut self) -> Result<Listing, CatalogueError> {

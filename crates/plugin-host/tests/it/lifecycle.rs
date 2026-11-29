@@ -154,7 +154,7 @@ fn touch_catalogue(suite: &Path) {
 }
 
 fn listed(plugins: &Lifecycle<App>, id: &str) -> PluginInfo {
-    plugins.list().into_iter().find(|info| info.id == id).unwrap()
+    plugins.list().unwrap().into_iter().find(|info| info.id == id).unwrap()
 }
 
 fn revoked(plugins: &Lifecycle<App>, id: &str) -> bool {
@@ -221,7 +221,7 @@ fn a_malformed_old_store_is_kept_and_retried() {
     migrate(&legacy, &suite);
 
     assert!(legacy.is_dir() && !legacy.with_extension("migrated").exists());
-    assert!(Registry::for_app(&suite, &store_app()).current("test.kept-old").is_none());
+    assert!(Registry::for_app(&suite, &store_app()).current("test.kept-old").unwrap().is_none());
 
     fs::write(&store, good).unwrap();
     let plugins = migrate(&legacy, &suite);
@@ -261,11 +261,11 @@ fn a_migrated_catalogue_release_is_still_offered_its_update() {
     let (_, suite) = migrated_from_the_catalogue(root.path(), id);
 
     let mut registry = Registry::for_app(&suite, &store_app());
-    assert_eq!(registry.origin(id), Some(craft_ext_store::Origin::store("aa", "vendor")));
+    assert_eq!(registry.origin(id).unwrap(), Some(craft_ext_store::Origin::store("aa", "vendor")));
     let newer = data_bundle(&root.path().join("newer"), id);
     let manifest = newer.join("plugin.json");
     fs::write(&manifest, fs::read_to_string(&manifest).unwrap().replace("1.0.0", "1.1.0")).unwrap();
-    let installation = registry.current(id).unwrap().installation().unwrap().to_string();
+    let installation = registry.current(id).unwrap().unwrap().installation().unwrap().to_string();
     let (updated, moved) = registry.update_from_store(&newer, craft_ext_store::Origin::store("bb", "vendor"), &installation).unwrap();
     assert_eq!((updated.manifest.version.as_str(), moved), ("1.1.0", vec![APP.to_string()]));
 }
@@ -346,7 +346,7 @@ fn migration_recovers_the_legacy_run_before_importing_consent() {
     migrate(&legacy, &suite);
 
     let target = Registry::for_app(&suite, &store_app());
-    assert_eq!(target.grants(&target.current(id).unwrap()), Err(Refusal::Disabled));
+    assert_eq!(target.grants(&target.current(id).unwrap().unwrap()), Err(Refusal::Disabled));
 }
 
 const KEEPS_CHOICE: &str = "test.migration-keeps-choice";
@@ -529,6 +529,26 @@ fn shared_startup_recovers_before_loading_the_approved_release() {
     let plugins = suite_at(&suite, no_revocations);
     assert!(plugins.get(id).is_none());
     assert_eq!(listed(&plugins, id).state, PluginState::Quarantined);
+}
+
+#[test]
+fn an_unreadable_store_lists_an_error_and_leaves_the_running_plugins() {
+    let root = tempfile::tempdir().unwrap();
+    let suite = root.path().join("suite");
+    let id = "test.unreadable-store";
+    let mut registry = Registry::for_app(&suite, &store_app());
+    let installed = registry.install(&probe_bundle(root.path(), id, "1.0.0", json!({"wasm": "probe.wasm"}))).unwrap();
+    registry.approve(&installed).unwrap();
+    let plugins = suite_at(&suite, no_revocations);
+    assert!(plugins.get(id).is_some());
+
+    fs::write(suite.join(craft_ext_store::STORE_FILE), "{").unwrap();
+    touch_catalogue(&suite);
+    plugins.poll();
+    plugins.reload();
+
+    assert!(plugins.get(id).is_some_and(|loaded| !loaded.stopped()));
+    assert!(plugins.list().is_err());
 }
 
 #[test]
