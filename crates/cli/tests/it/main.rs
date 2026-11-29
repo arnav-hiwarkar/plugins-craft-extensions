@@ -327,11 +327,19 @@ fn check_fails(dir: &Path, args: &[&str], needle: &str) {
 fn a_tree_pinned_by_one_rev_passes() {
     let dir = tempfile::tempdir().unwrap();
     pinned_tree(dir.path(), REV);
-    let template = "[dependencies]\ncraft-plugin = { {{kit}} }\n";
-    write(&dir.path().join("xtask/templates/Cargo.toml"), template);
     assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {REV}\n"));
     assert_eq!(succeeds(dir.path(), &["pin", REV]), "");
-    assert_eq!(fs::read_to_string(dir.path().join("xtask/templates/Cargo.toml")).unwrap(), template);
+}
+
+#[test]
+fn pin_check_names_an_unreadable_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    pinned_tree(dir.path(), REV);
+    write(&dir.path().join("xtask/templates/Cargo.toml"), "[dependencies]\ncraft-plugin = { {{kit}} }\n");
+    let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+    check_fails(dir.path(), &["pin", "--check"], "xtask/templates/Cargo.toml: not valid TOML");
+    check_fails(dir.path(), &["pin", NEXT], "xtask/templates/Cargo.toml: not valid TOML");
+    assert_eq!(fs::read_to_string(dir.path().join("Cargo.toml")).unwrap(), manifest, "nothing is rewritten");
 }
 
 #[test]
