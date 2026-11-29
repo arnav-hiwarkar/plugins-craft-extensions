@@ -283,6 +283,15 @@ impl<const N: usize> IntoValue for [f32; N] {
     }
 }
 
+fn fields(params: &serde_json::Value) -> Result<Vec<(String, Value)>, String> {
+    let object = params.as_object().ok_or_else(|| format!("parameters must be a JSON object such as {{\"radius\": 20}}, not {params}"))?;
+    let field = |(id, value): (&String, &serde_json::Value)| {
+        let read = value_of_json(value).ok_or_else(|| format!("parameter `{id}`: {value} is not a number, bool, text or list of numbers"));
+        read.map(|read| (id.clone(), read))
+    };
+    object.iter().map(field).collect()
+}
+
 pub fn value_of_json(value: &serde_json::Value) -> Option<Value> {
     Some(match value {
         serde_json::Value::Bool(b) => Value::Bool(*b),
@@ -297,6 +306,7 @@ pub fn value_of_json(value: &serde_json::Value) -> Option<Value> {
 type Reply = Arc<dyn Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>;
 type Frames = Arc<dyn Fn(&FrameRequest) -> Result<Picture, String> + Send + Sync>;
 type SourceFrames = Arc<dyn Fn(f64) -> Picture + Send + Sync>;
+type ParamFrames = Arc<dyn Fn(f64) -> serde_json::Value + Send + Sync>;
 
 #[derive(Default)]
 struct Recorder {
@@ -338,6 +348,7 @@ struct TestHost<'a> {
     scene: Option<&'a Scene>,
     other_frames: Option<(&'a SourceFrames, [u32; 4])>,
     params: Option<&'a BTreeMap<String, Value>>,
+    render: Option<(&'a Render<'a>, &'a RasterCx)>,
     layer_size: [f64; 2],
     spec: Option<&'a EffectSpec>,
     cancel: Option<&'a Arc<AtomicBool>>,
@@ -359,6 +370,7 @@ impl<'a> TestHost<'a> {
             scene: None,
             other_frames: None,
             params: None,
+            render: None,
             layer_size: [0.0; 2],
             spec: None,
             cancel: None,
@@ -461,8 +473,9 @@ impl TestHost<'_> {
         self.host_scene()
     }
 
-    fn host_params_at(&mut self, _layer_time: f64) -> Option<ParamsAt> {
-        Some(ParamsAt { params: self.params?.clone(), history: Some(0), comp_time: None })
+    fn host_params_at(&mut self, layer_time: f64) -> Option<ParamsAt> {
+        let (render, cx) = self.render?;
+        render.read_at(layer_time, cx)
     }
 
     fn host_cancel(&self) -> Option<Arc<AtomicBool>> {
@@ -760,6 +773,9 @@ impl TestPlugin {
             aux: None,
             scene: None,
             other_frames: None,
+            keyed: None,
+            history: Some(0),
+            refused: Arc::default(),
             time: 0.0,
             scale: 1.0,
             float: false,
@@ -943,6 +959,9 @@ pub struct Render<'a> {
     aux: Option<AuxPlanes>,
     scene: Option<Scene>,
     other_frames: Option<SourceFrames>,
+    keyed: Option<ParamFrames>,
+    history: Option<u64>,
+    refused: Arc<Mutex<Option<String>>>,
     time: f64,
     scale: f64,
     float: bool,
@@ -959,15 +978,9 @@ impl Render<'_> {
     }
 
     pub fn with(mut self, params: serde_json::Value) -> Self {
-        let Some(fields) = params.as_object() else {
-            self.error = Some(format!("parameters must be a JSON object such as {{\"radius\": 20}}, not {params}"));
-            return self;
-        };
-        for (id, value) in fields {
-            match value_of_json(value) {
-                Some(value) => self.set.push((id.clone(), value)),
-                None => self.error = Some(format!("parameter `{id}`: {value} is not a number, bool, text or list of numbers")),
-            }
+        match fields(&params) {
+            Ok(fields) => self.set.extend(fields),
+            Err(why) => self.error = Some(why),
         }
         self
     }
@@ -1019,6 +1032,19 @@ impl Render<'_> {
 
     pub fn source_at(mut self, frames: impl Fn(f64) -> Picture + Send + Sync + 'static) -> Self {
         self.other_frames = Some(Arc::new(frames));
+        self
+    }
+
+    /// What the effect reads at another layer time: `params` gives, as the object [`Render::with`] takes, the
+    /// parameters that differ then from this render's. Without it every time reads this render's parameters.
+    pub fn params_at(mut self, params: impl Fn(f64) -> serde_json::Value + Send + Sync + 'static) -> Self {
+        self.keyed = Some(Arc::new(params));
+        self
+    }
+
+    /// The parameter history the effect reads, `Some(0)` unless set; `None` is an app that gives none.
+    pub fn history(mut self, history: Option<u64>) -> Self {
+        self.history = history;
         self
     }
 
@@ -1085,13 +1111,33 @@ impl Render<'_> {
 
     fn cx(&self, spec: &EffectSpec, source: &Picture, size: [u32; 2], offset: [f64; 2]) -> Result<RasterCx, String> {
         let layer_size = [f64::from(source.width), f64::from(source.height)].map(|side| side / self.scale);
+        Ok(RasterCx {
+            params: self.params(spec, layer_size, offset, &[])?,
+            scale: self.scale,
+            layer_size,
+            offset,
+            size,
+            instance: 1,
+            float: self.float,
+            time: Some(TimeCx { time: self.time, comp_time: self.time, frame_rate: 30.0, ..self.context.time.unwrap_or_default() }),
+            ..self.context.clone()
+        })
+    }
+
+    fn params(
+        &self,
+        spec: &EffectSpec,
+        layer_size: [f64; 2],
+        offset: [f64; 2],
+        keyed: &[(String, Value)],
+    ) -> Result<BTreeMap<String, Value>, String> {
         let mut params: BTreeMap<String, Value> = spec
             .params
             .iter()
             .filter(|param| param.kind != craft_plugin::ParamKind::Button)
             .map(|param| (param.id.clone(), param.default_value(layer_size)))
             .collect();
-        for (id, value) in &self.set {
+        for (id, value) in self.set.iter().chain(keyed) {
             let Some(param) = spec.params.iter().find(|param| param.id == *id) else {
                 let known: Vec<&str> = spec.params.iter().map(|param| param.id.as_str()).collect();
                 return Err(format!("effect `{}` has no parameter `{id}`; its parameters are {known:?}", spec.id));
@@ -1110,17 +1156,31 @@ impl Render<'_> {
                 _ => {}
             }
         }
-        Ok(RasterCx {
-            params,
-            scale: self.scale,
-            layer_size,
-            offset,
-            size,
-            instance: 1,
-            float: self.float,
-            time: Some(TimeCx { time: self.time, comp_time: self.time, frame_rate: 30.0, ..self.context.time.unwrap_or_default() }),
-            ..self.context.clone()
-        })
+        Ok(params)
+    }
+
+    fn read_at(&self, layer_time: f64, cx: &RasterCx) -> Option<ParamsAt> {
+        let params = match &self.keyed {
+            Some(keyed) => {
+                let read =
+                    fields(&keyed(layer_time)).and_then(|keyed| self.params(self.plugin.spec(&self.effect)?, cx.layer_size, cx.offset, &keyed));
+                match read {
+                    Ok(params) => params,
+                    Err(why) => {
+                        if let Ok(mut refused) = self.refused.lock() {
+                            *refused = Some(format!("at {layer_time} s: {why}"));
+                        }
+                        return None;
+                    }
+                }
+            }
+            None => cx.params.clone(),
+        };
+        Some(ParamsAt { params, history: self.history, comp_time: None })
+    }
+
+    fn refusal(&self) -> Result<(), String> {
+        self.refused.lock().ok().and_then(|mut refused| refused.take()).map_or(Ok(()), Err)
     }
 
     pub fn layout(&self) -> Result<Layout, String> {
@@ -1131,11 +1191,13 @@ impl Render<'_> {
         let spec = self.plugin.spec(&self.effect)?;
         let cx = self.cx(spec, source, [source.width, source.height], [0.0; 2])?;
         let mut host = self.host(source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        let layout: Layout = self
-            .plugin
-            .plugin
-            .call(&Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
-            .map_err(|e| e.to_string())?;
+        let layout = self.plugin.plugin.call(
+            &Call::Raster(RasterCall::Layout { effect: self.effect.clone(), cx: cx.clone() }),
+            None,
+            crate::CallHost::Raster(&mut host),
+        );
+        self.refusal()?;
+        let layout: Layout = layout.map_err(|e| e.to_string())?;
         Ok(Layout { padding: layout.padding.map(|side| side.min(MAX_PADDING)), ..layout })
     }
 
@@ -1144,10 +1206,13 @@ impl Render<'_> {
         let spec = self.plugin.spec(&self.effect)?;
         let cx = RasterCx { scale: 1.0, ..self.cx(spec, &source, [source.width, source.height], [0.0; 2])? };
         let mut host = self.host(&source, &self.layers, &self.masks, self.aux.as_ref(), &cx, [0; 4]);
-        self.plugin
-            .plugin
-            .call(&Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }), None, crate::CallHost::Raster(&mut host))
-            .map_err(|e| e.to_string())
+        let overlay = self.plugin.plugin.call(
+            &Call::Raster(RasterCall::Overlay { effect: self.effect.clone(), cx: cx.clone() }),
+            None,
+            crate::CallHost::Raster(&mut host),
+        );
+        self.refusal()?;
+        overlay.map_err(|e| e.to_string())
     }
 
     fn host<'h>(
@@ -1168,6 +1233,7 @@ impl Render<'_> {
             scene: self.scene.as_ref(),
             other_frames: self.other_frames.as_ref().map(|frames| (frames, pad)),
             params: Some(&cx.params),
+            render: Some((self, cx)),
             layer_size: cx.layer_size,
             spec: self.plugin.spec(&self.effect).ok(),
             cancel: self.cancel.as_ref(),
@@ -1232,8 +1298,9 @@ impl Render<'_> {
             let drawn = match plan {
                 Some(plan) => self.plugin.plugin.run_passes(&self.effect, &cx, plan, &mut pixels, host).map(|()| Rect::of_size(cx.size)),
                 None => self.plugin.plugin.render(&self.effect, &cx, &layout, None, &mut pixels, host),
-            }
-            .map_err(|e| e.to_string())?;
+            };
+            self.refusal()?;
+            let drawn = drawn.map_err(|e| e.to_string())?;
             if drawn != Rect::of_size(cx.size) {
                 pixels = placed(&pixels, drawn, cx.size);
             }

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use craft_plugin::{
-    Camera, Channel, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Place, Scene, Shape, ToolEventKind, UiEventKind, Value,
+    Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, Place, Scene, Shape,
+    ToolEventKind, UiEventKind, Value,
 };
 use craft_plugin_host::AuxPlanes;
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
@@ -522,4 +523,47 @@ fn a_16_mib_value_is_stored_and_a_larger_one_is_refused_with_its_size() {
     let refused = write((16 << 20) + 1).unwrap_err();
     assert!(refused.contains("16777217 bytes") && refused.contains("at most 16384 KiB"), "{refused}");
     assert_eq!(plugin.data(Place::Project, "track").map(|value| value.len()), Some(MAX_DATA_VALUE));
+}
+
+struct Ahead;
+
+impl Effect for Ahead {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("ahead", "Ahead", "Probe").param(Param::slider("x", "X", 10.0, 0.0..=100.0)).reads_param_history()
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        let x = |time: f64| cx.at(time).map_or(-1.0, |then| then.f("x") as f32);
+        let history = cx.param_history().map_or(-1.0, |history| history as f32);
+        frame.pixels[0] = [x(1.0), x(2.0), cx.f("x") as f32, history];
+        Ok(())
+    }
+}
+
+fn ahead() -> TestPlugin {
+    let manifest =
+        craft_plugin::Manifest::parse(r#"{"id": "test.ahead", "name": "Ahead", "version": "1.0.0", "api": 3, "entry": {"wasm": "ahead.wasm"}}"#)
+            .unwrap();
+    TestPlugin::with_manifest(manifest, craft_plugin::Plugin::new().effect(Ahead)).unwrap()
+}
+
+#[test]
+fn an_effect_reading_params_at_another_time_sees_the_keyed_value() {
+    let plugin = ahead();
+    let still = plugin.render("ahead").size(1, 1).float().set("x", 5.0);
+    assert_eq!(still.run().unwrap().at(0, 0)[..3], [5.0, 5.0, 5.0], "without keys every time reads the same");
+    let keyed = still.clone().params_at(|time| json!({"x": time * 30.0}));
+    assert_eq!(keyed.run().unwrap().at(0, 0)[..3], [30.0, 60.0, 5.0]);
+    let unknown = still.params_at(|_| json!({"y": 1.0})).run().unwrap_err();
+    assert!(unknown.contains("no parameter `y`"), "{unknown}");
+}
+
+#[test]
+fn a_render_with_no_param_history_reaches_the_plugin_as_none() {
+    let plugin = ahead();
+    let render = plugin.render("ahead").size(1, 1).float();
+    let history = |render: craft_plugin_host::testing::Render| render.run().unwrap().at(0, 0)[3];
+    assert_eq!(history(render.clone().history(Some(7))), 7.0);
+    assert_eq!(history(render.clone()), 0.0);
+    assert_eq!(history(render.history(None)), -1.0);
 }
