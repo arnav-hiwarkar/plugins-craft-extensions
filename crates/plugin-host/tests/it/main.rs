@@ -1087,7 +1087,19 @@ fn a_sandboxed_plugin_whose_host_call_returns_after_its_time_limit_fails() {
             craft_plugin_host::CallHost::Core(&mut Slow),
         )
         .unwrap_err();
-    assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
+    assert_eq!(late, PluginError::TimeLimit);
+}
+
+#[test]
+fn a_render_past_its_time_limit_is_a_time_limit_error() {
+    let loaded = load_with_short_work(Kind::Wasm, &[]);
+    let mut pixels: Vec<Pixel> = vec![[0.0; 4]; 4];
+    let alone = loaded.plugin.render("spin", &cx(2, 2), &Layout::whole_frame(), None, &mut pixels, Recorder::default);
+    assert_eq!(alone.map(drop), Err(PluginError::TimeLimit));
+    assert_eq!(loaded.plugin.render_error("spin", cx(2, 2).instance), None, "a time-limit stop is not remembered as a failure");
+    let never = Arc::new(AtomicBool::new(false));
+    let watched = loaded.plugin.render("spin", &cx(2, 2), &Layout::whole_frame(), None, &mut pixels, || CalledOff(never.clone()));
+    assert_eq!(watched.map(drop), Err(PluginError::TimeLimit));
 }
 
 #[test]
@@ -1095,7 +1107,7 @@ fn a_sandboxed_plugin_that_never_returns_is_stopped_and_the_next_call_still_work
     let loaded = load_with_short_work(Kind::Wasm, &[]);
     let mut pixels: Vec<Pixel> = vec![[0.0; 4]; 4];
     let stopped = loaded.plugin.render("spin", &cx(2, 2), &Layout::whole_frame(), None, &mut pixels, Recorder::default).unwrap_err();
-    assert!(matches!(stopped, PluginError::Trap(_)), "{stopped:?}");
+    assert_eq!(stopped, PluginError::TimeLimit);
     let mut pixels: Vec<Pixel> = vec![[0.25, 0.25, 0.25, 1.0]];
     let mut cx = cx(1, 1);
     cx.params.insert("amount".into(), craft_plugin::Value::Number(1.0));
@@ -2630,8 +2642,7 @@ fn a_save_target_picked_inside_the_apps_folders_is_refused() {
 fn a_sandboxed_call_whose_host_request_stalls_returns_only_after_the_request_finished() {
     let loaded = load_with_short_work(Kind::Wasm, &["document.write"]);
     let mut host = Recorder { stall: Duration::from_millis(700), ..Default::default() };
-    let error = command(&loaded, "mark", &mut host).unwrap_err().to_string();
-    assert!(error.contains("the plugin passed its time limit while the host served a call"), "{error}");
+    assert_eq!(command(&loaded, "mark", &mut host).unwrap_err(), PluginError::TimeLimit);
     assert_eq!(host.commands, ["layer.newNull"]);
 }
 
@@ -4051,7 +4062,7 @@ fn one_render_shares_one_work_budget_across_bands_and_passes() {
     let second_pass = passed(Some(3));
     for (rendered, untouched) in [(second_band.0.map(drop), second_band.1), (second_pass.0, second_pass.1)] {
         let late = rendered.unwrap_err();
-        assert!(matches!(&late, PluginError::Trap(why) if why.contains("time limit")), "{late:?}");
+        assert_eq!(late, PluginError::TimeLimit);
         assert!(untouched, "a render past its budget keeps its input");
     }
     banded(None).0.unwrap();

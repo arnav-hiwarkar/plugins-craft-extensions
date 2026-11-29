@@ -109,7 +109,7 @@ impl Helper {
         })();
         if let Err(error) = &result {
             lease.process.take();
-            lease.crashed = matches!(error, PluginError::Trap(_));
+            lease.crashed = matches!(error, PluginError::Trap(_) | PluginError::TimeLimit);
         }
         result
     }
@@ -423,7 +423,7 @@ fn call_error(error: io::Error) -> PluginError {
     if error.get_ref().is_some_and(|error| error.is::<Cancelled>()) {
         PluginError::Cancelled
     } else if error.kind() == io::ErrorKind::TimedOut {
-        PluginError::Trap("the native helper exceeded its time limit".into())
+        PluginError::TimeLimit
     } else {
         PluginError::Trap(format!("the native helper disconnected: {error}"))
     }

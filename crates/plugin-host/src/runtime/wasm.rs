@@ -253,7 +253,7 @@ impl WasmGuest {
         self.store.data_mut().deadline = None;
         reply.map_err(|e| {
             log::warn!(target: "plugin", "{e:#}");
-            PluginError::Trap(e.root_cause().to_string())
+            if timed_out(&e) { PluginError::TimeLimit } else { PluginError::Trap(e.root_cause().to_string()) }
         })
     }
 
@@ -345,7 +345,7 @@ fn host_call(mut caller: Caller<'_, State>, _ctx: u32, request: u32, request_len
         }
     }
     if caller.data().deadline.is_some_and(|deadline| Instant::now() > deadline) {
-        wasmtime::bail!("the plugin passed its time limit while the host served a call");
+        return Err(PluginError::TimeLimit.into());
     }
     let alloc = caller.data().alloc.clone().ok_or_else(|| wasmtime::format_err!("host call before start"))?;
     let mut place = |bytes: &[u8]| -> wasmtime::Result<[u32; 2]> {
@@ -388,9 +388,14 @@ fn called_off_or_late(store: wasmtime::StoreHookState<State>) -> wasmtime::Resul
         wasmtime::bail!("the render was called off");
     }
     if store.data().deadline.is_some_and(|deadline| Instant::now() > deadline) {
-        wasmtime::bail!("the plugin passed its time limit");
+        return Err(PluginError::TimeLimit.into());
     }
     Ok(UpdateDeadline::Continue(1))
+}
+
+fn timed_out(error: &wasmtime::Error) -> bool {
+    matches!(error.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::Interrupt))
+        || matches!(error.downcast_ref::<PluginError>(), Some(PluginError::TimeLimit))
 }
 
 fn ticks(budget: Duration) -> u64 {
