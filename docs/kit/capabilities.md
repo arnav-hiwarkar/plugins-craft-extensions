@@ -9,7 +9,7 @@ New in api 2. Everything here is optional: a v1 `plugin.json` and a plugin built
   "id": "io.github.alice.glow",
   "name": "Glow",
   "version": "1.2.0",
-  "api": 2,
+  "api": 3,
   "entry": { "wasm": "plugin.wasm" },
   "permissions": ["files.read"],
   "apps": { "effectcraft": ">=0.9, <2" },
@@ -34,7 +34,7 @@ New in api 2. Everything here is optional: a v1 `plugin.json` and a plugin built
 | `strings` | Locale to a JSON `{ "key": "text" }` file in the bundle. See Localisation. |
 | `settings` | Id of one of the plugin's panels. The manager offers "Open settings" for it. |
 
-With `"api": 2`, `version` must be a semantic version (`1.2.0`). Paths are relative, inside the bundle, with no `..`.
+`api` must be 3: an app at API 3 refuses an older plugin and asks for a rebuild. `version` must be a semantic version (`1.2.0`). Paths are relative, inside the bundle, with no `..`.
 
 ## Hooks: before save and before export
 

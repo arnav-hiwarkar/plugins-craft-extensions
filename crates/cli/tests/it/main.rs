@@ -131,7 +131,10 @@ fn check_describes_wasm_and_renders_a_frame_from_the_host_fixture() {
 fn check_warns_about_the_placeholder_id_new_writes_and_no_other() {
     let dir = tempfile::tempdir().unwrap();
     let warned = |id: &str| {
-        fixture(dir.path(), &format!(r#"{{"id":"{id}","name":"Shared","version":"1.0.0","api":3,"entry":{{"wasm":"shared.wasm"}}}}"#));
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Shared","version":"1.0.0","api":3,"description":"d","license":"MIT","entry":{{"wasm":"shared.wasm"}}}}"#
+        );
+        fixture(dir.path(), &manifest);
         let output = invoke(dir.path(), &["check"]);
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{error}");
@@ -386,6 +389,53 @@ fn two_roots_with_different_revs_fail() {
 }
 
 #[test]
+fn pin_leaves_a_manifest_without_kit_crates_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    pinned_tree(dir.path(), REV);
+    let other = "[package]\r\nname = \"svg\"\r\n\r\n[dependencies]\r\nserde   = { version = \"1\" }  # kept\r\ncraft-svg = { workspace = true }\r\n";
+    write(&dir.path().join("crates/svg/Cargo.toml"), other);
+    let printed = succeeds(dir.path(), &["pin", NEXT]);
+    assert!(!printed.contains("svg"), "{printed}");
+    assert_eq!(fs::read(dir.path().join("crates/svg/Cargo.toml")).unwrap(), other.as_bytes());
+}
+
+#[test]
+fn pin_keeps_crlf_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = [
+        "[dependencies]",
+        "craft-plugin   = { git = 'https://example.com/old', branch = \"kit\", features = [\"a\"] }  # kept",
+        "craft-ext-core.git = \"{KIT}\"",
+        "craft-ext-store = { git = \"{KIT}\", rev = \"{REV}\", tag = \"v1\" }",
+        "",
+        "[dependencies.craft-plugin-host]",
+        "git = \"{KIT}\"",
+        "default-features = false",
+        "",
+    ];
+    let after = [
+        "[dependencies]",
+        "craft-plugin   = { git = '{KIT}', rev = \"{NEXT}\", features = [\"a\"] }  # kept",
+        "craft-ext-core.git = \"{KIT}\"",
+        "craft-ext-core.rev = \"{NEXT}\"",
+        "craft-ext-store = { git = \"{KIT}\", rev = \"{NEXT}\" }",
+        "",
+        "[dependencies.craft-plugin-host]",
+        "git = \"{KIT}\"",
+        "rev = \"{NEXT}\"",
+        "default-features = false",
+        "",
+    ];
+    let filled = |lines: &[&str]| lines.join("\r\n").replace("{KIT}", KIT).replace("{REV}", REV).replace("{NEXT}", NEXT);
+    let manifest = dir.path().join("Cargo.toml");
+    write(&manifest, &filled(&before));
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "rewrote ./Cargo.toml\n");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), filled(&after));
+    assert_eq!(succeeds(dir.path(), &["pin", "--check"]), format!("pinned to {KIT} at {NEXT}\n"));
+    assert_eq!(succeeds(dir.path(), &["pin", NEXT]), "");
+}
+
+#[test]
 fn bump_rewrites_every_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let libs = "https://github.com/arnav-hiwarkar/craft-libs-plugin-beta";
@@ -573,4 +623,191 @@ fn dev_loads_the_plugin_into_the_app_and_again_when_a_file_changes() {
         }
     }
     assert_eq!(loaded, ["1.0.0", "2.0.0"]);
+}
+
+fn run_in(dir: &Path, program: &str, target: &str, args: &[&str]) -> Output {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join(target);
+    let mut command = Command::new(program);
+    command.current_dir(dir).env("CARGO_TARGET_DIR", target).env_remove("CI").env_remove("UPDATE_FRAMES");
+    command.args(args).output().unwrap()
+}
+
+fn passes_in(dir: &Path, program: &str, target: &str, args: &[&str]) -> String {
+    let output = run_in(dir, program, target, args);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{args:?}: {said}{}", String::from_utf8_lossy(&output.stderr));
+    said
+}
+
+/// Points a plugin `craft-ext new` wrote at this checkout's kit instead of the commit it pins.
+fn use_this_kit(project: &Path) {
+    let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = project.join("Cargo.toml");
+    let cargo = fs::read_to_string(&path).unwrap();
+    let local: Vec<String> = cargo
+        .lines()
+        .map(|line| match line.split_once(" = { git = ") {
+            Some((name, rest)) => {
+                let folder = if name == "craft-plugin" { "plugin-sdk" } else { "plugin-host" };
+                let features = if rest.contains("testing") { r#", features = ["testing"]"# } else { "" };
+                format!("{name} = {{ path = '{}'{features} }}", kit.join("crates").join(folder).display())
+            }
+            None => line.to_string(),
+        })
+        .collect();
+    fs::write(path, local.join("\n")).unwrap();
+    fs::copy(kit.join("Cargo.lock"), project.join("Cargo.lock")).unwrap();
+}
+
+const CRAFT_EXT: &str = env!("CARGO_BIN_EXE_craft-ext");
+
+#[test]
+fn every_code_template_passes_its_own_tests_and_checks_with_only_the_placeholder_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    for (template, name) in [("effect", "settings"), ("gpu-effect", "gpu-effect"), ("panel", "panel"), ("tool", "tool"), ("task", "task")] {
+        succeeds(dir.path(), &["new", name, "--template", template]);
+        let project = dir.path().join(name);
+        use_this_kit(&project);
+        if template != "effect" {
+            passes_in(&project, env!("CARGO"), "templates", &["test", "--quiet"]);
+        }
+        passes_in(&project, CRAFT_EXT, "templates", &["build"]);
+        let checked = run_in(&project, CRAFT_EXT, "templates", &["check"]);
+        let warned = String::from_utf8(checked.stderr).unwrap();
+        assert!(checked.status.success(), "{template}: {warned}");
+        assert_eq!(warned.lines().count(), 1, "{template}: {warned}");
+        assert!(warned.contains("is the placeholder"), "{template}: {warned}");
+    }
+    let refused = invoke(dir.path(), &["new", "other", "--template", "filter"]);
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("pick one of effect, gpu-effect, panel, tool, task, data"), "{error}");
+    assert!(!dir.path().join("other").exists());
+}
+
+#[test]
+fn the_data_template_packs_its_lut_with_no_code() {
+    let dir = tempfile::tempdir().unwrap();
+    succeeds(dir.path(), &["new", "film-looks", "--template", "data"]);
+    let project = dir.path().join("film-looks");
+    succeeds(&project, &["pack"]);
+    let file = fs::File::open(project.join("com.example.film-looks-0.1.0.craftplugin")).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(archive.file_names_raw().collect::<Vec<_>>(), ["plugin.json", "warm.cube"].map(str::as_bytes));
+    let mut text = String::new();
+    archive.by_name("plugin.json").unwrap().read_to_string(&mut text).unwrap();
+    let manifest = craft_plugin::Manifest::parse(&text).unwrap();
+    assert!(manifest.is_data_only());
+    assert_eq!((manifest.name.as_str(), manifest.contributes.luts.as_slice()), ("Film Looks", ["warm.cube".to_string()].as_slice()));
+    assert!(manifest.contributes.presets.is_empty());
+}
+
+#[test]
+fn the_quickstart_block_is_what_new_writes_and_it_builds_and_passes_its_fixture() {
+    let quickstart = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/authors/quickstart.md")).unwrap();
+    let block = quickstart.split("```rust\n").nth(1).and_then(|rest| rest.split("```").next()).expect("a rust block");
+    let dir = tempfile::tempdir().unwrap();
+    succeeds(dir.path(), &["new", "my-tint"]);
+    let project = dir.path().join("my-tint");
+    assert_eq!(fs::read_to_string(project.join("src/lib.rs")).unwrap(), block);
+    use_this_kit(&project);
+    passes_in(&project, CRAFT_EXT, "templates", &["build"]);
+    assert!(passes_in(&project, CRAFT_EXT, "templates", &["check"]).contains("1 fixture passed"));
+}
+
+const CLOCK_PLUGIN: &str = r#"use craft_plugin::prelude::*;
+
+struct Clock;
+
+impl Effect for Clock {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("clock", "Clock", "Test")PARAMS
+    }
+
+    fn render(&self, cx: &Cx, frame: &mut Frame) -> Result<()> {
+        let drawn = [cx.time.unwrap_or_default().time as f32, 0.0, 0.0, 1.0];
+        frame.map(|_| drawn);
+        Ok(())
+    }
+}
+
+fn plugin() -> Plugin {
+    Plugin::new().effect(Clock)
+}
+
+craft_plugin::export!(plugin);
+"#;
+
+#[test]
+fn check_refuses_an_unmarked_time_dependence_and_a_parameter_declared_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    level_crate(dir.path());
+    let refused = |params: &str| {
+        fs::write(dir.path().join("src/lib.rs"), CLOCK_PLUGIN.replace("PARAMS", params)).unwrap();
+        passes_in(dir.path(), CRAFT_EXT, "clock", &["build"]);
+        let output = run_in(dir.path(), CRAFT_EXT, "clock", &["check"]);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let timed = refused("");
+    assert!(timed.contains("effect `clock`, time:") && timed.contains("add `.time_dependent()`"), "{timed}");
+    let twice = refused(r#".param(Param::checkbox("on", "On", true)).param(Param::checkbox("on", "On Again", true)).time_dependent()"#);
+    assert!(twice.contains("effect `clock` declares the parameter id `on` twice"), "{twice}");
+}
+
+#[test]
+fn check_warns_about_a_missing_description_and_licence_and_refuses_an_id_the_next_crate_also_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = |name: &str| {
+        let project = dir.path().join(name);
+        fs::create_dir(&project).unwrap();
+        fixture(&project, r#"{"id":"test.shared","name":"Shared","version":"1.0.0","api":3,"entry":{"wasm":"shared.wasm"}}"#);
+        project
+    };
+    let first = project("first");
+    let output = invoke(&first, &["check"]);
+    let warned = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{warned}");
+    let lines: Vec<&str> = warned.lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("has no description") && lines[1].contains("has no licence"), "{warned}");
+
+    fs::write(first.join("Cargo.toml"), "[package]\nname = \"first\"\nlicense = \"MIT\"\n").unwrap();
+    let warned = String::from_utf8(invoke(&first, &["check"]).stderr).unwrap();
+    assert_eq!(warned.lines().count(), 1, "the crate's licence counts: {warned}");
+    fs::write(project("second").join("Cargo.toml"), "[package]\n").unwrap();
+    let output = invoke(&first, &["check"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && error.contains("the id `test.shared` is also used by"), "{error}");
+}
+
+#[test]
+fn pack_native_puts_both_builds_in_the_package_and_the_unpacked_bundle_under_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("level");
+    fs::create_dir(&source).unwrap();
+    level_crate(&source);
+    passes_in(&source, CRAFT_EXT, "level-plugin", &["pack", "--native", "--out", "../out"]);
+    let bundle = dir.path().join("out/test.level");
+    let manifest = craft_plugin::Manifest::parse(&fs::read_to_string(bundle.join("plugin.json")).unwrap()).unwrap();
+    let library = &manifest.entry.native[&craft_plugin::native_target()];
+    assert!(bundle.join(library).is_file() && bundle.join("plugin.wasm").is_file());
+    assert!(!source.join("plugin.wasm").exists(), "the source folder is left as it was");
+    let package = fs::File::open(dir.path().join("out/test.level-1.0.0.craftplugin")).unwrap();
+    let archive = zip::ZipArchive::new(package).unwrap();
+    let mut names: Vec<&[u8]> = archive.file_names_raw().collect();
+    names.sort();
+    let mut expected = [library.as_bytes(), b"plugin.json", b"plugin.wasm"];
+    expected.sort();
+    assert_eq!(names, expected);
+
+    passes_in(&bundle, CRAFT_EXT, "level-plugin", &["pack", "--out", "../../again"]);
+    assert!(dir.path().join("again/test.level").join(library).is_file());
+    let refused = invoke(&bundle, &["pack", "--out", ".."]);
+    assert!(!refused.status.success() && bundle.join("plugin.json").is_file());
+    let holding = dir.path().join("holding");
+    fs::create_dir_all(holding.join("test.level")).unwrap();
+    level_crate(&holding.join("test.level"));
+    let refused = invoke(&bundle, &["pack", "--out", holding.to_str().unwrap()]);
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(!refused.status.success() && error.contains("is not an unpacked bundle"), "{error}");
+    assert!(holding.join("test.level/Cargo.toml").is_file());
 }

@@ -1,0 +1,8 @@
+asset:        warm.cube
+title:        2x2x2 warming LUT of the data-only plugin template
+author:       Craft plugin kit contributors
+source:       original work
+license:      MIT OR Apache-2.0
+license-file: LICENSE-MIT
+added:        2026-11-29 by Craft plugin kit contributors (Claude agent, from EffectCraft's data-only plugin template)
+notes:        Eight hand-written lattice values that lift red and lower blue; craft-ext new --template data copies it.
