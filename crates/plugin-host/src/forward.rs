@@ -338,6 +338,11 @@ impl<Q: Queued, R: Send + 'static> Lanes<Q, R> {
         self.waiting.is_empty()
     }
 
+    /// True while a posted request of `key` is in flight or waiting.
+    pub fn busy(&self, key: &Q::Key) -> bool {
+        self.waiting.contains_key(key)
+    }
+
     /// Ends the workers of loads `live` no longer keeps.
     pub fn retain(&mut self, live: impl Fn(&Arc<Q::Loaded>) -> bool) {
         self.workers.retain(|_, worker| live(&worker.loaded));

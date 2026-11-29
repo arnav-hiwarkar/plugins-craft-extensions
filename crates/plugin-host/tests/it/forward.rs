@@ -160,6 +160,26 @@ fn a_waiting_drag_merges_only_with_the_same_handle_and_edit() {
 }
 
 #[test]
+fn a_key_is_busy_from_its_first_posted_request_until_its_last_is_done() {
+    let mut rig = Rig::new();
+    let load = Load::new("test.busy");
+    assert!(!rig.lanes.busy(&1));
+    rig.post(&load, 1, 0, overlay("a"));
+    rig.post(&load, 1, 0, drag("h", "0"));
+    assert!(rig.lanes.busy(&1));
+    assert!(!rig.lanes.busy(&2), "another key stays free");
+    let finish_one = |rig: &mut Rig| {
+        rig.gate.as_ref().unwrap().send(()).unwrap();
+        rig.woken.recv_timeout(PATIENCE).expect("a worker answers");
+        assert!(rig.lanes.done().is_some());
+    };
+    finish_one(&mut rig);
+    assert!(rig.lanes.busy(&1), "the second request is still to be done");
+    finish_one(&mut rig);
+    assert!(!rig.lanes.busy(&1));
+}
+
+#[test]
 fn consecutive_waiting_tool_moves_merge_and_other_events_stay() {
     use ToolEventKind::{Down, Move, Up};
     let mut rig = Rig::new();
