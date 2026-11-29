@@ -1,4 +1,5 @@
 {
+  "api": 3,
   "id": "com.example.{{name}}",
   "name": "{{title}}",
   "version": "0.1.0",

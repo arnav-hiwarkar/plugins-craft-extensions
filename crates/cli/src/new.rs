@@ -187,7 +187,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<()> {
             println!("Created {name}. Run cargo test in {name}, then craft-ext build {name} and craft-ext check {name}.");
         }
         Template::Data => {
-            println!("Created {name}. Run craft-ext pack {name}. Its preset is for EffectCraft's Tint effect; change `effect` for another app.")
+            println!("Created {name}. Run craft-ext pack {name}.")
         }
     }
     Ok(())
