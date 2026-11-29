@@ -30,7 +30,7 @@ pub struct StoreBackend {
     catalogue: Catalogue<Curl>,
     revocations: Vec<craft_ext_core::catalogue::Revocation>,
     index: Option<(Instant, Index)>,
-    packages: BTreeMap<String, (String, PackageFile)>,
+    packages: BTreeMap<String, (String, Result<PackageFile, String>)>,
 }
 
 impl From<&crate::AppInfo> for App {
@@ -188,25 +188,30 @@ impl StoreBackend {
         (bundle.digest().ok()? == named).then_some(named)
     }
 
-    fn package_file(&mut self, row: &PackageSummary) -> Option<PackageFile> {
+    fn package_file(&mut self, row: &PackageSummary) -> Result<PackageFile, String> {
         let key = row.id.as_str().to_string();
-        if let Some((sha, file)) = self.packages.get(&key)
+        if let Some((sha, read)) = self.packages.get(&key)
             && sha == &row.file_sha256
         {
-            return Some(file.clone());
+            return read.clone();
         }
-        let file = self.catalogue.package_file(row).ok()?;
-        self.packages.insert(key, (row.file_sha256.clone(), file.clone()));
-        Some(file)
+        let read = self.catalogue.package_file(row).map_err(|why| format!("could not read the catalogue entry for {key}: {why}"));
+        self.packages.insert(key, (row.file_sha256.clone(), read.clone()));
+        read
+    }
+
+    fn retried_package_file(&mut self, row: &PackageSummary) -> Result<PackageFile, String> {
+        self.packages.retain(|id, (_, read)| read.is_ok() || id != row.id.as_str());
+        self.package_file(row)
     }
 
     /// The manifest the catalogue recorded for the newest release of `row`, from a package file already in memory.
     fn listed_manifest(&self, row: &PackageSummary, index: &Index) -> Option<Manifest> {
-        let (sha, file) = self.packages.get(row.id.as_str())?;
+        let (sha, read) = self.packages.get(row.id.as_str())?;
         if sha != &row.file_sha256 {
             return None;
         }
-        let offer = self.offer(file, index);
+        let offer = self.offer(read.as_ref().ok()?, index);
         let value = offer.best.or(offer.held.map(|(r, _)| r))?.manifest.as_ref()?;
         Manifest::parse(&value.to_string()).ok()
     }
@@ -251,7 +256,7 @@ impl StoreBackend {
         let index = self.install_index()?;
         self.load_revocations()?;
         let row = index.package(&eid).cloned().ok_or_else(|| format!("{id} is not in the catalogue"))?;
-        let file = self.package_file(&row).ok_or_else(|| format!("could not read the catalogue entry for {id}"))?;
+        let file = self.retried_package_file(&row)?;
         let offer = self.offer(&file, &index);
         let release = match (offer.best.filter(|r| above.is_none_or(|have| r.version > have)), offer.held) {
             (Some(release), _) => release.clone(),
@@ -321,6 +326,7 @@ impl StoreBackend {
             revocation: self.registries[0].1.revocation_of(bundle).ok().flatten().map(revocation),
             incompatible: none_runs(&self.apps, |app| app.runs(manifest)).map(|why| why.to_string()),
             held: None,
+            fetch_problem: None,
         }
     }
 
@@ -336,7 +342,9 @@ impl StoreBackend {
             .map(|v| v.to_string());
         let (update, held) = match (index, installed, ExtensionId::new(&manifest.id)) {
             (Some(index), Some(have), Ok(id)) if origin.source == OriginSource::Store => {
-                let file = index.package(&id).cloned().and_then(|row| self.package_file(&row));
+                let read = index.package(&id).cloned().map(|row| self.package_file(&row)).transpose();
+                card.fetch_problem = read.as_ref().err().cloned();
+                let file = read.ok().flatten();
                 let offer = file.as_ref().map(|file| self.offer(file, index));
                 let update = offer.as_ref().and_then(|o| o.best).map(|r| r.version).filter(|v| *v > have);
                 let held = offer.and_then(|o| o.held).filter(|(r, _)| r.version > have);
@@ -403,7 +411,7 @@ impl Backend for StoreBackend {
             .iter()
             .map(|row| {
                 let file = self.package_file(row);
-                let offer = file.as_ref().map(|file| self.offer(file, &index));
+                let offer = file.as_ref().ok().map(|file| self.offer(file, &index));
                 let best = offer.as_ref().and_then(|o| o.best);
                 let held = offer.as_ref().and_then(|o| o.held.as_ref());
                 let version = best.or(held.map(|(r, _)| *r)).map_or(row.latest, |r| r.version);
@@ -423,6 +431,7 @@ impl Backend for StoreBackend {
                     revocation: index.revocation(&row.id, version, None).map(revocation),
                     incompatible: held.filter(|_| best.is_none()).map(reason),
                     held: held.filter(|_| best.is_some()).map(|h| Held { version: h.0.version.to_string(), reason: reason(h) }),
+                    fetch_problem: file.as_ref().err().cloned(),
                 }
             })
             .collect();
@@ -535,7 +544,7 @@ impl Backend for StoreBackend {
         let index = self.install_index()?;
         self.load_revocations()?;
         let row = index.package(&eid).cloned().ok_or_else(|| format!("{id} is not in the catalogue"))?;
-        let file = self.package_file(&row).ok_or_else(|| format!("could not read the catalogue entry for {id}"))?;
+        let file = self.retried_package_file(&row)?;
         let release = file.releases.iter().find(|r| r.version == version).ok_or_else(|| format!("{id} {version} is no longer in the catalogue"))?;
         let asset = release.asset_for(&native_target()).ok_or_else(|| format!("{id} {version} has no file for this computer"))?;
         let private = self.private_copy(&archive)?;

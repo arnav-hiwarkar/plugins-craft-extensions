@@ -273,6 +273,9 @@ fn card(model: &Model, row: &Row, ui: &mut egui::Ui, theme: &Theme, words: Words
             };
             ui.label(RichText::new(line).small().color(theme.muted));
         }
+        if let Some(why) = &row.card.fetch_problem {
+            ui.colored_label(theme.warn, why);
+        }
         ui.horizontal(|ui| match model.tab() {
             Tab::Discover if !row.installed => {
                 if let Some(why) = &row.card.incompatible {
@@ -324,6 +327,9 @@ fn details(model: &Model, d: &Detail, ui: &mut egui::Ui, theme: &Theme, words: W
         ui.label(format!("{}: {}   {}: {}", words(Word::Version), d.card.version, words(Word::By), d.card.author));
         ui.label(&d.card.summary);
         if let Some(why) = &d.card.incompatible {
+            ui.colored_label(theme.warn, why);
+        }
+        if let Some(why) = &d.card.fetch_problem {
             ui.colored_label(theme.warn, why);
         }
         if let Some(held) = &d.card.held {

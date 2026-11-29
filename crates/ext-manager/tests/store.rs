@@ -206,6 +206,37 @@ fn a_keep_never_writes_over_another_keeps_staging_file() {
 }
 
 #[test]
+fn a_package_that_fails_to_fetch_says_why_on_its_card() {
+    let world = World::new();
+    world.publish(1, &["1.0.0"], "");
+    let package = world.dist.path().join("packages").join(format!("{ID}.json"));
+    let published = std::fs::read(&package).unwrap();
+    std::fs::remove_file(&package).unwrap();
+    let mut store = world.open();
+    let why = store.catalogue().unwrap().cards[0].fetch_problem.clone().unwrap();
+    assert!(why.starts_with(&format!("could not read the catalogue entry for {ID}: ")), "{why}");
+    std::fs::write(&package, &published).unwrap();
+    assert_eq!(store.catalogue().unwrap().cards[0].fetch_problem.as_ref(), Some(&why), "a failed fetch is not asked again");
+    store.install(Source::Catalogue(ID.to_string())).unwrap();
+    assert_eq!(store.catalogue().unwrap().cards[0].fetch_problem, None, "an install the person asks for fetches it again");
+    assert_eq!(store.installed().unwrap()[0].card.fetch_problem, None);
+}
+
+#[test]
+fn a_new_file_sha_retries_the_fetch() {
+    let world = World::new();
+    world.publish(1, &["1.0.0"], "");
+    world.open().catalogue().unwrap();
+    std::fs::remove_file(world.dist.path().join("index.json")).unwrap();
+    std::fs::remove_file(world.dist.path().join("packages").join(format!("{ID}.json"))).unwrap();
+    let mut store = world.open();
+    assert!(store.catalogue().unwrap().cards[0].fetch_problem.is_some());
+    world.publish(2, &["1.0.0", "2.0.0"], "");
+    let card = store.catalogue().unwrap().cards.remove(0);
+    assert_eq!((card.fetch_problem, card.version.as_str()), (None, "2.0.0"));
+}
+
+#[test]
 fn enabling_files_that_changed_after_the_sheet_was_shown_is_refused() {
     let world = World::new();
     world.publish(1, &["1.0.0"], "");
