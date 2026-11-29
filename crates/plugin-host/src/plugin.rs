@@ -979,7 +979,7 @@ impl Plugin {
                 .page(seen, None)
                 .lines
                 .into_iter()
-                .find(|line| line.message.starts_with("the plugin panicked"))
+                .find(|line| line.level == LogLevel::Panic)
                 .map_or(error, |line| PluginError::Trap(line.message)),
             other => other,
         });

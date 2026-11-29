@@ -1993,6 +1993,10 @@ pub struct ParamsAt {
 pub enum LogLevel {
     Info,
     Warn,
+    /// What the kit logs when the plugin panics, so the app can tell that line from an error the plugin wrote.
+    Panic,
+    /// An error, and any level this side does not know.
+    #[serde(other)]
     Error,
 }
 
@@ -2977,6 +2981,13 @@ mod tests {
         assert_eq!(serde_json::to_value(&frame).unwrap_or_default()["scope"], 7);
         let audio = AudioRequest { scope: Some(NodeRef(7)), ..Default::default() };
         assert_eq!(serde_json::to_value(&audio).unwrap_or_default()["scope"], 7);
+    }
+
+    #[test]
+    fn a_panic_log_level_has_its_own_name_and_an_unknown_level_reads_as_an_error() {
+        assert_eq!(serde_json::to_string(&LogLevel::Panic).unwrap(), r#""panic""#);
+        let read = ["panic", "error", "fatal"].map(|name| serde_json::from_value::<LogLevel>(name.into()).unwrap());
+        assert_eq!(read, [LogLevel::Panic, LogLevel::Error, LogLevel::Error]);
     }
 
     #[test]

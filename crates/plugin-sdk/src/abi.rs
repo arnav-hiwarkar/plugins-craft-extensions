@@ -221,7 +221,7 @@ fn report_panics() {
                 Some(at) => format!("the plugin panicked at {}:{}:{}: {message}", at.file(), at.line(), at.column()),
                 None => format!("the plugin panicked: {message}"),
             };
-            crate::host::log(LogLevel::Error, &report);
+            crate::host::log(LogLevel::Panic, &report);
             PANIC.set(Some(report));
         }));
     });
