@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_plugin::{
-    AppEvent, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt, Pixel,
-    PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx, ToolEvent, ToolEventKind, Topic,
-    UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
+    AppEvent, AudioRequest, Call, Channel, Dropped, EffectSpec, FrameRequest, Layout, ListEvent, MaskPath, Overlay, PanelReply, ParamKind, ParamsAt,
+    Pixel, PixelAspect, Place, Plan, PlanPass, Pointer, PointerPhase, RasterCx, Rect, Scene, Shutter, TaskStatus, TimeCx, ToolEvent, ToolEventKind,
+    Topic, UiEvent, UiEventKind, UiInput, Value, Widget, WorkingSpace,
 };
 pub use serde_json::json;
 
@@ -16,7 +16,7 @@ mod doc;
 pub use doc::{FakeDoc, FakeProp};
 
 use crate::panel::walk;
-use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, Retained};
+use crate::{Access, AuxPlanes, Bundle, CoreHost, Limits, Pixels, Plugin, Retained, Samples};
 
 pub const MAX_PADDING: u32 = 4096;
 const TASK_WAIT: Duration = Duration::from_secs(60);
@@ -307,6 +307,7 @@ type Reply = Arc<dyn Fn(&serde_json::Value) -> Result<serde_json::Value, String>
 type Frames = Arc<dyn Fn(&FrameRequest) -> Result<Picture, String> + Send + Sync>;
 type SourceFrames = Arc<dyn Fn(f64) -> Picture + Send + Sync>;
 type ParamFrames = Arc<dyn Fn(f64) -> serde_json::Value + Send + Sync>;
+type Sound = Arc<dyn Fn(&AudioRequest) -> Result<Samples, String> + Send + Sync>;
 
 #[derive(Default)]
 struct Recorder {
@@ -315,6 +316,7 @@ struct Recorder {
     notes: Vec<String>,
     clipboard: String,
     frames: Option<Frames>,
+    sound: Option<Sound>,
     data: Vec<(Place, crate::data::Data)>,
     panels: Vec<PanelRequest>,
     command_states: Vec<CommandState>,
@@ -463,6 +465,11 @@ impl TestHost<'_> {
         let scale = request.scale.clamp(1.0 / 64.0, 1.0);
         let [width, height] = [320.0, 180.0].map(|side: f64| (side * scale).round().max(1.0) as u32);
         Ok(Pattern::Photo.picture(width, height).pixels())
+    }
+
+    fn host_audio(&mut self, request: &AudioRequest) -> Result<Samples, String> {
+        let sound = self.recorder.lock().map_err(|_| "the test host panicked earlier")?.sound.clone();
+        sound.ok_or("audio is not available here")?(request)
     }
 
     fn host_scene(&mut self) -> Option<Scene> {
@@ -668,7 +675,7 @@ impl crate::TimeReadsHost for TestHost<'_> {
     }
 
     fn audio(&mut self, _a_request: &craft_plugin::AudioRequest) -> Result<crate::Samples, String> {
-        Err("audio is not available here".into())
+        self.host_audio(_a_request)
     }
 }
 
@@ -799,6 +806,13 @@ impl TestPlugin {
     pub fn frames(&self, frames: impl Fn(&FrameRequest) -> Result<Picture, String> + Send + Sync + 'static) {
         if let Ok(mut recorder) = self.recorder.lock() {
             recorder.frames = Some(Arc::new(frames));
+        }
+    }
+
+    /// What the plugin hears when it asks for audio; without it the app has none to give.
+    pub fn audio(&self, audio: impl Fn(&AudioRequest) -> Result<Samples, String> + Send + Sync + 'static) {
+        if let Ok(mut recorder) = self.recorder.lock() {
+            recorder.sound = Some(Arc::new(audio));
         }
     }
 

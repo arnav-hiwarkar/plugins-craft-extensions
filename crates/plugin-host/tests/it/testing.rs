@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use craft_plugin::{
-    Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, Place, Scene, Shape,
-    ToolEventKind, UiEventKind, Value,
+    AudioRequest, Camera, Channel, Cx, Effect, EffectSpec, Frame, MAX_DATA_VALUE, MaskMode, MaskPath, Overlay, PanelPlace, Param, ParamRef, Place,
+    Read, Scene, Shape, ToolEventKind, UiEventKind, Value, host,
 };
-use craft_plugin_host::AuxPlanes;
 use craft_plugin_host::testing::{Pattern, Picture, RENDER_LAYER, TestPlugin, check_frame, json, pointer, updating_frames};
+use craft_plugin_host::{AuxPlanes, Samples};
 
 use super::{Kind, bundle};
 
@@ -566,4 +566,64 @@ fn a_render_with_no_param_history_reaches_the_plugin_as_none() {
     assert_eq!(history(render.clone().history(Some(7))), 7.0);
     assert_eq!(history(render.clone()), 0.0);
     assert_eq!(history(render.history(None)), -1.0);
+}
+
+fn heard(layer: Option<&str>) -> craft_plugin::Result<Vec<f32>> {
+    let layer = layer.map(str::to_string);
+    Ok(host::audio(AudioRequest { layer, start: 0.0, duration: 1.0, rate: 48_000, ..Default::default() })?.samples)
+}
+
+struct Meter;
+
+impl Effect for Meter {
+    fn spec(&self) -> EffectSpec {
+        EffectSpec::new("meter", "Meter", "Probe").param(Param::layer("music", "Music")).reads([Read::Audio(ParamRef("music".into()))])
+    }
+
+    fn render(&self, _cx: &Cx, frame: &mut Frame) -> craft_plugin::Result<()> {
+        let samples = heard(Some("music"))?;
+        frame.pixels[0] = [samples.first().copied().unwrap_or_default(), samples.len() as f32, 0.0, 1.0];
+        Ok(())
+    }
+}
+
+fn listener() -> TestPlugin {
+    let manifest = craft_plugin::Manifest::parse(
+        r#"{"id": "test.listener", "name": "Listener", "version": "1.0.0", "api": 3, "entry": {"wasm": "listener.wasm"}}"#,
+    )
+    .unwrap();
+    let plugin = craft_plugin::Plugin::new().effect(Meter).command_on("listen", "Listen", |_| Ok(heard(None)?.len()));
+    TestPlugin::with_manifest(manifest, plugin).unwrap()
+}
+
+fn tone(request: &AudioRequest) -> Result<Samples, String> {
+    let samples = vec![0.25; (request.duration * f64::from(request.rate)) as usize * 2];
+    Ok(Samples { channels: 2, rate: request.rate, samples })
+}
+
+#[test]
+fn a_command_reads_the_audio_the_test_supplies() {
+    let plugin = listener();
+    let silent = plugin.command("listen").unwrap_err();
+    assert!(silent.contains("audio is not available here"), "{silent}");
+    let (asked, requests) = std::sync::mpsc::channel();
+    plugin.audio(move |request| {
+        asked.send(request.clone()).map_err(|error| error.to_string())?;
+        tone(request)
+    });
+    let counted = plugin.run("listen", Default::default()).unwrap();
+    assert_eq!(counted, json!(96_000));
+    let request = requests.try_recv().unwrap();
+    assert_eq!((request.start, request.duration, request.rate, request.layer), (0.0, 1.0, 48_000, None));
+}
+
+#[test]
+fn a_render_reads_audio_through_a_declared_audio_param() {
+    let plugin = listener();
+    plugin.audio(|request| match request.layer.as_deref() {
+        Some("music") => tone(request),
+        other => Err(format!("asked for {other:?}")),
+    });
+    let picture = plugin.render("meter").size(1, 1).float().run().unwrap();
+    assert_eq!(picture.at(0, 0)[..2], [0.25, 96_000.0]);
 }
