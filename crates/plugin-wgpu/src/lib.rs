@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 pub use craft_plugin_host::kernels::GpuProgram;
 pub use guard::{LoopCheck, LoopFlag};
-pub use prelude::{FORMAT, PRELUDE};
+pub use prelude::{COMMON_WGSL, FORMAT, PRELUDE};
 
 /// GPU work the executor did, for an app's counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
