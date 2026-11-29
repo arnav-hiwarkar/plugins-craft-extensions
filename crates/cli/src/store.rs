@@ -14,10 +14,12 @@ craft-ext store index sign --key <seed-file> [--dir <dist>]
 craft-ext store index verify --pub <hex> [--dir <dist>]
 craft-ext store install <file|id> --app <app> --app-version <version> [--suite <dir>] [--index <url>]
 craft-ext store list --app <app> --app-version <version> [--suite <dir>]
-craft-ext store enable <id> --app <app> --app-version <version> [--suite <dir>]
+craft-ext store enable <id> --digest <hex> --app <app> --app-version <version> [--full-access] [--suite <dir>]
 craft-ext store disable <id> --app <app> --app-version <version> [--suite <dir>]";
 
 type Outcome = Result<String, String>;
+
+const FLAGS: [&str; 1] = ["full-access"];
 
 pub(crate) fn run(args: &[OsString]) -> crate::Result<()> {
     if matches!(args, []) || matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -41,6 +43,7 @@ impl<'a> Args<'a> {
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             match arg.strip_prefix("--") {
+                Some(name) if FLAGS.contains(&name) => options.push((name, "")),
                 Some(name) => options.push((name, iter.next().copied().ok_or_else(|| format!("--{name} needs a value"))?)),
                 None => words.push(*arg),
             }
@@ -93,18 +96,28 @@ fn dispatch(args: &[&str]) -> Outcome {
         ["index", "verify"] => verify_dist(&dist(&a), a.need("pub")?),
         ["install", what] => install(&a, what),
         ["list"] => list(&a),
-        ["enable", id] => {
-            let mut registry = a.registry()?;
-            let bundle = find(&registry, id)?;
-            registry.approve(&bundle).map_err(|e| e.to_string())?;
-            Ok(format!("{id} {} enabled in {}", bundle.manifest.version, registry_app(&a)))
-        }
+        ["enable", id] => enable(&a, id),
         ["disable", id] => {
             a.registry()?.disable(id).map_err(|e| e.to_string())?;
             Ok(format!("{id} disabled in {}", registry_app(&a)))
         }
         _ => Err(USAGE.to_string()),
     }
+}
+
+/// Approves the build the person saw, named by its digest, and full access only when they ask for it.
+fn enable(a: &Args<'_>, id: &str) -> Outcome {
+    let digest = a.need("digest")?;
+    let mut registry = a.registry()?;
+    let bundle = find(&registry, id)?;
+    let manifest = &bundle.manifest;
+    let full = a.opt("full-access").is_some();
+    if !full && !manifest.has_wasm() && !manifest.is_data_only() {
+        return Err(format!("{id} {} has only a native build, which runs with full access; add --full-access to enable it", manifest.version));
+    }
+    let approved = if full { registry.approve_choosing(&bundle, digest, true) } else { registry.approve_digest(&bundle, digest) };
+    approved.map_err(|e| e.to_string())?;
+    Ok(format!("{id} {} enabled in {}", manifest.version, registry_app(a)))
 }
 
 fn registry_app<'a>(a: &Args<'a>) -> &'a str {
@@ -267,10 +280,7 @@ fn install(a: &Args<'_>, what: &str) -> Outcome {
     let path = Path::new(what);
     if path.exists() {
         let bundle = registry.install(path).map_err(|e| e.to_string())?;
-        return Ok(format!(
-            "installed {} {} from a file; enable it with `enable {}`",
-            bundle.manifest.id, bundle.manifest.version, bundle.manifest.id
-        ));
+        return Ok(installed(&bundle, "a file"));
     }
     let id = ExtensionId::new(what).map_err(|e| format!("{what}: not a file and not a plugin id ({e})"))?;
     let app = a.app()?;
@@ -294,7 +304,13 @@ fn install(a: &Args<'_>, what: &str) -> Outcome {
     let download = market.download(asset, &row.repo, &suite.join("downloads")).map_err(|e| e.to_string())?;
     checked_manifest(download.path(), id.as_str(), &release.version)?;
     let bundle = registry.install_from_store(download.path(), Origin::store(&download.archive_sha256, &row.vendor)).map_err(|e| e.to_string())?;
-    Ok(format!("installed {} {} from the store; enable it with `enable {}`", bundle.manifest.id, bundle.manifest.version, bundle.manifest.id))
+    Ok(installed(&bundle, "the store"))
+}
+
+fn installed(bundle: &craft_ext_store::Bundle, from: &str) -> String {
+    let (id, version) = (&bundle.manifest.id, &bundle.manifest.version);
+    let digest = bundle.folder_digest().unwrap_or_default();
+    format!("installed {id} {version} from {from}; enable it with `enable {id} --digest {digest}`")
 }
 
 fn list(a: &Args<'_>) -> Outcome {
@@ -309,7 +325,11 @@ fn list(a: &Args<'_>) -> Outcome {
         };
         let source = if registry.origin(id).is_some_and(|o| o.source == Source::Store) { "store" } else { "file" };
         let waiting = registry.pending(id).map(|newer| format!(", {} waiting for approval", newer.manifest.version)).unwrap_or_default();
-        lines.push(format!("{id} {} ({source}) {state}{waiting}", bundle.manifest.version));
+        let current = registry.current(id);
+        let digest = current.as_ref().and_then(craft_ext_store::Bundle::folder_digest).unwrap_or_default();
+        let newer = current.filter(|current| current.manifest.version != bundle.manifest.version);
+        let of = newer.map(|current| format!(" of {}", current.manifest.version)).unwrap_or_default();
+        lines.push(format!("{id} {} ({source}) {state}{waiting}, digest{of} {digest}", bundle.manifest.version));
     }
     Ok(if lines.is_empty() { "no plugins installed".into() } else { lines.join("\n") })
 }
@@ -403,6 +423,54 @@ mod tests {
         assert!(installed.starts_with("installed io.github.alice.glow 1.0.0 from the store"), "{installed}");
     }
 
+    fn listed_digest(suite: &str) -> String {
+        let listing = call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", suite]).unwrap();
+        listing.rsplit(' ').next().unwrap().to_string()
+    }
+
+    /// Installs a one-file plugin whose module is `module` under the entry `entry`.
+    fn install_glow(suite: &str, version: &str, entry: serde_json::Value, module: &[u8]) {
+        let source = TempDir::new().unwrap();
+        let manifest = serde_json::json!({"id": "io.github.alice.glow", "name": "Glow", "version": version, "api": 3, "entry": entry});
+        std::fs::write(source.path().join("plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(source.path().join("glow.bin"), module).unwrap();
+        call(&["install", source.path().to_str().unwrap(), "--app", "effectcraft", "--app-version", "0.10.0", "--suite", suite]).unwrap();
+    }
+
+    fn enable_glow(suite: &str, more: &[&str]) -> Outcome {
+        let args = ["enable", "io.github.alice.glow", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", suite];
+        call(&[&args[..], more].concat())
+    }
+
+    #[test]
+    fn enable_refuses_a_bundle_whose_files_changed_since_listing() {
+        let suite = TempDir::new().unwrap();
+        let s = suite.path().to_str().unwrap();
+        let wasm = serde_json::json!({"wasm": "glow.bin"});
+        install_glow(s, "1.0.0", wasm.clone(), b"\0asm\x01\0\0\0");
+        let seen = listed_digest(s);
+        install_glow(s, "1.0.1", wasm, b"\0asm\x01\0\0\0changed");
+        let refused = enable_glow(s, &["--digest", &seen]).unwrap_err();
+        assert!(refused.contains(&seen[..12]), "{refused}");
+        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().contains("not been approved"));
+        assert!(enable_glow(s, &[]).unwrap_err().contains("--digest is required"));
+        enable_glow(s, &["--digest", &listed_digest(s)]).unwrap();
+    }
+
+    #[test]
+    fn enable_refuses_a_native_only_bundle_without_full_access() {
+        let suite = TempDir::new().unwrap();
+        let s = suite.path().to_str().unwrap();
+        let native = serde_json::json!({"native": {craft_plugin::native_target(): "glow.bin"}});
+        install_glow(s, "1.0.0", native, b"a native library");
+        let seen = listed_digest(s);
+        let refused = enable_glow(s, &["--digest", &seen]).unwrap_err();
+        assert!(refused.contains("--full-access"), "{refused}");
+        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().contains("not been approved"));
+        enable_glow(s, &["--full-access", "--digest", &seen]).unwrap();
+        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().contains("(file) enabled"));
+    }
+
     #[test]
     fn install_from_a_file_then_enable_per_app() {
         let suite = TempDir::new().unwrap();
@@ -413,13 +481,14 @@ mod tests {
         let s = suite.path().to_str().unwrap();
         let installed = call(&["install", source.path().to_str().unwrap(), "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
         assert!(installed.starts_with("installed io.github.alice.glow 1.0.0 from a file"), "{installed}");
-        call(&["enable", "io.github.alice.glow", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
+        let seen = listed_digest(s);
+        call(&["enable", "io.github.alice.glow", "--digest", &seen, "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
         let ec = call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
         let pc = call(&["list", "--app", "photocraft", "--app-version", "0.1.0", "--suite", s]).unwrap();
-        assert_eq!(ec, "io.github.alice.glow 1.0.0 (file) enabled");
-        assert_eq!(pc, "io.github.alice.glow 1.0.0 (file) off: it has not been approved yet");
+        assert_eq!(ec, format!("io.github.alice.glow 1.0.0 (file) enabled, digest {seen}"));
+        assert_eq!(pc, format!("io.github.alice.glow 1.0.0 (file) off: it has not been approved yet, digest {seen}"));
         call(&["disable", "io.github.alice.glow", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap();
-        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().ends_with("off: it is turned off"));
-        assert!(call(&["enable", "io.github.alice.glow", "--app", "Bad App", "--app-version", "1.0.0", "--suite", s]).is_err());
+        assert!(call(&["list", "--app", "effectcraft", "--app-version", "0.10.0", "--suite", s]).unwrap().contains("off: it is turned off, digest "));
+        assert!(call(&["enable", "io.github.alice.glow", "--digest", &seen, "--app", "Bad App", "--app-version", "1.0.0", "--suite", s]).is_err());
     }
 }
