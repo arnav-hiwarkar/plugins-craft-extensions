@@ -156,6 +156,8 @@ pub enum PluginError {
     Load(String),
     #[error("the plugin stopped: {0}")]
     Trap(String),
+    #[error("the plugin passed its time limit")]
+    TimeLimit,
     #[error("{0}")]
     Failed(String),
     #[error("the plugin sent a reply this app does not understand: {0}")]
@@ -510,8 +512,7 @@ impl Plugin {
             Ok(_) => {
                 failures().remove(&key);
             }
-            Err(PluginError::Cancelled) => {}
-            Err(PluginError::Trap(why)) if why.contains("time limit") => {}
+            Err(PluginError::Cancelled | PluginError::TimeLimit) => {}
             Err(error) => {
                 let inputs = before.map_or_else(|| inputs(pixels), |(_, _, now)| now);
                 failures().insert(key, Failed { inputs, error: error.clone() });
@@ -1009,7 +1010,7 @@ impl Plugin {
         if let Some(ends) = ends {
             budget = budget.min(ends.saturating_duration_since(Instant::now()));
             if budget.is_zero() {
-                return Err(PluginError::Trap("the plugin passed its time limit".into()));
+                return Err(PluginError::TimeLimit);
             }
         }
         self.engine.call(&request, io, host, origin(call, self.contributions().event_level()), budget, Scope { cancel, memo, dispatch })
